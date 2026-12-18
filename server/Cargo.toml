@@ -1,0 +1,153 @@
+[package]
+name = "ironrdp-browser"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.94"
+publish = false
+description = "Native CEF browser remoted through an IronRDP server"
+license = "MIT OR Apache-2.0"
+authors = ["Devolutions Inc. <infos@devolutions.net>"]
+repository = "https://github.com/Devolutions/devolutions-browser"
+autobins = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[workspace]
+resolver = "2"
+
+[features]
+default = []
+runtime = [
+    "dep:cef", "dep:async-trait", "dep:bytes", "dep:clap",
+    "dep:ironrdp-server", "dep:ironrdp-displaycontrol", "dep:ironrdp-egfx", "dep:ironrdp-graphics", "dep:ironrdp-rdpdr", "dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-format", "dep:ironrdp-core", "dep:ironrdp-pdu",
+    "dep:ironrdp-keyboard-layout", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-dvc", "dep:ironrdp-rdpsnd",
+    "dep:ironrdp-svc", "dep:openh264", "dep:openh264-sys2", "dep:tokio", "dep:tokio-rustls", "dep:rcgen", "dep:pem", "dep:x509-cert", "dep:nix", "dep:libc",
+    "dep:tempfile", "dep:tracing", "dep:tracing-subscriber", "dep:windows-sys", "dep:serde_json", "dep:tiny-skia",
+    "dep:hayro", "dep:png", "dep:now-browser-pdu",
+]
+bundle = ["runtime", "cef/build-util"]
+# Test-only stand-ins for the client's camera, microphone and authenticator.
+device-simulator = ["runtime", "dep:sha2"]
+media-fixture = [
+    "dep:ironrdp-client", "dep:ironrdp-tls", "dep:ironrdp-pdu",
+    "dep:ironrdp-core", "dep:ironrdp-dvc", "dep:ironrdp-egfx", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpei", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-rdpsnd",
+    "dep:openh264", "dep:sha2", "dep:tokio", "dep:tracing-subscriber",
+]
+
+[dependencies]
+anyhow = "1" # public
+# The browser chrome is drawn in memory by rustolonia's Rust core, without its windowing platform.
+rustolonia-core = { version = "12.2.4", default-features = false }
+rustolonia-theme-fluent = "12.2.4"
+# The tab strip and toolbar, which Devolutions Browser draws itself when it negotiates that.
+devolutions-browser-chrome = { path = "../chrome" }
+cef = { git = "https://github.com/tauri-apps/cef-rs", rev = "da1a10e485f12e3dd8af978bdfdfe1af0f850057", default-features = false, features = ["sandbox"], optional = true }
+async-trait = { version = "0.1", optional = true }
+bytes = { version = "1", optional = true }
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP", branch = "master", features = ["egfx"], optional = true } # public
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", branch = "master", features = ["rustls", "openh264"], optional = true }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-displaycontrol = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-graphics = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpdr = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-cliprdr-format = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-keyboard-layout = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpeai = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpecam = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpei = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpel = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpewa = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "a903a7c1d9208bdfbacaff1a99bbd95fc360a55d", features = ["std"], optional = true }
+tokio = { version = "1", features = ["rt", "sync", "time", "signal", "net", "macros"], optional = true } # public (JoinHandle)
+tokio-rustls = { version = "0.26", optional = true }
+openh264 = { version = "0.9", default-features = false, features = ["source"], optional = true }
+# The raw encoder parameters, to split frames into slices that OpenH264 encodes in parallel.
+openh264-sys2 = { version = "0.9", default-features = false, optional = true }
+rcgen = { version = "0.14", optional = true }
+pem = { version = "4", optional = true }
+x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true }
+sha2 = { version = "0.10", optional = true }
+tempfile = { version = "3", optional = true }
+# Chromium's cursors are Lottie files, drawn at the client's scale.
+serde_json = { version = "1", optional = true }
+tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"], optional = true }
+# Print jobs reach the client's printers as XPS pages of Chromium's PDF, rasterized. Chromium embeds every font it
+# uses, so the rasterizer's fallback fonts and character maps stay out.
+hayro = { version = "0.10", default-features = false, optional = true }
+png = { version = "0.18", optional = true }
+tracing = { version = "0.1", optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31.3", default-features = false, features = ["signal"], optional = true }
+libc = { version = "0.2", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_System_Threading"], optional = true }
+
+[[bin]]
+name = "devolutions-browser-server"
+path = "src/main.rs"
+required-features = ["runtime"]
+test = false
+
+[[bin]]
+name = "devolutions-browser-server-helper"
+path = "src/helper.rs"
+required-features = ["runtime"]
+test = false
+
+[[bin]]
+name = "package-cef"
+path = "src/package.rs"
+required-features = ["bundle"]
+test = false
+
+[[bin]]
+name = "rdpdr-policy-fixture"
+path = "testing/rdpdr_policy.rs"
+required-features = ["runtime"]
+test = false
+
+[[bin]]
+name = "rdp-media-fixture"
+path = "testing/rdp_media.rs"
+required-features = ["media-fixture"]
+test = false
+
+[[bin]]
+name = "rdp-perf-fixture"
+path = "testing/rdp_perf.rs"
+required-features = ["media-fixture"]
+test = false
+
+[package.metadata.cef.bundle]
+helper_name = "devolutions-browser-server-helper"
+
+# Every frame goes through the BGRA-to-I420 conversion and OpenH264's C encoder; unoptimized, they hold a dev bundle
+# to a few frames per second.
+[profile.dev]
+opt-level = 1
+
+# The per-frame pixel loops, this crate's colour conversion and ClearCodec's, need the loop vectorizer, which only
+# runs from opt-level 2: at 1280x800 the conversion takes 1.7 ms a frame at opt-level 1 and 0.9 ms at 3.
+[profile.dev.package.ironrdp-browser]
+opt-level = 3
+
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+# Without debug info, its build script assembles without `-g`, with which NASM 3.02 crashes on several of
+# OpenH264's sources, leaving the encoder without its SIMD routines.
+debug = false

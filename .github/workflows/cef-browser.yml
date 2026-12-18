@@ -1,0 +1,99 @@
+name: CEF browser
+
+# Builds the CEF browser server against a patched CEF release from cef-distro
+# (server/cef-distro.json) and runs its browser suites, which exercise what
+# the patches add at runtime. cef-distro does not test its releases with
+# Devolutions Browser, so this is where a patched CEF release is checked for it.
+# Dispatched with a cef-distro build run instead, it tests that run's
+# unpublished windows-x64 candidate, so patches can be tried here before they
+# are released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: cef-distro release tag to test (default server/cef-distro.json)
+        type: string
+        required: false
+      run:
+        description: cef-distro build run ID whose windows-x64 candidate to test instead of a release
+        type: string
+        required: false
+      suites:
+        description: Comma-separated suites to run (default all)
+        type: string
+        required: false
+      ironrdp:
+        description: IronRDP branch to install ironrdp-agent from (default master)
+        type: string
+        required: false
+  pull_request:
+    paths:
+      - 'server/**'
+      - 'chrome/**'
+      - '.github/workflows/cef-browser.yml'
+  push:
+    branches:
+      - master
+    paths:
+      - 'server/**'
+      - 'chrome/**'
+      - '.github/workflows/cef-browser.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cef-browser-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  suites:
+    name: Browser suites (windows-x64)
+    runs-on: windows-2025
+    timeout-minutes: 150
+
+    steps:
+      - uses: actions/checkout@v6
+
+      # Without NASM, OpenH264 builds without its SIMD assembly and encodes several times slower.
+      - uses: ./.github/actions/install-build-deps
+
+      - name: Fetch the patched CEF release
+        shell: pwsh
+        env:
+          RELEASE: ${{ inputs.release }}
+          RUN_ID: ${{ inputs.run }}
+          # Downloads a run's candidate; cef-distro is public, so this
+          # repository's token can read its artifacts.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $arguments = @{}
+          if ($env:RELEASE) { $arguments.Release = $env:RELEASE }
+          if ($env:RUN_ID) { $arguments.RunId = $env:RUN_ID }
+          ./server/fetch-cef.ps1 @arguments
+
+      # Real-time scanning holds files in fresh browser profiles open, so the
+      # server's profile removal at shutdown fails on hosted runners.
+      - name: Stop real-time malware scanning
+        shell: pwsh
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP -ErrorAction SilentlyContinue
+
+      - name: Build and run the browser suites
+        shell: pwsh
+        env:
+          SUITES: ${{ inputs.suites }}
+          IRONRDP_BRANCH: ${{ inputs.ironrdp || 'master' }}
+        run: |
+          ./server/testing/run-suites.ps1 -Artifacts "$env:RUNNER_TEMP\suites" -Suites $env:SUITES -IronRdpBranch $env:IRONRDP_BRANCH
+
+      - name: Upload logs and reports
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cef-browser-suites-windows-x64
+          path: ${{ runner.temp }}/suites
+          if-no-files-found: ignore
+          retention-days: 14

@@ -1,0 +1,83 @@
+name: CI
+
+# Checks formatting, lints and runs the unit and integration tests of the three
+# workspaces. The browser suites, which need a packaged bundle, run in the CEF
+# browser workflow.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check formatting
+        run: |
+          for workspace in chrome client server; do
+            cargo fmt --manifest-path "$workspace/Cargo.toml" -- --check
+          done
+
+  chrome-client:
+    name: Chrome and client (windows-x64)
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: ./.github/actions/install-build-deps
+
+      - name: Lint and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($workspace in 'chrome', 'client') {
+            cargo clippy --locked --manifest-path "$workspace/Cargo.toml" --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "$workspace clippy failed" }
+            cargo test --locked --manifest-path "$workspace/Cargo.toml"
+            if ($LASTEXITCODE -ne 0) { throw "$workspace tests failed" }
+          }
+
+  server:
+    name: Server (windows-x64)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      # Without NASM, OpenH264 builds without its SIMD assembly.
+      - uses: ./.github/actions/install-build-deps
+
+      # Sets CEF_PATH for the steps that follow.
+      - name: Fetch the patched CEF release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./server/fetch-cef.ps1
+
+      - name: Lint and test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # cef-dll-sys builds CEF's C++ wrapper with CMake and MSVC.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          cargo clippy --locked --manifest-path server/Cargo.toml --features runtime --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'server clippy failed' }
+          cargo test --locked --manifest-path server/Cargo.toml --features runtime
+          if ($LASTEXITCODE -ne 0) { throw 'server tests failed' }
