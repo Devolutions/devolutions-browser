@@ -434,7 +434,10 @@ impl RdpewaClientHandler for WebAuthn {
             user_display_name: Some("User".to_owned()),
             authenticator_name: Some("Synthetic authenticator".to_owned()),
             transports: 16,
-            ..CredentialMetadata::default()
+            rp_name: None,
+            removable: false,
+            backed_up: false,
+            third_party_payment: false,
         }])
     }
 
