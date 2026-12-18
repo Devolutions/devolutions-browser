@@ -108,8 +108,7 @@ cargo run --manifest-path client/Cargo.toml -- --server-bin server/artifacts/bun
 
 ## Logo
 
-`assets/icon.svg` is the application icon, drawn on the Devolutions product icon grid (a 200-unit rounded square, a
-10.417-unit stroke): a browser window whose active tab opens into the page, with the web globe breaking out of its
-corner. `assets/logo.svg` adds the two-line wordmark in outlined Open Sans, and `assets/logo-dark.svg` is the same for
-dark backgrounds. `assets/icon.ico` holds 16 to 256 pixel renderings of `icon.svg`; the build embeds it in the Windows
-executable, and the window loads it from the data directory.
+`assets/icon.svg` is the circular Devolutions Browser spiral application icon. `assets/logo.svg` includes the
+outlined wordmark, and `assets/logo-dark.svg` is the variant for dark backgrounds. `assets/icon.ico` holds 16 to
+256 pixel renderings of `icon.svg`; the build embeds it in the Windows executable, and the window loads it from
+the data directory.
