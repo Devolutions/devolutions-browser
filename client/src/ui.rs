@@ -267,15 +267,33 @@ fn set_native_window_title(handle: isize, title: &str) {
 }
 
 /// Initiates a native Windows titlebar drag so dragging the empty tab strip moves and snaps the window.
+///
+/// Must be called on the UI thread outside any `state` mutex lock, `WINDOW_CHROME` borrow,
+/// `PixelSurface` callback, or `UiSender` channel drain, because `WM_NCLBUTTONDOWN(HTCAPTION)` enters
+/// a synchronous Win32 modal move loop that pumps Avalonia dispatcher callbacks and resize events.
 #[cfg(windows)]
 fn begin_window_drag(handle: isize) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, ReleaseCapture};
-    use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, SendMessageW, WM_NCLBUTTONDOWN};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetActiveWindow, GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, HTCAPTION, SM_SWAPBUTTON, SendMessageW, WM_NCLBUTTONDOWN,
+    };
 
-    // SAFETY: Called on the UI thread in response to a primary mouse press on our window;
-    // `ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` is the documented Win32 idiom for custom titlebar dragging.
+    // SAFETY: Called on the UI thread via `AppContext::post` in response to a primary mouse press on our
+    // window; `ReleaseCapture` + `WM_NCLBUTTONDOWN(HTCAPTION)` is the documented Win32 idiom for custom
+    // titlebar dragging. Checking `GetAsyncKeyState` avoids entering a modal move loop if the button was
+    // already released before this posted callback ran.
     unsafe {
+        let primary_vk = if GetSystemMetrics(SM_SWAPBUTTON) != 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        if (GetAsyncKeyState(i32::from(primary_vk.0)).cast_unsigned() & 0x8000) == 0 {
+            return;
+        }
         let hwnd = if handle != 0 {
             HWND(handle as *mut _)
         } else {
@@ -2468,6 +2486,8 @@ pub fn build(
 
     let surface = {
         let state = Arc::clone(&state);
+        #[cfg(windows)]
+        let ui_context = rustolonia::AppContext::clone(scope);
         scope.create_pixel_surface(move |input| {
             let mut state = state.lock().expect("window state lock poisoned");
             let Some(surface) = state.surface.clone() else {
@@ -2489,11 +2509,23 @@ pub fn build(
                     Ok(true)
                 }
                 SurfaceInput::Pointer(pointer) => {
-                    let taken = with_chrome(|window| chrome_pointer(&mut state, &surface, window, pointer))
+                    let outcome = with_chrome(|window| chrome_pointer(&mut state, &surface, window, pointer))
                         .transpose()?
-                        .unwrap_or(false);
-                    if !taken {
-                        pointer_input(&mut state, &surface, pointer)?;
+                        .unwrap_or(ChromePointer::Ignored);
+                    match outcome {
+                        ChromePointer::Ignored => {
+                            pointer_input(&mut state, &surface, pointer)?;
+                        }
+                        ChromePointer::Handled => {}
+                        #[cfg(windows)]
+                        ChromePointer::BeginWindowDrag(handle) => {
+                            // Drop `state` before posting; `begin_window_drag` runs a synchronous Win32
+                            // modal move loop that pumps UI channel messages and surface resize events.
+                            drop(state);
+                            if let Err(error) = ui_context.post(move || begin_window_drag(handle)) {
+                                tracing::warn!(%error, "Could not schedule native window drag");
+                            }
+                        }
                     }
                     Ok(true)
                 }
@@ -2736,15 +2768,22 @@ pub fn build(
     Ok(())
 }
 
-/// Hands pointer input over the chrome, or that started there, to the chrome; returns whether it took it.
+enum ChromePointer {
+    Ignored,
+    Handled,
+    #[cfg(windows)]
+    BeginWindowDrag(isize),
+}
+
+/// Hands pointer input over the chrome, or that started there, to the chrome.
 fn chrome_pointer(
     state: &mut State,
     surface: &PixelSurface,
     window: &mut WindowChrome,
     pointer: &PointerInput,
-) -> rustolonia::Result<bool> {
+) -> rustolonia::Result<ChromePointer> {
     if !window.chrome.shown() {
-        return Ok(false);
+        return Ok(ChromePointer::Ignored);
     }
     // Mouse X1 / X2 side buttons navigate Back / Forward anywhere over the window.
     if pointer.kind == PointerKind::Pressed && matches!(pointer.button, MouseButton::X1 | MouseButton::X2) {
@@ -2756,7 +2795,7 @@ fn chrome_pointer(
             };
             state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, cmd)]);
         }
-        return Ok(true);
+        return Ok(ChromePointer::Handled);
     }
     let scaling = state.metrics.scaling.max(0.1);
     let (x, y) = (pointer.x * scaling, pointer.y * scaling);
@@ -2786,7 +2825,7 @@ fn chrome_pointer(
                 .any(|button| pointer.is_pressed(button));
         }
         state.draw(surface, window)?;
-        return Ok(false);
+        return Ok(ChromePointer::Ignored);
     }
     // Middle-click on a tab closes it immediately (closing the last tab closes the window).
     if pointer.kind == PointerKind::Pressed && pointer.button == MouseButton::Middle {
@@ -2798,7 +2837,7 @@ fn chrome_pointer(
                 state.send_commands(vec![NowBrowserTabCommandMsg::new(tab_id, Command::CLOSE)]);
             }
         }
-        return Ok(true);
+        return Ok(ChromePointer::Handled);
     }
     if pointer.kind == PointerKind::Pressed && pointer.button == MouseButton::Right {
         window.overlays.tooltip.hide()?;
@@ -2832,7 +2871,7 @@ fn chrome_pointer(
             window.address_menu.open(surface.control(), &entries)?;
             state.draw(surface, window)?;
         }
-        return Ok(true);
+        return Ok(ChromePointer::Handled);
     }
     // Empty tab strip acts as the integrated window titlebar: double-click maximizes/restores, drag moves window.
     if pointer.kind == PointerKind::Pressed && pointer.button == MouseButton::Left {
@@ -2853,12 +2892,14 @@ fn chrome_pointer(
                     };
                     state.set_window_state(next);
                 }
-                return Ok(true);
+                return Ok(ChromePointer::Handled);
             }
             window.last_strip_click = Some((now, x, y));
             #[cfg(windows)]
-            begin_window_drag(state.window_handle);
-            return Ok(true);
+            let outcome = ChromePointer::BeginWindowDrag(state.window_handle);
+            #[cfg(not(windows))]
+            let outcome = ChromePointer::Handled;
+            return Ok(outcome);
         }
         window.last_strip_click = None;
     }
@@ -2911,7 +2952,7 @@ fn chrome_pointer(
         window.site_info.open(surface.control(), &[(summary, 0)])?;
     }
     state.draw(surface, window)?;
-    Ok(true)
+    Ok(ChromePointer::Handled)
 }
 
 /// Takes the keys of find in page: Ctrl+F opens the find bar, and F3 or Ctrl+G go to the next match, with Shift the
