@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (X.Y.Z, without a leading v)
+        required: true
+        type: string
+      dry_run:
+        description: Build unsigned artifacts without publishing
+        type: boolean
+        default: true
+
+concurrency:
+  group: browser-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Validate release version and branch
+        run: |
+          pattern='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$'
+          if [[ ! $VERSION =~ $pattern ]] || (( BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 65535 )); then
+            echo 'Version must be numeric X.Y.Z with no leading zeroes, within MSI limits (255.255.65535).' >&2
+            exit 1
+          fi
+          if [[ $DRY_RUN != true ]]; then
+            if [[ $GITHUB_REF != refs/heads/master ]]; then
+              echo 'Production releases must run from master.' >&2
+              exit 1
+            fi
+            # Fail on API errors as well as collisions; do not attach to an existing tag.
+            existing=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION" \
+              --jq ".[] | select(.ref == \"refs/tags/v$VERSION\") | .ref")
+            if [[ -n $existing ]]; then
+              echo "Tag v$VERSION already exists." >&2
+              exit 1
+            fi
+          fi
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+
+  package:
+    needs: preflight
+    uses: ./.github/workflows/package.yml
+    permissions:
+      contents: read
+      id-token: write
+    with:
+      version: ${{ inputs.version }}
+      sign: ${{ !inputs.dry_run }}
+
+  publish:
+    if: ${{ github.ref == 'refs/heads/master' && !inputs.dry_run }}
+    needs: package
+    environment: release-prod
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: browser-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify and publish release assets
+        run: |
+          packages=()
+          for arch in x64 arm64; do
+            prefix="devolutions-browser-$VERSION"
+            packages+=("$prefix-windows-$arch.zip" "$prefix-windows-$arch.msi" "$prefix-macos-$arch.dmg"
+              "$prefix-linux-$arch.tar.gz" "$prefix-linux-$arch.deb" "$prefix-linux-$arch.rpm")
+          done
+          for asset in "${packages[@]}"; do
+            test -s "$asset" || { echo "Missing release asset: $asset" >&2; exit 1; }
+          done
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+          gh release create "v$VERSION" "${packages[@]}" SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Devolutions Browser $VERSION" --generate-notes
+        working-directory: release
+        env:
+          VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ github.token }}

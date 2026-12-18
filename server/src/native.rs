@@ -167,7 +167,11 @@ pub enum Edit {
 }
 
 /// The certificate status bits that are errors, not notes such as EV or revocation checking.
-fn cert_errors() -> i32 {
+fn cert_status_bits(status: &CertStatus) -> u32 {
+    u32::from_ne_bytes(status.get_raw().to_ne_bytes())
+}
+
+fn cert_errors() -> u32 {
     [
         CertStatus::COMMON_NAME_INVALID,
         CertStatus::DATE_INVALID,
@@ -183,7 +187,7 @@ fn cert_errors() -> i32 {
         CertStatus::CT_COMPLIANCE_FAILED,
     ]
     .iter()
-    .fold(0, |bits, status| bits | status.get_raw())
+    .fold(0, |bits, status| bits | cert_status_bits(status))
 }
 
 /// Zoom level `level`, in CEF's steps of 20%, in percent.
@@ -2321,7 +2325,7 @@ impl Engine {
             .and_then(|entry| entry.sslstatus());
         let security = ssl.map(|ssl| SslInfo {
             secure: ssl.is_secure_connection() != 0,
-            cert_errors: ssl.cert_status().get_raw() & cert_errors() != 0,
+            cert_errors: cert_status_bits(&ssl.cert_status()) & cert_errors() != 0,
             mixed_content: ssl.content_status() != SslContentStatus::NORMAL_CONTENT,
             subject: ssl
                 .x509_certificate()

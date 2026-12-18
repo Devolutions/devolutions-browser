@@ -1,0 +1,18 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Devolutions Browser" Manufacturer="Devolutions Inc." Version="$(var.Version)"
+           UpgradeCode="A8FFFBC4-1431-4B86-AE2C-9C3BD829D18A" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Devolutions Browser is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Devolutions Browser">
+        <Files Directory="INSTALLFOLDER" Include="$(var.Payload)\**" />
+        <Component Id="StartMenuShortcut">
+          <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="Devolutions Browser"
+                    Target="[INSTALLFOLDER]devolutions-browser.exe" WorkingDirectory="INSTALLFOLDER" />
+          <RegistryValue Root="HKLM" Key="Software\Devolutions\Browser" Name="Installed"
+                         Value="1" Type="integer" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+  </Package>
+</Wix>

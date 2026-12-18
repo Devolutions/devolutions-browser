@@ -35,7 +35,7 @@ struct Args {
     /// directory.
     #[arg(long, value_name = "DIR", env = "DEVOLUTIONS_BROWSER_DATA_DIR")]
     data_dir: Option<PathBuf>,
-    /// The browser server executable for local profiles. Defaults to `devolutions-browser-server` next to this program.
+    /// The browser server executable for local profiles. Defaults to the bundled server.
     #[arg(long, value_name = "FILE", env = "DEVOLUTIONS_BROWSER_SERVER")]
     server_bin: Option<PathBuf>,
     /// Let this website use the camera and microphone without asking, or every website with `*`; repeat it for more.
@@ -159,5 +159,12 @@ fn remote_host(args: &Args, addr: &str) -> anyhow::Result<launch::Host> {
 fn default_server_bin() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot locate this program")?;
     let dir = exe.parent().context("this program has no directory")?;
+    #[cfg(target_os = "macos")]
+    {
+        let bundled = dir.join("../Helpers/devolutions-browser-server.app/Contents/MacOS/devolutions-browser-server");
+        if bundled.is_file() {
+            return Ok(bundled);
+        }
+    }
     Ok(dir.join(format!("devolutions-browser-server{}", std::env::consts::EXE_SUFFIX)))
 }

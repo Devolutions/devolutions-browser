@@ -1,0 +1,203 @@
+name: Package browser
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        default: 0.0.0
+      sign:
+        type: boolean
+        default: false
+
+jobs:
+  package:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    environment: >-
+      ${{ inputs.sign && matrix.platform == 'windows' && 'artifact-signing-prod' ||
+          inputs.sign && matrix.platform == 'macos' && 'macos-signing-prod' || 'package-build' }}
+    # Production credentials are never available to PR or branch CI.
+    if: >-
+      ${{ !inputs.sign ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' &&
+       github.workflow_ref == format('{0}/.github/workflows/release.yml@refs/heads/master', github.repository)) }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, arch: x64, runner: windows-2025 }
+          - { platform: windows, arch: arm64, runner: windows-11-arm }
+          - { platform: macos, arch: x64, runner: macos-15-intel }
+          - { platform: macos, arch: arm64, runner: macos-15 }
+          - { platform: linux, arch: x64, runner: ubuntu-24.04 }
+          - { platform: linux, arch: arm64, runner: ubuntu-24.04-arm }
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PACKAGE_VERSION: ${{ inputs.version }}
+      PACKAGE_ARCH: ${{ matrix.arch }}
+      PACKAGE_NAME: devolutions-browser-${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}
+      CARGO_INCREMENTAL: 0
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> ../target/client
+            server -> ../target/server
+          shared-key: package-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/browser-cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/cef-distro.json') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rustolonia-host
+          key: rustolonia-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('client/Cargo.lock') }}
+
+      - name: Check runner and prepare output
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ARCH -ne $env:PACKAGE_ARCH) {
+            throw "Expected $env:PACKAGE_ARCH runner, got $env:RUNNER_ARCH"
+          }
+          "PAYLOAD=$env:RUNNER_TEMP/browser-payload" >> $env:GITHUB_ENV
+          "OUTPUT=$env:RUNNER_TEMP/browser-packages" >> $env:GITHUB_ENV
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/browser-packages" | Out-Null
+        shell: pwsh
+
+      - uses: ./.github/actions/install-build-deps
+        if: ${{ runner.os != 'Linux' }}
+
+      - name: Install Linux packaging and runtime libraries
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config nasm rpm \
+            libasound2-dev libgtk-3-dev libnss3-dev libgbm-dev \
+            libx11-dev libx11-xcb-dev libxcb-dri3-dev libxcomposite-dev libxdamage-dev \
+            libxext-dev libxfixes-dev libxrandr-dev libxrender-dev libxss-dev libxtst-dev \
+            libxkbcommon-dev fonts-dejavu-core \
+            libasound2t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
+            libgtk-3-0t64 libgbm1 libnss3 libx11-xcb1 libxcb-dri3-0 libxcomposite1 \
+            libxdamage1 libxrandr2 libxkbcommon0 libxss1 libxtst6 libxshmfence1
+
+      - uses: actions/cache@v4
+        if: ${{ runner.os == 'Windows' }}
+        with:
+            path: ${{ runner.temp }}/wix
+            key: wix-${{ runner.os }}-${{ runner.arch }}-5.0.2
+
+      - name: Build client and bundle patched CEF server
+        run: ./package/stage.ps1 -Payload $env:PAYLOAD -HostCache "$env:RUNNER_TEMP/rustolonia-host"
+        shell: pwsh
+
+      - name: Azure OIDC login
+        if: ${{ inputs.sign && runner.os == 'Windows' }}
+        uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign Windows executables
+        if: ${{ inputs.sign && runner.os == 'Windows' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE_NAME }}
+          files: |
+            ${{ env.PAYLOAD }}/devolutions-browser.exe
+            ${{ env.PAYLOAD }}/devolutions-browser-server.exe
+            ${{ env.PAYLOAD }}/devolutions-browser-server.dll
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          cache-dependencies: false
+
+      - name: Build Windows ZIP and MSI
+        if: ${{ runner.os == 'Windows' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/wix/wix.exe")) {
+            dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 5.0.2
+          }
+          & "$env:RUNNER_TEMP/wix/wix.exe" build ./package/browser.wxs -arch $env:PACKAGE_ARCH `
+            -d "Version=$env:PACKAGE_VERSION" -d "Payload=$env:PAYLOAD" -out "$env:OUTPUT/$env:PACKAGE_NAME.msi"
+          tar -a -cf "$env:OUTPUT/$env:PACKAGE_NAME.zip" -C $env:PAYLOAD .
+          $entries = tar -tf "$env:OUTPUT/$env:PACKAGE_NAME.zip"
+          foreach ($file in 'devolutions-browser.exe', 'devolutions-browser-server.exe', 'libcef.dll', 'rustolonia_host.dll') {
+            if ($entries -notcontains "./$file") { throw "Windows ZIP is missing $file" }
+          }
+        shell: pwsh
+
+      - name: Sign Windows installer
+        if: ${{ inputs.sign && runner.os == 'Windows' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.TRUSTED_SIGNING_ACCOUNT_NAME }}
+          certificate-profile-name: ${{ secrets.TRUSTED_SIGNING_PROFILE_NAME }}
+          files: ${{ env.OUTPUT }}/${{ env.PACKAGE_NAME }}.msi
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          cache-dependencies: false
+
+      - name: Verify Windows signatures and timestamps
+        if: ${{ inputs.sign && runner.os == 'Windows' }}
+        run: |
+          foreach ($file in "$env:PAYLOAD/devolutions-browser.exe", "$env:PAYLOAD/devolutions-browser-server.exe",
+              "$env:PAYLOAD/devolutions-browser-server.dll", "$env:OUTPUT/$env:PACKAGE_NAME.msi") {
+            $signature = Get-AuthenticodeSignature -LiteralPath $file
+            if ($signature.Status -ne 'Valid' -or -not $signature.TimeStamperCertificate) {
+              throw "Signature or timestamp verification failed for ${file}: $($signature.StatusMessage)"
+            }
+          }
+        shell: pwsh
+
+      - name: Build macOS DMG
+        if: ${{ runner.os == 'macOS' }}
+        run: bash package/macos/build.sh "$PAYLOAD" "$OUTPUT/$PACKAGE_NAME.dmg" "$PACKAGE_VERSION" "$PACKAGE_ARCH" "$SIGN"
+        shell: bash
+        env:
+          SIGN: ${{ inputs.sign }}
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_DEVELOPER_ID: ${{ secrets.APPLE_DEVELOPER_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+
+      - name: Verify Linux runtime dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          missing=0
+          while IFS= read -r -d '' library; do
+            output=$(ldd "$library") || { echo "$output" >&2; exit 1; }
+            if grep -q 'not found' <<< "$output"; then
+              echo "Unresolved runtime dependency in $library:" >&2
+              echo "$output" >&2
+              missing=1
+            fi
+          done < <(find "$PAYLOAD" -type f -name '*.so*' -print0)
+          test "$missing" -eq 0
+
+      - name: Build Linux tar.gz, DEB and RPM
+        if: ${{ runner.os == 'Linux' }}
+        run: bash package/linux/build.sh "$PAYLOAD" "$OUTPUT" "$PACKAGE_VERSION" "$PACKAGE_ARCH"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: browser-${{ matrix.platform }}-${{ matrix.arch }}
+          path: ${{ env.OUTPUT }}
+          if-no-files-found: error
+          compression-level: 0

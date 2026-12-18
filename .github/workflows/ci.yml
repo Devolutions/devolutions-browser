@@ -1,11 +1,12 @@
 name: CI
 
 # Checks formatting, lints and runs the unit and integration tests of the three
-# workspaces. The browser suites, which need a packaged bundle, run in the CEF
-# browser workflow.
+# workspaces, and builds unsigned distribution artifacts. The browser suites
+# still run independently in the CEF browser workflow.
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   push:
     branches:
       - master
@@ -19,6 +20,57 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  package:
+    if: >-
+      ${{ github.event_name != 'pull_request' ||
+      contains(github.event.pull_request.labels.*.name, 'full-package') }}
+    uses: ./.github/workflows/package.yml
+    permissions:
+      contents: read
+      id-token: write
+
+  cross-platform-check:
+    name: Cross-platform check (${{ matrix.platform }})
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux, runner: ubuntu-24.04 }
+          - { platform: macos, runner: macos-15-intel }
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> target
+            server -> target
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/browser-cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/cef-distro.json') }}
+
+      - name: Install Linux build dependencies
+        if: ${{ runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config nasm libasound2-dev
+
+      - name: Fetch the patched CEF release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./server/fetch-cef.ps1 -Directory "$env:RUNNER_TEMP/browser-cef"
+
+      - name: Check client and server
+        run: |
+          cargo check --locked --release --manifest-path client/Cargo.toml
+          cargo check --locked --release --manifest-path server/Cargo.toml --features runtime
+
   format:
     name: Format
     runs-on: ubuntu-latest
@@ -38,7 +90,11 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - uses: ./.github/actions/install-build-deps
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            chrome -> target
+            client -> target
 
       - name: Lint and test
         shell: pwsh
@@ -47,7 +103,7 @@ jobs:
           foreach ($workspace in 'chrome', 'client') {
             cargo clippy --locked --manifest-path "$workspace/Cargo.toml" --all-targets -- -D warnings
             if ($LASTEXITCODE -ne 0) { throw "$workspace clippy failed" }
-            cargo test --locked --manifest-path "$workspace/Cargo.toml"
+            cargo test --locked --profile ci-test --manifest-path "$workspace/Cargo.toml"
             if ($LASTEXITCODE -ne 0) { throw "$workspace tests failed" }
           }
 
@@ -57,6 +113,16 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v6
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            server -> target
+
+      - uses: actions/cache@v4
+        with:
+          path: server/dependencies/cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/cef-distro.json') }}
 
       # Without NASM, OpenH264 builds without its SIMD assembly.
       - uses: ./.github/actions/install-build-deps
@@ -79,5 +145,5 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
           cargo clippy --locked --manifest-path server/Cargo.toml --features runtime --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'server clippy failed' }
-          cargo test --locked --manifest-path server/Cargo.toml --features runtime
+          cargo test --locked --profile ci-test --manifest-path server/Cargo.toml --features runtime
           if ($LASTEXITCODE -ne 0) { throw 'server tests failed' }

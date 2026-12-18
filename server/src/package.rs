@@ -26,9 +26,9 @@ fn main() -> anyhow::Result<()> {
         .map_or_else(|| PathBuf::from("artifacts/bundle"), PathBuf::from);
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     let features = if cfg!(feature = "device-simulator") {
-        "runtime,device-simulator"
+        "runtime,device-simulator,bundle"
     } else {
-        "runtime"
+        "runtime,bundle"
     };
     command.args(["build", "--locked", "--features", features]);
     if release {
