@@ -443,25 +443,39 @@ pub fn parse_origin_list(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Writes `value` as pretty JSON to `path` via a sibling temporary file so partial writes never corrupt storage.
+/// Writes `value` as pretty JSON to `path` via a unique sibling temporary file so partial or concurrent writes
+/// never corrupt storage.
 pub fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
     let bytes = serde_json::to_vec_pretty(value).context("serialize JSON")?;
+    let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut temp_name = path.file_name().map_or_else(|| "tmp".into(), ToOwned::to_owned);
-    temp_name.push(format!(".tmp.{}", std::process::id()));
+    temp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
     let temp = path.with_file_name(temp_name);
-    {
+    let write_result = (|| -> Result<()> {
         let mut file = fs::File::create(&temp).with_context(|| format!("create {}", temp.display()))?;
         file.write_all(&bytes)
             .with_context(|| format!("write {}", temp.display()))?;
         file.sync_all().with_context(|| format!("sync {}", temp.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
     }
     // Windows fs::rename fails if destination exists on some filesystems; remove first if needed.
     if let Err(err) = fs::rename(&temp, path) {
         let _ = fs::remove_file(path);
-        fs::rename(&temp, path).with_context(|| format!("replace {} ({err})", path.display()))?;
+        if let Err(retry_err) = fs::rename(&temp, path) {
+            let _ = fs::remove_file(&temp);
+            return Err(retry_err).with_context(|| format!("replace {} ({err})", path.display()));
+        }
     }
     Ok(())
 }
@@ -533,5 +547,18 @@ mod tests {
         assert_eq!(loaded.width, WindowBounds::MIN_WIDTH);
         assert_eq!(loaded.height, WindowBounds::MAX_HEIGHT);
         assert!(loaded.maximized);
+    }
+
+    #[test]
+    fn write_json_atomic_replaces_cleanly_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        for idx in 0..8 {
+            write_json_atomic(&path, &json!({ "seq": idx })).unwrap();
+        }
+        let parsed: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed["seq"], json!(7));
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1, "no temporary files should remain after atomic writes");
     }
 }

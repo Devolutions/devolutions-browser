@@ -31,8 +31,10 @@ stay in the remote desktop.
 
 ## Profiles
 
-A profile is a directory holding a browser's data: cookies, site storage, history, site permissions and cache. Profiles
-live in `Devolutions\Browser\Profiles` under the user's local data directory (`--data-dir` changes the root):
+A profile directory stores client-managed browser data (`settings.json`, `bookmarks.json`, `history.json`,
+`downloads.json`, `session.json`, and `site_prefs.json` for per-origin zoom levels and remembered site permissions),
+and for locally spawned servers also holds the CEF profile data (cookies, site storage, and cache). Profiles live in
+`Devolutions\Browser\Profiles` under the user's local data directory (`--data-dir` changes the root):
 
 ```powershell
 devolutions-browser --profile Work
@@ -42,16 +44,16 @@ devolutions-browser --profile Work
 devolutions-browser --list-profiles
 ```
 
-One server uses a profile at a time. Opening a profile starts a server on it, or joins the server already using it,
-which `ironrdp-browser.host.json` in the profile names. A server started this way keeps its pages for two minutes after
-the last window closes, so reopening the profile brings them back.
+One local server uses a profile at a time. Opening a local profile starts a server on it, or joins the server already
+using it, which `ironrdp-browser.host.json` in the profile names. A server started this way keeps its pages for two
+minutes after the last window closes, so reopening the profile brings them back.
 
 ## Local connections
 
 On Windows a local server listens on a named pipe whose security descriptor admits only the user who started it, and
 which refuses remote clients. TLS and NLA still run inside the pipe: the server generates a password and a self-signed
 certificate in its run directory (`Devolutions\Browser\Runs\run-*`), which only that user can read, and the client pins
-the certificate instead of trusting it.
+the certificate instead of trusting it. Stale inactive run directories are pruned automatically on launch.
 
 On macOS and Linux the client crates have no Unix socket transport yet, so a local server listens on a loopback port the
 system picks, with the same generated credentials and pinned certificate.
@@ -90,6 +92,11 @@ input, because the window toolkit does not tell them apart.
 ```powershell
 devolutions-browser --connect rbi.example.com:3399 --username browser --password-file password.txt --certificate server.pem
 ```
+
+By default, `--connect` uses a local client profile (`Default`, or `--profile <name>`) so settings, bookmarks,
+browsing history, download history, open tabs (session restore), per-origin zoom levels, and remembered site
+permissions persist locally even when the remote server is ephemeral. Cookies, web storage, and caches remain on the
+remote server. Pass `--guest` with `--connect` to disable all local profile reads and writes.
 
 ## Build
 

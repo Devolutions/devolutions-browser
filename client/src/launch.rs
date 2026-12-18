@@ -6,16 +6,21 @@
 //! on with, readable only by the user who started it. A client either finds that server or starts one, which then
 //! outlives the window for a while so that reopening it brings back the same pages.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context as _;
 
 /// The lock and host files the server keeps in a profile it uses.
-const LOCK_FILE: &str = "ironrdp-browser.lock";
-const HOST_FILE: &str = "ironrdp-browser.host.json";
+pub(crate) const LOCK_FILE: &str = "ironrdp-browser.lock";
+pub(crate) const HOST_FILE: &str = "ironrdp-browser.host.json";
+/// How many recent inactive server run directories are kept for log inspection.
+const KEEP_RECENT_RUNS: usize = 5;
+/// Minimum age before an inactive `run-*` directory is pruned, protecting recently spawned guest servers.
+const STALE_RUN_MIN_AGE: Duration = Duration::from_secs(120);
 /// The user name the server accepts with its generated password.
 const USERNAME: &str = "browser";
 /// How long a server started for a window keeps its pages after the last window closes.
@@ -251,6 +256,8 @@ fn spawn_server(
     options: &LaunchOptions,
 ) -> anyhow::Result<Host> {
     std::fs::create_dir_all(runs).with_context(|| format!("failed to create {}", runs.display()))?;
+    let profiles_root = runs.parent().map(|root| root.join("Profiles"));
+    prune_stale_runs(runs, profiles_root.as_deref());
     let suffix = random_suffix()?;
     let artifacts = runs.join(format!("run-{suffix}"));
     std::fs::create_dir(&artifacts).with_context(|| format!("failed to create {}", artifacts.display()))?;
@@ -359,6 +366,79 @@ fn random_suffix() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
+/// Removes old inactive `run-*` artifact directories under `runs` while preserving active profile runs and the most
+/// recent logs for debugging.
+pub fn prune_stale_runs(runs: &Path, profiles_root: Option<&Path>) {
+    let mut active = HashSet::new();
+    if let Some(profiles_root) = profiles_root
+        && let Ok(entries) = std::fs::read_dir(profiles_root)
+    {
+        for entry in entries.flatten() {
+            let dir = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if let Ok(Some(artifacts)) = running_server(&dir) {
+                active.insert(normalized_path(&artifacts));
+            }
+        }
+    }
+    let removed = prune_stale_runs_with_policy(runs, &active, KEEP_RECENT_RUNS, STALE_RUN_MIN_AGE, SystemTime::now());
+    if removed > 0 {
+        tracing::debug!(removed, "Pruned stale browser server run directories");
+    }
+}
+
+fn normalized_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn prune_stale_runs_with_policy(
+    runs: &Path,
+    active: &HashSet<PathBuf>,
+    keep_recent: usize,
+    min_age: Duration,
+    now: SystemTime,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(runs) else {
+        return 0;
+    };
+    let mut candidates: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name.starts_with("run-")))
+        .filter_map(|entry| {
+            let path = entry.path();
+            if active.contains(&normalized_path(&path)) {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut removed = 0;
+    for (modified, path) in candidates.into_iter().skip(keep_recent) {
+        if now.duration_since(modified).is_ok_and(|age| age < min_age) {
+            continue;
+        }
+        // Remove the log file first: on Windows a live server holding stdout/stderr open on `server.log` prevents
+        // deletion, so we avoid partially stripping an active Guest run.
+        let log = path.join("server.log");
+        if log.exists() && std::fs::remove_file(&log).is_err() {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -427,5 +507,36 @@ mod tests {
         assert!(!layout.is_profile_running("Work 2"));
         layout.delete_profile("Work 2").expect("delete inactive");
         assert!(layout.profiles().is_empty());
+    }
+
+    #[test]
+    fn prune_stale_runs_keeps_active_and_recent_directories() {
+        let dir = tempfile::tempdir().expect("runs");
+        let runs = dir.path();
+
+        let active_dir = runs.join("run-active");
+        std::fs::create_dir(&active_dir).unwrap();
+        std::fs::write(active_dir.join("server.log"), b"live").unwrap();
+
+        let mut inactive = Vec::new();
+        for idx in 0..4 {
+            let p = runs.join(format!("run-old-{idx}"));
+            std::fs::create_dir(&p).unwrap();
+            std::fs::write(p.join("server.log"), b"old").unwrap();
+            inactive.push(p);
+        }
+        let unrelated = runs.join("keep-me");
+        std::fs::create_dir(&unrelated).unwrap();
+
+        let mut active = HashSet::new();
+        active.insert(normalized_path(&active_dir));
+        let future = SystemTime::now() + Duration::from_secs(600);
+        let removed = prune_stale_runs_with_policy(runs, &active, 2, Duration::from_secs(120), future);
+
+        assert_eq!(removed, 2, "should keep 2 newest inactive runs and delete 2 older ones");
+        assert!(active_dir.exists(), "active run directory must never be pruned");
+        assert!(unrelated.exists(), "non-run-* directory must never be pruned");
+        let remaining_inactive = inactive.iter().filter(|p| p.exists()).count();
+        assert_eq!(remaining_inactive, 2);
     }
 }
