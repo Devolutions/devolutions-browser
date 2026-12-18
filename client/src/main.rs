@@ -8,15 +8,21 @@ mod chrome;
 mod clip;
 #[cfg(windows)]
 mod devices;
+mod favicons;
 mod keymap;
 mod launch;
 mod now;
+mod omnibox;
+mod overlays;
 mod panels;
 mod prompts;
 mod session;
+mod settings;
+mod storage;
 mod ui;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::builder::BoolishValueParser;
@@ -28,6 +34,9 @@ struct Args {
     /// The profile to open: its pages, cookies, history and site permissions persist across runs.
     #[arg(long, default_value = "Default", env = "DEVOLUTIONS_BROWSER_PROFILE")]
     profile: String,
+    /// Open an ephemeral Guest window whose cookies, history and session are discarded on exit.
+    #[arg(long, conflicts_with = "connect")]
+    guest: bool,
     /// List the profiles on this machine and exit.
     #[arg(long)]
     list_profiles: bool,
@@ -83,39 +92,124 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let (title, connect): (String, ui::Connect) = match &args.connect {
-        Some(addr) => {
-            let host = remote_host(&args, addr)?;
-            (format!("{addr} - Devolutions Browser"), Box::new(move |_| Ok(host)))
-        }
-        None => {
-            let profile = layout.profile(&args.profile)?;
-            let server_bin = match &args.server_bin {
-                Some(path) => path.clone(),
-                None => default_server_bin()?,
-            };
-            let runs = layout.runs.clone();
-            let policy = launch::DevicePolicy {
-                media: args.allow_media.clone(),
-                location: args.allow_location.clone(),
-            };
-            (
-                format!("{} - Devolutions Browser", args.profile),
-                // The server starts at the window's size, so the first frame needs no resize.
-                Box::new(move |size| launch::local_host(&server_bin, &profile, &runs, size, &policy)),
-            )
-        }
-    };
+    let window_bounds = settings::WindowBounds::load(&settings::WindowBounds::path(&layout.root));
+
+    let (title, profile_ctx, share_location, connect): (String, ui::ProfileContext, bool, ui::Connect) =
+        match &args.connect {
+            Some(addr) => {
+                let host = remote_host(&args, addr)?;
+                let ctx = ui::ProfileContext {
+                    layout: layout.clone(),
+                    profile_name: addr.clone(),
+                    profile_dir: None,
+                    guest: false,
+                    remote: true,
+                    server_bin: args.server_bin.clone(),
+                    window_bounds,
+                };
+                (
+                    format!("{addr} - Devolutions Browser"),
+                    ctx,
+                    !args.allow_location.is_empty(),
+                    Arc::new(move |_| Ok(host.clone())),
+                )
+            }
+            None if args.guest => {
+                let server_bin = match &args.server_bin {
+                    Some(path) => path.clone(),
+                    None => default_server_bin()?,
+                };
+                let runs = layout.runs.clone();
+                let cli_media = args.allow_media.clone();
+                let cli_location = args.allow_location.clone();
+                let share_location = !cli_location.is_empty();
+                let ctx = ui::ProfileContext {
+                    layout: layout.clone(),
+                    profile_name: "Guest".to_owned(),
+                    profile_dir: None,
+                    guest: true,
+                    remote: false,
+                    server_bin: args.server_bin.clone(),
+                    window_bounds,
+                };
+                let connect: ui::Connect = Arc::new(move |size| {
+                    let options = launch::LaunchOptions {
+                        policy: launch::DevicePolicy {
+                            media: cli_media.clone(),
+                            location: cli_location.clone(),
+                        },
+                        initial_url: None,
+                        ..launch::LaunchOptions::default()
+                    };
+                    launch::guest_host(&server_bin, &runs, size, &options)
+                });
+                ("Guest - Devolutions Browser".to_owned(), ctx, share_location, connect)
+            }
+            None => {
+                let profile = layout.profile(&args.profile)?;
+                let initial_settings = settings::Settings::load(&settings::Settings::path(&profile));
+                let server_bin = match &args.server_bin {
+                    Some(path) => path.clone(),
+                    None => default_server_bin()?,
+                };
+                let runs = layout.runs.clone();
+                let cli_media = args.allow_media.clone();
+                let cli_location = args.allow_location.clone();
+                let share_location = !cli_location.is_empty() || !initial_settings.allow_location.is_empty();
+                let profile_for_connect = profile.clone();
+                let ctx = ui::ProfileContext {
+                    layout: layout.clone(),
+                    profile_name: args.profile.clone(),
+                    profile_dir: Some(profile),
+                    guest: false,
+                    remote: false,
+                    server_bin: args.server_bin.clone(),
+                    window_bounds,
+                };
+                let connect: ui::Connect = Arc::new(move |size| {
+                    let current = settings::Settings::load(&settings::Settings::path(&profile_for_connect));
+                    let mut media = current.allow_media.clone();
+                    media.extend(cli_media.iter().cloned());
+                    let mut location = current.allow_location.clone();
+                    location.extend(cli_location.iter().cloned());
+                    let initial_url = match current.startup {
+                        settings::StartupBehavior::NewTab => current.effective_new_tab_url().map(str::to_owned),
+                        settings::StartupBehavior::Homepage => Some(current.effective_homepage().to_owned()),
+                        settings::StartupBehavior::RestoreTabs => {
+                            storage::SessionStore::load(&storage::SessionStore::path(&profile_for_connect))
+                                .tabs
+                                .first()
+                                .map(|tab| tab.url.clone())
+                                .or_else(|| current.effective_new_tab_url().map(str::to_owned))
+                        }
+                    };
+                    let options = launch::LaunchOptions {
+                        policy: launch::DevicePolicy { media, location },
+                        proxy_server: current.proxy_server.clone(),
+                        proxy_bypass_list: current.proxy_bypass_list.clone(),
+                        idle_timeout_seconds: current.idle_timeout_seconds,
+                        initial_url,
+                    };
+                    launch::local_host(&server_bin, &profile_for_connect, &runs, size, &options)
+                });
+                let window_title = if args.profile.eq_ignore_ascii_case("Default") {
+                    "Devolutions Browser".to_owned()
+                } else {
+                    format!("{} - Devolutions Browser", args.profile)
+                };
+                (window_title, ctx, share_location, connect)
+            }
+        };
 
     let options = ui::Options {
-        share_location: !args.allow_location.is_empty(),
+        share_location,
         client_chrome: args.client_chrome,
         client_prompts: args.client_prompts,
     };
     let icon = window_icon(&layout.root);
     rustolonia::App::load_from_env()?
         .with_application_name("Devolutions Browser")?
-        .run(move |scope| ui::build(scope, &title, icon.as_deref(), options, connect))?;
+        .run(move |scope| ui::build(scope, &title, icon.as_deref(), options, profile_ctx, connect))?;
     Ok(())
 }
 
@@ -153,6 +247,7 @@ fn remote_host(args: &Args, addr: &str) -> anyhow::Result<launch::Host> {
             .to_owned(),
         certificate: launch::leaf_certificate(&pem)?,
         artifacts: PathBuf::new(),
+        joined_existing: false,
     })
 }
 

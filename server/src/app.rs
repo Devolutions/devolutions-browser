@@ -1483,6 +1483,14 @@ fn run_browser(
                         engine.edit(id, edit);
                         continue;
                     }
+                    TabStep::Move { id, index } => {
+                        let _ = model.move_tab(id, index);
+                        continue;
+                    }
+                    TabStep::SetPinned { id, pinned } => {
+                        let _ = model.set_pinned(id, pinned);
+                        continue;
+                    }
                     TabStep::Open(url) => {
                         let before = model.active_id();
                         perform(
@@ -1680,6 +1688,14 @@ enum TabStep {
         id: i32,
         edit: native::Edit,
     },
+    Move {
+        id: i32,
+        index: usize,
+    },
+    SetPinned {
+        id: i32,
+        pinned: bool,
+    },
 }
 
 /// The steps that carry out `command`. Commands the browser does not offer, and commands for tabs it does not have,
@@ -1721,6 +1737,14 @@ fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) 
         (Command::STOP, Some(id)) => Some(TabStep::Act(Action::Stop { id })),
         (Command::ACTIVATE, Some(id)) => Some(TabStep::Act(Action::Activate { id })),
         (Command::CLOSE, Some(id)) => Some(TabStep::Act(Action::CloseTab { id })),
+        (Command::MOVE, Some(id)) => Some(TabStep::Move {
+            id,
+            index: usize::try_from(command.value).unwrap_or(usize::MAX),
+        }),
+        (Command::SET_PINNED, Some(id)) => Some(TabStep::SetPinned {
+            id,
+            pinned: command.value != 0,
+        }),
         (Command::PRINT, Some(id)) => Some(TabStep::Act(Action::Print { id })),
         (Command::FIND, Some(id)) if !command.text.is_empty() => Some(TabStep::Find {
             id,
@@ -1894,6 +1918,7 @@ fn tab_states(
             });
             state.state.set(NowBrowserTabFlags::ACTIVE, tab.id == model.active_id());
             state.state.set(NowBrowserTabFlags::LOADING, tab.loading);
+            state.state.set(NowBrowserTabFlags::PINNED, tab.pinned);
             state.state.set(NowBrowserTabFlags::CAN_GO_BACK, tab.can_go_back);
             state.state.set(NowBrowserTabFlags::CAN_GO_FORWARD, tab.can_go_forward);
             let (info, progress) = extra(tab.id);
@@ -2543,9 +2568,10 @@ mod tab_command_tests {
         );
         assert_eq!(steps(Command::EDIT, 8), [TabStep::Edit { id, edit: Edit::Delete }]);
         assert!(steps(Command::EDIT, 9).is_empty());
-        assert!(
-            steps(Command::SET_PINNED, 1).is_empty(),
-            "the browser does not pin tabs"
+        assert_eq!(steps(Command::SET_PINNED, 1), [TabStep::SetPinned { id, pinned: true }]);
+        assert_eq!(
+            steps(Command::SET_PINNED, 0),
+            [TabStep::SetPinned { id, pinned: false }]
         );
     }
 
@@ -2618,6 +2644,33 @@ mod tab_command_tests {
         assert_eq!((b.context.tab_id, b.index), (u32::try_from(second).unwrap(), 1));
         assert!(b.state.contains(now_browser_pdu::NowBrowserTabFlags::ACTIVE));
         assert_eq!(b.security, now_browser_pdu::NowBrowserSecurity::INTERNAL);
+    }
+
+    #[test]
+    fn move_and_pin_tab_commands_reorder_within_groups() {
+        use now_browser_pdu::{NowBrowserTabCommand as Command, NowBrowserTabCommandMsg as Msg, NowBrowserTabFlags};
+
+        let mut model = Model::new(320, 240).unwrap();
+        let a = model.active_id();
+        let b = model.new_tab("https://b.test/").unwrap();
+        let c = model.new_tab("https://c.test/").unwrap();
+
+        let mut pin_c = Msg::new(u32::try_from(c).unwrap(), Command::SET_PINNED);
+        pin_c.value = 1;
+        assert_eq!(tab_steps(&model, &pin_c), [TabStep::SetPinned { id: c, pinned: true }]);
+        assert!(model.set_pinned(c, true));
+        assert_eq!(model.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [c, a, b]);
+
+        let mut move_b = Msg::new(u32::try_from(b).unwrap(), Command::MOVE);
+        move_b.value = 0;
+        assert_eq!(tab_steps(&model, &move_b), [TabStep::Move { id: b, index: 0 }]);
+        // Regular tab cannot cross ahead of pinned tab `c`.
+        assert!(model.move_tab(b, 0));
+        assert_eq!(model.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [c, b, a]);
+
+        let states = tab_states(&model, &|_| (crate::native::TabInfo::default(), None));
+        assert!(states[0].state.contains(NowBrowserTabFlags::PINNED));
+        assert!(!states[1].state.contains(NowBrowserTabFlags::PINNED));
     }
 }
 

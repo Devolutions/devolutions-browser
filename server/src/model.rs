@@ -132,6 +132,7 @@ pub struct Tab {
     pub title: String,
     pub url: String,
     pub loading: bool,
+    pub pinned: bool,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub error: Option<String>,
@@ -559,6 +560,7 @@ impl Model {
             title: String::new(),
             url: url.to_owned(),
             loading: false,
+            pinned: false,
             can_go_back: false,
             can_go_forward: false,
             error: None,
@@ -598,6 +600,42 @@ impl Model {
             self.blur_address();
         }
         Ok(())
+    }
+
+    /// Moves tab `id` to `target` within its pinned/unpinned group, returning whether order changed.
+    pub fn move_tab(&mut self, id: i32, target: usize) -> bool {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        let pinned = self.tabs[from].pinned;
+        let pinned_count = self.tabs.iter().filter(|tab| tab.pinned).count();
+        let (min_idx, max_idx) = if pinned {
+            (0, pinned_count.saturating_sub(1))
+        } else {
+            (pinned_count, self.tabs.len().saturating_sub(1))
+        };
+        let to = target.clamp(min_idx, max_idx);
+        if from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
+
+    /// Pins or unpins tab `id`, relocating it to the pinned/unpinned boundary as Chrome and Edge do.
+    pub fn set_pinned(&mut self, id: i32, pinned: bool) -> bool {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        if self.tabs[from].pinned == pinned {
+            return false;
+        }
+        let mut tab = self.tabs.remove(from);
+        tab.pinned = pinned;
+        let insert_at = self.tabs.iter().filter(|entry| entry.pinned).count();
+        self.tabs.insert(insert_at, tab);
+        true
     }
 
     pub fn update_tab(
@@ -956,8 +994,16 @@ impl Model {
             ToolbarCommand::Forward => (id != 0).then_some(Action::Forward { id }),
             ToolbarCommand::Reload => (id != 0).then_some(Action::Reload { id }),
             ToolbarCommand::Stop => (id != 0).then_some(Action::Stop { id }),
-            // The browser's own chrome shows no sound, zoom or site information.
-            ToolbarCommand::ToggleMute(_) | ToolbarCommand::ResetZoom | ToolbarCommand::SiteInfo => None,
+            // The browser's own chrome shows no sound, zoom, site information, or desktop shell controls.
+            ToolbarCommand::ToggleMute(_)
+            | ToolbarCommand::ResetZoom
+            | ToolbarCommand::SiteInfo
+            | ToolbarCommand::Home
+            | ToolbarCommand::ToggleBookmark
+            | ToolbarCommand::Downloads
+            | ToolbarCommand::Profiles
+            | ToolbarCommand::Menu
+            | ToolbarCommand::MoveTab { .. } => None,
         })
     }
 
@@ -1032,6 +1078,7 @@ impl Model {
                     title: strip_title(&tab.title, &tab.url).to_owned(),
                     loading: tab.loading,
                     active: tab.id == self.active,
+                    pinned: tab.pinned,
                     ..TabState::default()
                 })
                 .collect(),
@@ -1177,8 +1224,12 @@ impl Model {
         match self.toolbar.address_mut().key(key, modifiers) {
             AddressKey::Unhandled => KeyResult::Unhandled,
             AddressKey::Consumed => KeyResult::Consumed,
-            AddressKey::Submit(url) if url.is_empty() || self.active == 0 => KeyResult::Consumed,
-            AddressKey::Submit(url) => KeyResult::Action(Action::Navigate { tab: self.active, url }),
+            AddressKey::Submit(url) | AddressKey::SubmitNewTab(url) if url.is_empty() || self.active == 0 => {
+                KeyResult::Consumed
+            }
+            AddressKey::Submit(url) | AddressKey::SubmitNewTab(url) => {
+                KeyResult::Action(Action::Navigate { tab: self.active, url })
+            }
             AddressKey::Copy(text) => KeyResult::Action(Action::Copy { text }),
             AddressKey::Paste => KeyResult::Action(Action::Paste),
             AddressKey::Cancel => {

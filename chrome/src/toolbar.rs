@@ -7,18 +7,20 @@
 //! The UI tree lives in the thread's rustolonia arena, so a `Toolbar` must stay on the thread that created it.
 
 use std::cell::RefCell;
+use std::fmt;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use rustolonia_core::Value;
 use rustolonia_core::offscreen::{OffscreenView, PixelRect, PointerButton};
 use rustolonia_core::props::p;
 use rustolonia_core::tree::{NodeId, with_ui};
-use rustolonia_core::value::Transform;
+use rustolonia_core::value::{Bitmap, Transform};
 
-use crate::address::AddressField;
+use crate::address::{AddressField, display_url};
 use crate::style::{
-    BACK, CLOSE, FORWARD, GLOBE, Hit, INFO, LOCK, PLUS, RELOAD, SPEAKER, SPEAKER_MUTED, SPINNER, STOP, STYLES,
-    classify, device_length, install_theme, set, set_class,
+    BACK, CLOSE, DOWNLOAD, FORWARD, GLOBE, HOME, Hit, INFO, LOCK, MENU, PLUS, PROFILE, RELOAD, SPEAKER, SPEAKER_MUTED,
+    SPINNER, STAR, STOP, STYLES, Theme, classify, device_length, install_theme, set, set_class,
 };
 
 /// The tab strip and toolbar's height, in device-independent pixels.
@@ -26,23 +28,67 @@ pub const BAR_HEIGHT: f64 = 80.0;
 /// The tab strip's height, in device-independent pixels.
 pub const TAB_STRIP_HEIGHT: f64 = 40.0;
 /// The most tabs the strip shows.
-pub const TAB_SLOTS: usize = 8;
+pub const TAB_SLOTS: usize = 48;
 /// Steps of the loading indicator's turn.
 pub const SPINNER_STEPS: u32 = 24;
 
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(500);
+const MULTI_CLICK_DISTANCE: f64 = 6.0;
+const TAB_DRAG_THRESHOLD: f64 = 10.0;
+
 const LEFT_MARGIN: f64 = 8.0;
 const NEW_TAB_WIDTH: f64 = 36.0;
+const PINNED_TAB_WIDTH: f64 = 40.0;
 const MAX_TAB_WIDTH: f64 = 240.0;
-const MIN_TAB_WIDTH: f64 = 40.0;
+const MIN_TAB_WIDTH: f64 = 32.0;
 /// Below this width an inactive tab hides its close button, as the title needs the room.
 const CLOSE_BUTTON_MIN_TAB_WIDTH: f64 = 76.0;
+
+/// A decoded per-tab favicon bitmap, identified by a caller-supplied content key for O(1) equality checks.
+#[derive(Clone)]
+pub struct Favicon {
+    id: u64,
+    bitmap: Rc<Bitmap>,
+}
+
+impl Favicon {
+    /// Builds a favicon from straight RGBA8 pixel data.
+    pub fn from_rgba(id: u64, width: u32, height: u32, rgba: &[u8]) -> Option<Self> {
+        let bitmap = Bitmap::from_rgba(width, height, rgba)?;
+        Some(Self { id, bitmap })
+    }
+
+    /// Decodes an encoded image (PNG, JPEG, BMP, GIF, WebP) into a favicon.
+    pub fn decode(id: u64, bytes: &[u8]) -> Option<Self> {
+        let bitmap = Bitmap::decode(bytes)?;
+        Some(Self { id, bitmap })
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl PartialEq for Favicon {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for Favicon {}
+
+impl fmt::Debug for Favicon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Favicon").field("id", &self.id).finish()
+    }
+}
 
 /// The page a new tab opens on before the user types an address.
 pub const BLANK_PAGE: &str = "about:blank";
 
 /// What a tab's strip entry calls it: its title, else its address while that says more than a blank page.
 pub fn strip_title<'a>(title: &'a str, url: &'a str) -> &'a str {
-    if !title.is_empty() {
+    if !title.is_empty() && title != BLANK_PAGE {
         title
     } else if url == BLANK_PAGE {
         ""
@@ -67,6 +113,21 @@ pub enum ToolbarCommand {
     ResetZoom,
     /// The lock or information icon in the address field, which shows how the page is connected.
     SiteInfo,
+    /// The home button, which navigates to the configured homepage.
+    Home,
+    /// The bookmark star button inside the address field.
+    ToggleBookmark,
+    /// The downloads button on the toolbar.
+    Downloads,
+    /// The profile switcher pill on the toolbar.
+    Profiles,
+    /// The main browser menu button on the toolbar.
+    Menu,
+    /// Drag-reordered the tab at `from` to slot `to`.
+    MoveTab {
+        from: usize,
+        to: usize,
+    },
 }
 
 /// Whether a tab makes sound.
@@ -109,7 +170,9 @@ pub struct TabState {
     pub title: String,
     pub loading: bool,
     pub active: bool,
+    pub pinned: bool,
     pub audio: TabAudio,
+    pub favicon: Option<Favicon>,
 }
 
 /// What the browser reports for the tab strip and toolbar.
@@ -132,6 +195,24 @@ pub struct Page {
     pub zoom_percent: u32,
     /// How far the active tab loaded, in thousandths, while it loads and reports it.
     pub progress: Option<u32>,
+    /// Independent back button state; falls back to [`Self::navigable`] when `None`.
+    pub can_go_back: Option<bool>,
+    /// Independent forward button state; falls back to [`Self::navigable`] when `None`.
+    pub can_go_forward: Option<bool>,
+    /// Shows the Home button next to Reload.
+    pub show_home: bool,
+    /// Shows the bookmark star inside the address field.
+    pub show_bookmark: bool,
+    /// Whether the active page is bookmarked (fills the star icon).
+    pub bookmarked: bool,
+    /// Shows the Downloads toolbar button.
+    pub show_downloads: bool,
+    /// Highlights the Downloads button while transfers are in progress.
+    pub downloads_active: bool,
+    /// Shows the compact profile avatar icon button.
+    pub show_profile: bool,
+    /// Shows the main browser menu button.
+    pub show_menu: bool,
 }
 
 /// What the tab strip and toolbar show: the page and the address field.
@@ -143,12 +224,15 @@ struct BarState {
     /// The address selection as (anchor, caret), in characters.
     selection: (usize, usize),
     secure: bool,
+    theme: Theme,
+    caption_inset_tenths: i32,
 }
 
 struct TabNodes {
     button: NodeId,
     title: NodeId,
     icon: NodeId,
+    favicon: NodeId,
     spinner: NodeId,
     audio: NodeId,
     speaker: NodeId,
@@ -165,13 +249,36 @@ struct BarNodes {
     reload: NodeId,
     reload_icon: NodeId,
     stop_icon: NodeId,
+    home: NodeId,
     address_box: NodeId,
     address: NodeId,
+    site_info: NodeId,
     lock: NodeId,
     info: NodeId,
     zoom: NodeId,
     zoom_text: NodeId,
+    bookmark: NodeId,
+    bookmark_icon: NodeId,
+    downloads: NodeId,
+    downloads_icon: NodeId,
+    profile: NodeId,
+    menu: NodeId,
     progress: NodeId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AddressClick {
+    at: Instant,
+    x: f64,
+    y: f64,
+    streak: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TabDrag {
+    index: usize,
+    start_x: f64,
+    active: bool,
 }
 
 /// Where a press of the primary button went.
@@ -188,6 +295,8 @@ enum Press {
 pub struct Toolbar {
     scale: f64,
     width: u32,
+    theme: Theme,
+    caption_inset: f64,
     view: OffscreenView,
     nodes: BarNodes,
     commands: Rc<RefCell<Vec<ToolbarCommand>>>,
@@ -195,9 +304,13 @@ pub struct Toolbar {
     address: AddressField,
     /// What was last pushed to the view, to skip unchanged updates.
     shown: Option<BarState>,
+    /// Logical `(left, right)` DIP span of each visible tab, for drag-to-reorder.
+    tab_spans: Vec<(f64, f64)>,
+    drag_tab: Option<TabDrag>,
     press: Press,
     /// Whether the view has the pointer.
     hovered: bool,
+    last_address_click: Option<AddressClick>,
 }
 
 impl Toolbar {
@@ -216,6 +329,7 @@ impl Toolbar {
                     button: find(&format!("Tab{index}"))?,
                     title: find(&format!("TabTitle{index}"))?,
                     icon: find(&format!("TabIcon{index}"))?,
+                    favicon: find(&format!("TabFavicon{index}"))?,
                     spinner: find(&format!("TabSpinner{index}"))?,
                     audio: find(&format!("TabAudio{index}"))?,
                     speaker: find(&format!("TabSpeaker{index}"))?,
@@ -225,6 +339,7 @@ impl Toolbar {
                 })
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        let site_info = find("SiteInfo")?;
         let nodes = BarNodes {
             tabs,
             new_tab: find("NewTab")?,
@@ -233,12 +348,20 @@ impl Toolbar {
             reload: find("Reload")?,
             reload_icon: find("ReloadIcon")?,
             stop_icon: find("StopIcon")?,
+            home: find("Home")?,
             address_box: find("AddressBox")?,
             address: find("Address")?,
+            site_info,
             lock: find("Lock")?,
             info: find("Info")?,
             zoom: find("Zoom")?,
             zoom_text: find("ZoomText")?,
+            bookmark: find("Bookmark")?,
+            bookmark_icon: find("BookmarkIcon")?,
+            downloads: find("Downloads")?,
+            downloads_icon: find("DownloadsIcon")?,
+            profile: find("Profile")?,
+            menu: find("Menu")?,
             progress: find("Progress")?,
         };
         let commands = Rc::new(RefCell::new(Vec::new()));
@@ -252,7 +375,12 @@ impl Toolbar {
             on(tab.audio, ToolbarCommand::ToggleMute(index));
         }
         on(nodes.zoom, ToolbarCommand::ResetZoom);
-        on(find("SiteInfo")?, ToolbarCommand::SiteInfo);
+        on(nodes.bookmark, ToolbarCommand::ToggleBookmark);
+        on(nodes.downloads, ToolbarCommand::Downloads);
+        on(nodes.profile, ToolbarCommand::Profiles);
+        on(nodes.menu, ToolbarCommand::Menu);
+        on(nodes.home, ToolbarCommand::Home);
+        on(site_info, ToolbarCommand::SiteInfo);
         on(nodes.new_tab, ToolbarCommand::NewTab);
         on(nodes.back, ToolbarCommand::Back);
         on(nodes.forward, ToolbarCommand::Forward);
@@ -272,14 +400,19 @@ impl Toolbar {
         let mut toolbar = Self {
             scale,
             width,
+            theme: Theme::Light,
+            caption_inset: 0.0,
             view,
             nodes,
             commands,
             page: Page::default(),
             address: AddressField::default(),
             shown: None,
+            tab_spans: Vec::new(),
+            drag_tab: None,
             press: Press::Released,
             hovered: false,
+            last_address_click: None,
         };
         toolbar.view.update();
         Ok(toolbar)
@@ -292,6 +425,35 @@ impl Toolbar {
     /// The toolbar's height in device pixels.
     pub fn height(&self) -> u32 {
         self.view.pixel_size().1
+    }
+
+    /// Sets the visual color theme of the toolbar and tab strip.
+    pub fn set_theme(&mut self, theme: Theme) {
+        if self.theme == theme {
+            return;
+        }
+        self.theme = theme;
+        self.refresh();
+    }
+
+    /// Current visual color theme.
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// Reserves `inset` logical DIPs on the right of the tab strip for window caption buttons (minimize/maximize/close).
+    pub fn set_caption_inset(&mut self, inset: f64) {
+        let inset = inset.max(0.0);
+        if (self.caption_inset - inset).abs() < 0.5 {
+            return;
+        }
+        self.caption_inset = inset;
+        self.refresh();
+    }
+
+    /// Drains any pending commands emitted during pointer moves (such as drag-to-reorder).
+    pub fn take_commands(&mut self) -> Vec<ToolbarCommand> {
+        std::mem::take(&mut *self.commands.borrow_mut())
     }
 
     /// Draws text in `family`, a font family the font database holds (see [`crate::load_font`]).
@@ -346,6 +508,8 @@ impl Toolbar {
                 Security::Unknown => self.address.text().starts_with("https://"),
                 security => security == Security::Secure,
             },
+            theme: self.theme,
+            caption_inset_tenths: (self.caption_inset * 10.0).round() as i32,
         };
         if self.shown.as_ref() == Some(&state) {
             return;
@@ -353,16 +517,48 @@ impl Toolbar {
         let page = &state.page;
         let logical_width = f64::from(self.width) / self.scale;
         let count = page.tabs.len().min(TAB_SLOTS);
-        let room = logical_width - LEFT_MARGIN - NEW_TAB_WIDTH - 8.0;
-        let tab_width = (room / count.max(1) as f64).clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH).floor();
+        let pinned_count = page.tabs.iter().take(count).filter(|tab| tab.pinned).count();
+        let regular_count = count.saturating_sub(pinned_count);
+        let room = (logical_width - LEFT_MARGIN - NEW_TAB_WIDTH - self.caption_inset - 8.0).max(0.0);
+        let regular_room = (room - pinned_count as f64 * PINNED_TAB_WIDTH).max(0.0);
+        let regular_tab_width = if regular_count > 0 {
+            (regular_room / regular_count as f64)
+                .clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH)
+                .floor()
+        } else {
+            MAX_TAB_WIDTH
+        };
+        self.tab_spans.clear();
+        let mut cursor_x = LEFT_MARGIN;
+        for tab in page.tabs.iter().take(count) {
+            let width = if tab.pinned {
+                PINNED_TAB_WIDTH
+            } else {
+                regular_tab_width
+            };
+            self.tab_spans.push((cursor_x, cursor_x + width));
+            cursor_x += width;
+        }
         let previous = self.shown.take();
+        let window = self.view.window();
         let address = self.nodes.address;
         let focused_before = previous.as_ref().is_some_and(|shown| shown.focused);
+        let shown_address = if state.focused {
+            state.address.clone()
+        } else {
+            display_url(&state.address)
+        };
         with_ui(|ui| {
+            set_class(ui, window, "dark", state.theme == Theme::Dark);
             for (index, nodes) in self.nodes.tabs.iter().enumerate() {
                 let tab = page.tabs.get(index);
                 set(ui, nodes.button, p::IS_VISIBLE, Value::Bool(tab.is_some()));
                 let Some(tab) = tab else { continue };
+                let tab_width = if tab.pinned {
+                    PINNED_TAB_WIDTH
+                } else {
+                    regular_tab_width
+                };
                 set(ui, nodes.button, p::WIDTH, Value::Double(tab_width));
                 set_class(ui, nodes.button, "active", tab.active);
                 let title = if tab.title.is_empty() {
@@ -370,8 +566,16 @@ impl Toolbar {
                 } else {
                     tab.title.as_str()
                 };
+                set(ui, nodes.title, p::IS_VISIBLE, Value::Bool(!tab.pinned));
                 set(ui, nodes.title, p::TEXT, Value::from(title));
-                set(ui, nodes.icon, p::IS_VISIBLE, Value::Bool(!tab.loading));
+                let has_favicon = !tab.loading && tab.favicon.is_some();
+                set(ui, nodes.favicon, p::IS_VISIBLE, Value::Bool(has_favicon));
+                if let Some(favicon) = tab.favicon.as_ref()
+                    && has_favicon
+                {
+                    set(ui, nodes.favicon, p::SOURCE, Value::Image(Rc::clone(&favicon.bitmap)));
+                }
+                set(ui, nodes.icon, p::IS_VISIBLE, Value::Bool(!tab.loading && !has_favicon));
                 set(ui, nodes.spinner, p::IS_VISIBLE, Value::Bool(tab.loading));
                 if tab.loading {
                     let angle = f64::from(page.spinner % SPINNER_STEPS) * 360.0 / f64::from(SPINNER_STEPS);
@@ -382,13 +586,13 @@ impl Toolbar {
                         Value::Transform(Rc::new(Transform::Rotate { angle })),
                     );
                 }
-                let close = tab.active || CLOSE_BUTTON_MIN_TAB_WIDTH <= tab_width;
+                let close = !tab.pinned && (tab.active || CLOSE_BUTTON_MIN_TAB_WIDTH <= tab_width);
                 set(ui, nodes.close, p::IS_VISIBLE, Value::Bool(close));
                 set(
                     ui,
                     nodes.audio,
                     p::IS_VISIBLE,
-                    Value::Bool(tab.audio != TabAudio::Silent),
+                    Value::Bool(!tab.pinned && tab.audio != TabAudio::Silent),
                 );
                 set(
                     ui,
@@ -409,9 +613,13 @@ impl Toolbar {
                 set(ui, nodes.separator, p::IS_VISIBLE, Value::Bool(separator));
             }
             set(ui, self.nodes.new_tab, p::IS_VISIBLE, Value::Bool(page.can_add_tab));
-            for button in [self.nodes.back, self.nodes.forward, self.nodes.reload] {
-                set(ui, button, p::IS_ENABLED, Value::Bool(page.navigable));
-            }
+            let back_enabled = page.can_go_back.unwrap_or(page.navigable);
+            let forward_enabled = page.can_go_forward.unwrap_or(page.navigable);
+            set(ui, self.nodes.back, p::IS_ENABLED, Value::Bool(back_enabled));
+            set(ui, self.nodes.forward, p::IS_ENABLED, Value::Bool(forward_enabled));
+            set(ui, self.nodes.reload, p::IS_ENABLED, Value::Bool(page.navigable));
+            set(ui, self.nodes.home, p::IS_VISIBLE, Value::Bool(page.show_home));
+            set(ui, self.nodes.home, p::IS_ENABLED, Value::Bool(page.navigable));
             set(ui, self.nodes.reload_icon, p::IS_VISIBLE, Value::Bool(!page.loading));
             set(ui, self.nodes.stop_icon, p::IS_VISIBLE, Value::Bool(page.loading));
             set(
@@ -442,6 +650,23 @@ impl Toolbar {
                 p::TEXT,
                 Value::from(format!("{}%", page.zoom_percent).as_str()),
             );
+            set(
+                ui,
+                self.nodes.bookmark,
+                p::IS_VISIBLE,
+                Value::Bool(page.show_bookmark && !state.focused),
+            );
+            set(ui, self.nodes.bookmark, p::IS_ENABLED, Value::Bool(page.navigable));
+            set_class(ui, self.nodes.bookmark_icon, "star-filled", page.bookmarked);
+            set(
+                ui,
+                self.nodes.downloads,
+                p::IS_VISIBLE,
+                Value::Bool(page.show_downloads),
+            );
+            set_class(ui, self.nodes.downloads_icon, "accent", page.downloads_active);
+            set(ui, self.nodes.profile, p::IS_VISIBLE, Value::Bool(page.show_profile));
+            set(ui, self.nodes.menu, p::IS_VISIBLE, Value::Bool(page.show_menu));
             let progress = page
                 .progress
                 .filter(|_| page.loading)
@@ -457,13 +682,13 @@ impl Toolbar {
                     Value::Double((logical_width * fraction).floor()),
                 );
             }
-            set(ui, address, p::TEXT, Value::from(state.address.as_str()));
+            set(ui, address, p::TEXT, Value::from(shown_address.as_str()));
         });
         if state.focused != focused_before || previous.is_none() {
             self.view.focus(state.focused.then_some(address), false);
         }
         // Focus can move the caret, so the selection goes in after it.
-        let (anchor, caret) = state.selection;
+        let (anchor, caret) = if state.focused { state.selection } else { (0, 0) };
         with_ui(|ui| {
             // A caret index clears the selection, which the selection end then extends from the anchor.
             ui.set(address, p::CARET_INDEX, Value::Int(char_count(anchor)));
@@ -517,6 +742,143 @@ impl Toolbar {
         })
     }
 
+    /// Tooltip text for the interactive control at (`x`, `y`) device pixels, if any.
+    pub fn hover_tip(&self, x: f64, y: f64) -> Option<String> {
+        let hit = self.view.hit_test(x, y)?;
+        let secure = match self.page.security {
+            Security::Unknown => self.address.text().starts_with("https://"),
+            security => security == Security::Secure,
+        };
+        with_ui(|ui| {
+            let mut node = Some(hit);
+            while let Some(current) = node {
+                if current == self.nodes.back {
+                    return Some("Back (Alt+Left)".to_owned());
+                }
+                if current == self.nodes.forward {
+                    return Some("Forward (Alt+Right)".to_owned());
+                }
+                if current == self.nodes.reload {
+                    return Some(if self.page.loading {
+                        "Stop loading (Esc)".to_owned()
+                    } else {
+                        "Reload (Ctrl+R)".to_owned()
+                    });
+                }
+                if current == self.nodes.home {
+                    return Some("Home (Alt+Home)".to_owned());
+                }
+                if current == self.nodes.site_info {
+                    return Some(match self.page.security {
+                        Security::Dangerous => "Dangerous site".to_owned(),
+                        _ if secure => "Connection is secure".to_owned(),
+                        _ => "Site information".to_owned(),
+                    });
+                }
+                if current == self.nodes.zoom {
+                    return Some(format!("Reset zoom ({}% -> 100%)", self.page.zoom_percent));
+                }
+                if current == self.nodes.bookmark {
+                    return Some(if self.page.bookmarked {
+                        "Edit bookmark (Ctrl+D)".to_owned()
+                    } else {
+                        "Bookmark this tab (Ctrl+D)".to_owned()
+                    });
+                }
+                if current == self.nodes.downloads {
+                    return Some("Downloads (Ctrl+J)".to_owned());
+                }
+                if current == self.nodes.profile {
+                    return Some("Profiles".to_owned());
+                }
+                if current == self.nodes.menu {
+                    return Some("Menu (Alt+F)".to_owned());
+                }
+                if current == self.nodes.new_tab {
+                    return Some("New tab (Ctrl+T)".to_owned());
+                }
+                for (index, tab_nodes) in self.nodes.tabs.iter().enumerate() {
+                    let Some(tab) = self.page.tabs.get(index) else {
+                        continue;
+                    };
+                    if current == tab_nodes.close {
+                        return Some("Close tab (Ctrl+W)".to_owned());
+                    }
+                    if current == tab_nodes.audio {
+                        return Some(if tab.audio == TabAudio::Muted {
+                            "Unmute tab".to_owned()
+                        } else {
+                            "Mute tab".to_owned()
+                        });
+                    }
+                    if current == tab_nodes.button {
+                        let title = if tab.title.is_empty() {
+                            "New Tab"
+                        } else {
+                            tab.title.as_str()
+                        };
+                        return Some(title.to_owned());
+                    }
+                }
+                node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
+            }
+            None
+        })
+    }
+
+    fn tab_button_at(&self, x: f64, y: f64) -> Option<usize> {
+        let hit = self.view.hit_test(x, y)?;
+        with_ui(|ui| {
+            let mut node = Some(hit);
+            while let Some(current) = node {
+                for (index, tab) in self.nodes.tabs.iter().enumerate() {
+                    if current == tab.close || current == tab.audio {
+                        return None;
+                    }
+                    if current == tab.button {
+                        return (index < self.page.tabs.len()).then_some(index);
+                    }
+                }
+                node = ui.parent(current).or_else(|| ui.node(current).inheritance_parent);
+            }
+            None
+        })
+    }
+
+    fn drag_target_slot(&self, logical_x: f64, from: usize) -> Option<usize> {
+        let count = self.page.tabs.len().min(self.tab_spans.len());
+        if from >= count || count < 2 {
+            return None;
+        }
+        let pinned = self.page.tabs[from].pinned;
+        let pinned_count = self.page.tabs.iter().take(count).filter(|tab| tab.pinned).count();
+        let (min_idx, max_idx) = if pinned {
+            (0, pinned_count.saturating_sub(1))
+        } else {
+            (pinned_count, count.saturating_sub(1))
+        };
+        if min_idx >= max_idx {
+            return None;
+        }
+        if logical_x < self.tab_spans[min_idx].0 {
+            return Some(min_idx);
+        }
+        if logical_x >= self.tab_spans[max_idx].1 {
+            return Some(max_idx);
+        }
+        for idx in min_idx..=max_idx {
+            let (left, right) = self.tab_spans[idx];
+            let mid = (left + right) * 0.5;
+            if idx < from && logical_x < mid {
+                return Some(idx);
+            }
+            if idx > from && logical_x > mid {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
     fn inside(&self, x: f64, y: f64) -> bool {
         let (width, height) = self.view.pixel_size();
         0.0 <= x && x < f64::from(width) && 0.0 <= y && y < f64::from(height)
@@ -525,6 +887,27 @@ impl Toolbar {
     /// Moves the pointer to (`x`, `y`) device pixels, which the toolbar follows for hover and for drags that started
     /// on it.
     pub fn pointer_move(&mut self, x: f64, y: f64) {
+        if self.press == Press::Bar
+            && let Some(mut drag) = self.drag_tab
+        {
+            if !drag.active && (x - drag.start_x).abs() >= TAB_DRAG_THRESHOLD * self.scale {
+                drag.active = true;
+            }
+            if drag.active {
+                let logical_x = x / self.scale;
+                if let Some(target) = self.drag_target_slot(logical_x, drag.index)
+                    && target != drag.index
+                {
+                    self.commands.borrow_mut().push(ToolbarCommand::MoveTab {
+                        from: drag.index,
+                        to: target,
+                    });
+                    drag.index = target;
+                    drag.start_x = x;
+                }
+            }
+            self.drag_tab = Some(drag);
+        }
         if self.press == Press::Bar || self.inside(x, y) {
             self.hovered = true;
             self.view.pointer_move(x, y);
@@ -554,13 +937,20 @@ impl Toolbar {
         self.press != Press::Released
     }
 
+    /// Whether (`x`, `y`) device pixels is on empty background inside the tab strip row.
+    pub fn on_empty_tab_strip(&self, x: f64, y: f64) -> bool {
+        let strip_bottom = f64::from(device_length(TAB_STRIP_HEIGHT, self.scale));
+        self.inside(x, y) && y < strip_bottom && self.hit(x, y) == Hit::Background
+    }
+
     /// Presses or releases the primary button at (`x`, `y`) device pixels, and returns what that clicked.
     ///
     /// Tabs activate as they are pressed, other buttons when released over them. A press anywhere but the address
     /// field blurs it; a press on it focuses it with everything selected, and once it has focus, presses and drags
-    /// place the caret and select.
+    /// place the caret and select. Double-clicking selects a word; triple-clicking selects all.
     pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool) -> Vec<ToolbarCommand> {
         if !pressed {
+            self.drag_tab = None;
             match std::mem::replace(&mut self.press, Press::Released) {
                 Press::Released => {}
                 Press::Focused => self.pointer_move(x, y),
@@ -574,21 +964,56 @@ impl Toolbar {
         let hit = self.hit(x, y);
         if hit == Hit::Address && !self.address.focused() {
             self.address.focus();
+            self.last_address_click = None;
+            self.drag_tab = None;
             self.refresh();
             self.press = Press::Focused;
             self.pointer_move(x, y);
             return Vec::new();
         }
         if hit != Hit::Address {
+            self.last_address_click = None;
             let url = self.page.url.clone();
             self.address.blur(&url);
             self.refresh();
         }
+        self.drag_tab = self.tab_button_at(x, y).map(|index| TabDrag {
+            index,
+            start_x: x,
+            active: false,
+        });
         self.press = Press::Bar;
         self.hovered = true;
         self.view.pointer_move(x, y);
         self.view.pointer_button(x, y, PointerButton::Left, true);
         self.sync_selection();
+        if hit == Hit::Address && self.address.focused() {
+            let now = Instant::now();
+            let streak = match self.last_address_click {
+                Some(prev)
+                    if now.duration_since(prev.at) <= MULTI_CLICK_WINDOW
+                        && (x - prev.x).abs() <= MULTI_CLICK_DISTANCE * self.scale
+                        && (y - prev.y).abs() <= MULTI_CLICK_DISTANCE * self.scale =>
+                {
+                    if prev.streak >= 3 {
+                        1
+                    } else {
+                        prev.streak + 1
+                    }
+                }
+                _ => 1,
+            };
+            self.last_address_click = Some(AddressClick { at: now, x, y, streak });
+            if streak == 2 {
+                self.address.select_word_at_cursor();
+                self.refresh();
+                self.press = Press::Focused;
+            } else if streak == 3 {
+                self.address.select_all();
+                self.refresh();
+                self.press = Press::Focused;
+            }
+        }
         std::mem::take(&mut *self.commands.borrow_mut())
     }
 
@@ -632,11 +1057,12 @@ fn tab_xaml(index: usize) -> String {
       <Button Name="Tab{index}" Classes="chrome tab" IsVisible="False">
         <Grid ColumnDefinitions="Auto,*,Auto,Auto" Margin="9,0,7,3">
           <Grid Width="16" Height="16" VerticalAlignment="Center">
+            <Image Name="TabFavicon{index}" Width="16" Height="16" IsVisible="False"/>
             <Path Name="TabIcon{index}" Classes="icon tiny" Data="{GLOBE}"/>
             <Path Name="TabSpinner{index}" Classes="icon spinner" Data="{SPINNER}" IsVisible="False"/>
           </Grid>
-          <TextBlock Name="TabTitle{index}" Grid.Column="1" Margin="8,0,4,0" VerticalAlignment="Center"
-                     FontSize="12" Foreground="#242424" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          <TextBlock Name="TabTitle{index}" Classes="tab-title" Grid.Column="1" Margin="8,0,4,0"
+                     VerticalAlignment="Center" FontSize="12" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
           <Button Name="TabAudio{index}" Grid.Column="2" Classes="chrome small" Margin="0,0,2,0" IsVisible="False">
             <Grid>
               <Path Name="TabSpeaker{index}" Classes="icon tiny" Data="{SPEAKER}" StrokeThickness="1"/>
@@ -647,8 +1073,8 @@ fn tab_xaml(index: usize) -> String {
           <Button Name="TabClose{index}" Grid.Column="3" Classes="chrome small">
             <Path Classes="icon tiny" Data="{CLOSE}" StrokeThickness="1"/>
           </Button>
-          <Border Name="TabSeparator{index}" Grid.Column="3" Width="1" Height="20" Margin="0,0,-8,0"
-                  HorizontalAlignment="Right" VerticalAlignment="Center" Background="#9A9A9A" IsVisible="False"/>
+          <Border Name="TabSeparator{index}" Classes="tab-sep" Grid.Column="3" Width="1" Height="20" Margin="0,0,-8,0"
+                  HorizontalAlignment="Right" VerticalAlignment="Center" IsVisible="False"/>
         </Grid>
       </Button>"##
     )
@@ -658,10 +1084,10 @@ fn bar_xaml() -> String {
     let tabs: String = (0..TAB_SLOTS).map(tab_xaml).collect();
     format!(
         r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Background="#E3E3E3" FontFamily="$Default">
+        Classes="strip-window" FontFamily="$Default">
   {STYLES}
   <Grid RowDefinitions="{TAB_STRIP_HEIGHT},*">
-    <Border Height="1" VerticalAlignment="Bottom" Background="#D1D1D1"/>
+    <Border Classes="strip-divider" Height="1" VerticalAlignment="Bottom"/>
     <StackPanel Orientation="Horizontal" Margin="{LEFT_MARGIN},0,0,0">
       {tabs}
       <Button Name="NewTab" Classes="chrome strip" Width="28" Height="28" Margin="7,0,0,2"
@@ -669,9 +1095,9 @@ fn bar_xaml() -> String {
         <Path Classes="icon" Data="{PLUS}" StrokeThickness="1.1"/>
       </Button>
     </StackPanel>
-    <Border Grid.Row="1" Background="#FFFFFF" BorderBrush="#E0E0E0" BorderThickness="0,0,0,1">
+    <Border Classes="toolbar-bar" Grid.Row="1" BorderThickness="0,0,0,1">
       <Grid>
-      <Border Name="Progress" Height="2" HorizontalAlignment="Left" VerticalAlignment="Bottom" Background="#0F6CBD"
+      <Border Name="Progress" Classes="progress-bar" Height="2" HorizontalAlignment="Left" VerticalAlignment="Bottom"
               IsVisible="False"/>
       <DockPanel Margin="5,0,8,0">
         <Button Name="Back" Classes="chrome tool" DockPanel.Dock="Left">
@@ -686,17 +1112,33 @@ fn bar_xaml() -> String {
             <Path Name="StopIcon" Classes="icon" Data="{STOP}" IsVisible="False"/>
           </Grid>
         </Button>
+        <Button Name="Home" Classes="chrome tool" DockPanel.Dock="Left" IsVisible="False">
+          <Path Classes="icon" Data="{HOME}"/>
+        </Button>
+        <Button Name="Menu" Classes="chrome tool" DockPanel.Dock="Right" IsVisible="False">
+          <Path Classes="icon" Data="{MENU}"/>
+        </Button>
+        <Button Name="Profile" Classes="chrome tool" DockPanel.Dock="Right" IsVisible="False">
+          <Path Classes="icon" Data="{PROFILE}"/>
+        </Button>
+        <Button Name="Downloads" Classes="chrome tool" DockPanel.Dock="Right" IsVisible="False">
+          <Path Name="DownloadsIcon" Classes="icon" Data="{DOWNLOAD}"/>
+        </Button>
         <Border Name="AddressBox" Classes="address" Height="32" CornerRadius="16"
-                Margin="6,0,0,0" VerticalAlignment="Center" Cursor="Ibeam">
-          <DockPanel Margin="10,0,14,0">
+                Margin="6,0,6,0" VerticalAlignment="Center" Cursor="Ibeam">
+          <DockPanel Margin="10,0,10,0">
             <Button Name="SiteInfo" Classes="chrome small" DockPanel.Dock="Left" Margin="-2,0,6,0" Cursor="Arrow">
               <Grid Width="16">
                 <Path Name="Lock" Classes="icon faint" Data="{LOCK}" StrokeThickness="1.1"/>
                 <Path Name="Info" Classes="icon faint" Data="{INFO}" StrokeThickness="1.1" IsVisible="False"/>
               </Grid>
             </Button>
+            <Button Name="Bookmark" Classes="chrome small" DockPanel.Dock="Right" Margin="4,0,0,0" Cursor="Arrow"
+                    IsVisible="False">
+              <Path Name="BookmarkIcon" Classes="icon faint" Data="{STAR}" StrokeThickness="1.1"/>
+            </Button>
             <Button Name="Zoom" Classes="chrome badge" DockPanel.Dock="Right" Cursor="Arrow" IsVisible="False">
-              <TextBlock Name="ZoomText" FontSize="12" Foreground="#424242" VerticalAlignment="Center"/>
+              <TextBlock Name="ZoomText" Classes="zoom-text" FontSize="12" VerticalAlignment="Center"/>
             </Button>
             <TextBox Name="Address" Classes="address"/>
           </DockPanel>
@@ -825,5 +1267,98 @@ mod tests {
         let changed = toolbar.render(&mut frame, stride);
         assert!(!changed.is_empty());
         assert!(changed.iter().all(|rect| rect.y + rect.height <= 40), "{changed:?}");
+    }
+
+    #[test]
+    fn back_and_forward_enable_independently() {
+        let mut toolbar = Toolbar::new(640, 1.0).unwrap();
+        let mut state = page(1);
+        state.can_go_back = Some(true);
+        state.can_go_forward = Some(false);
+        toolbar.show(&state);
+        assert_eq!(toolbar.history_button(23.0, 60.0), Some(HistoryButton::Back));
+        assert_eq!(toolbar.history_button(59.0, 60.0), None);
+        state.can_go_back = Some(false);
+        state.can_go_forward = Some(true);
+        toolbar.show(&state);
+        assert_eq!(toolbar.history_button(23.0, 60.0), None);
+        assert_eq!(toolbar.history_button(59.0, 60.0), Some(HistoryButton::Forward));
+    }
+
+    #[test]
+    fn desktop_toolbar_buttons_report_clicks_and_empty_strip_detects_background() {
+        let mut toolbar = Toolbar::new(1280, 1.0).unwrap();
+        let mut state = page(2);
+        state.show_home = true;
+        state.show_bookmark = true;
+        state.show_downloads = true;
+        state.show_profile = true;
+        state.show_menu = true;
+        toolbar.show(&state);
+
+        let click_find = |tb: &mut Toolbar, expected: ToolbarCommand| {
+            (0..1280).step_by(4).map(f64::from).any(|x| {
+                if tb.hit(x, 60.0) != Hit::Button {
+                    return false;
+                }
+                let mut cmds = tb.pointer_button(x, 60.0, true);
+                cmds.extend(tb.pointer_button(x, 60.0, false));
+                cmds.contains(&expected)
+            })
+        };
+        assert!(click_find(&mut toolbar, ToolbarCommand::Home));
+        assert!(click_find(&mut toolbar, ToolbarCommand::ToggleBookmark));
+        assert!(click_find(&mut toolbar, ToolbarCommand::Downloads));
+        assert!(click_find(&mut toolbar, ToolbarCommand::Profiles));
+        assert!(click_find(&mut toolbar, ToolbarCommand::Menu));
+
+        assert!(toolbar.on_empty_tab_strip(900.0, 20.0));
+        assert!(!toolbar.on_empty_tab_strip(60.0, 20.0));
+        assert!(!toolbar.on_empty_tab_strip(900.0, 60.0));
+    }
+
+    #[test]
+    fn tab_strip_supports_forty_eight_tabs() {
+        assert_eq!(TAB_SLOTS, 48);
+        let mut toolbar = Toolbar::new(1600, 1.0).unwrap();
+        toolbar.show(&page(TAB_SLOTS));
+        assert_eq!(toolbar.tab_at(12.0, 20.0), Some(0));
+    }
+
+    #[test]
+    fn pinned_tabs_use_compact_width_and_block_cross_group_drag() {
+        let mut toolbar = Toolbar::new(1280, 1.0).unwrap();
+        let mut state = page(3);
+        state.tabs[0].pinned = true;
+        toolbar.show(&state);
+        // Pinned tab 0 spans [8, 48); regular tab 1 starts at 48.
+        assert_eq!(toolbar.tab_at(24.0, 20.0), Some(0));
+        assert_eq!(toolbar.tab_at(60.0, 20.0), Some(1));
+        // Dragging tab 1 right over tab 2 emits MoveTab { from: 1, to: 2 }.
+        assert_eq!(toolbar.pointer_button(100.0, 20.0, true), [ToolbarCommand::Activate(1)]);
+        toolbar.pointer_move(450.0, 20.0);
+        assert_eq!(toolbar.take_commands(), [ToolbarCommand::MoveTab { from: 1, to: 2 }]);
+        toolbar.pointer_button(450.0, 20.0, false);
+    }
+
+    #[test]
+    fn dark_theme_and_hover_tips_work() {
+        let mut toolbar = Toolbar::new(1280, 1.0).unwrap();
+        let mut state = page(1);
+        state.tabs[0].title = "Devolutions Docs".to_owned();
+        state.tabs[0].favicon = Favicon::from_rgba(42, 1, 1, &[255, 0, 0, 255]);
+        toolbar.show(&state);
+        assert_eq!(toolbar.hover_tip(23.0, 60.0).as_deref(), Some("Back (Alt+Left)"));
+        assert_eq!(toolbar.hover_tip(60.0, 20.0).as_deref(), Some("Devolutions Docs"));
+
+        let stride = 1280 * 4;
+        let mut light_frame = vec![0u8; stride * toolbar.height() as usize];
+        toolbar.snapshot(&mut light_frame, stride);
+        toolbar.set_theme(Theme::Dark);
+        let mut dark_frame = vec![0u8; stride * toolbar.height() as usize];
+        toolbar.snapshot(&mut dark_frame, stride);
+        assert_ne!(light_frame, dark_frame, "dark theme must visibly repaint chrome");
+        assert_eq!(strip_title("about:blank", "about:blank"), "");
+        assert_eq!(strip_title("Docs", "https://docs.rs/"), "Docs");
     }
 }

@@ -17,7 +17,25 @@ pub enum Key {
     Home,
     End,
     Tab,
+    F4,
     F5,
+    F11,
+}
+
+/// Clean display form of `url` when the address bar is not focused: elides `https://` and a trailing `/` on bare
+/// origins, while preserving `http://` and other schemes as a security signal.
+pub fn display_url(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return url.to_owned();
+    };
+    if let Some(bare) = rest.strip_suffix('/')
+        && !bare.contains('/')
+        && !bare.contains('?')
+        && !bare.contains('#')
+    {
+        return bare.to_owned();
+    }
+    rest.to_owned()
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -37,6 +55,8 @@ pub enum AddressKey {
     /// Enter: go to this address, trimmed and possibly empty. The field lost focus but keeps the text until the
     /// address it leads to shows.
     Submit(String),
+    /// Alt+Enter: open this address in a new tab.
+    SubmitNewTab(String),
     /// Put this text, which the field copied or cut, on the clipboard.
     Copy(String),
     /// Paste the clipboard's text into the field.
@@ -122,6 +142,57 @@ impl AddressField {
         self.anchor = self.cursor;
     }
 
+    /// Selects all text in the field.
+    pub fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+    }
+
+    /// Currently selected text slice, or `None` when the selection is empty.
+    pub fn selected_text(&self) -> Option<&str> {
+        let (start, end) = (self.cursor.min(self.anchor), self.cursor.max(self.anchor));
+        (start != end).then(|| &self.text[start..end])
+    }
+
+    /// Cuts the current selection, returning the removed text if non-empty.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        let text = self.selected_text()?.to_owned();
+        self.insert("");
+        Some(text)
+    }
+
+    /// Selects the word (or separator run) containing the caret, as a double-click in an address bar does.
+    pub fn select_word_at_cursor(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let pos = if self.cursor < self.text.len() {
+            self.cursor
+        } else {
+            self.previous_boundary()
+        };
+        let Some(ch) = self.text[pos..].chars().next() else {
+            return;
+        };
+        let word = is_word_char(ch);
+        let mut start = pos;
+        for (idx, c) in self.text[..pos].char_indices().rev() {
+            if is_word_char(c) != word {
+                break;
+            }
+            start = idx;
+        }
+        let mut end = pos + ch.len_utf8();
+        for c in self.text[end..].chars() {
+            if is_word_char(c) != word {
+                break;
+            }
+            end += c.len_utf8();
+        }
+        self.anchor = start;
+        self.cursor = end;
+    }
+
     /// Types `text`, without its control characters.
     pub fn type_text(&mut self, text: &str) {
         let clean: String = text.chars().filter(|ch| !ch.is_control()).collect();
@@ -133,11 +204,11 @@ impl AddressField {
         if !self.focused {
             return AddressKey::Unhandled;
         }
-        if modifiers.ctrl || modifiers.meta {
+        let word = modifiers.ctrl || modifiers.meta;
+        if word {
             match key {
                 Key::Character('a' | 'A') => {
-                    self.anchor = 0;
-                    self.cursor = self.text.len();
+                    self.select_all();
                     return AddressKey::Consumed;
                 }
                 Key::Character(key @ ('c' | 'C' | 'x' | 'X')) => {
@@ -158,24 +229,39 @@ impl AddressField {
         match key {
             Key::Enter => {
                 self.focused = false;
-                return AddressKey::Submit(self.text.trim().to_owned());
+                let value = self.text.trim().to_owned();
+                return if modifiers.alt {
+                    AddressKey::SubmitNewTab(value)
+                } else {
+                    AddressKey::Submit(value)
+                };
             }
             Key::Escape | Key::Tab => return AddressKey::Cancel,
             Key::Backspace => {
                 if self.cursor == self.anchor {
-                    self.anchor = self.previous_boundary();
+                    self.anchor = if word {
+                        self.previous_word_boundary()
+                    } else {
+                        self.previous_boundary()
+                    };
                 }
                 self.insert("");
             }
             Key::Delete => {
                 if self.cursor == self.anchor {
-                    self.anchor = self.next_boundary();
+                    self.anchor = if word {
+                        self.next_word_boundary()
+                    } else {
+                        self.next_boundary()
+                    };
                 }
                 self.insert("");
             }
             Key::Left => {
                 self.cursor = if !modifiers.shift && self.cursor != self.anchor {
                     self.cursor.min(self.anchor)
+                } else if word {
+                    self.previous_word_boundary()
                 } else {
                     self.previous_boundary()
                 };
@@ -186,6 +272,8 @@ impl AddressField {
             Key::Right => {
                 self.cursor = if !modifiers.shift && self.cursor != self.anchor {
                     self.cursor.max(self.anchor)
+                } else if word {
+                    self.next_word_boundary()
                 } else {
                     self.next_boundary()
                 };
@@ -206,7 +294,7 @@ impl AddressField {
                 }
             }
             Key::Character(_) => return AddressKey::Unhandled,
-            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::F5 => {}
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::F4 | Key::F5 | Key::F11 => {}
         }
         AddressKey::Consumed
     }
@@ -224,6 +312,50 @@ impl AddressField {
             .next()
             .map_or(self.cursor, |ch| self.cursor + ch.len_utf8())
     }
+
+    fn previous_word_boundary(&self) -> usize {
+        let mut iter = self.text[..self.cursor].char_indices().rev().peekable();
+        let mut pos = self.cursor;
+        while let Some(&(idx, ch)) = iter.peek() {
+            if is_word_char(ch) {
+                break;
+            }
+            pos = idx;
+            iter.next();
+        }
+        while let Some(&(idx, ch)) = iter.peek() {
+            if !is_word_char(ch) {
+                break;
+            }
+            pos = idx;
+            iter.next();
+        }
+        pos
+    }
+
+    fn next_word_boundary(&self) -> usize {
+        let mut pos = self.cursor;
+        let mut iter = self.text[self.cursor..].chars().peekable();
+        while let Some(&ch) = iter.peek() {
+            if is_word_char(ch) {
+                break;
+            }
+            pos += ch.len_utf8();
+            iter.next();
+        }
+        while let Some(&ch) = iter.peek() {
+            if !is_word_char(ch) {
+                break;
+            }
+            pos += ch.len_utf8();
+            iter.next();
+        }
+        pos
+    }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 #[cfg(test)]
@@ -290,5 +422,77 @@ mod tests {
         field.await_address("about:blank");
         assert_eq!(field.text(), "https://a.b/");
         assert_eq!(field.selection(), (0, 12));
+    }
+
+    #[test]
+    fn ctrl_navigation_selection_and_deletion_step_by_word() {
+        let mut field = focused("https://example.com/foo bar");
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        field.key(Key::End, Modifiers::default());
+        field.key(Key::Left, ctrl);
+        assert_eq!(field.selection(), (24, 24), "before 'bar'");
+        field.key(Key::Left, ctrl_shift);
+        assert_eq!(field.selection(), (24, 20), "selects 'foo '");
+        field.key(Key::Backspace, Modifiers::default());
+        assert_eq!(field.text(), "https://example.com/bar");
+
+        field.key(Key::Home, Modifiers::default());
+        field.key(Key::Right, ctrl);
+        assert_eq!(field.selection(), (5, 5), "after 'https'");
+        field.key(Key::Delete, ctrl);
+        assert_eq!(field.text(), "https.com/bar");
+
+        field.key(Key::End, Modifiers::default());
+        field.key(Key::Backspace, ctrl);
+        assert_eq!(field.text(), "https.com/");
+    }
+
+    #[test]
+    fn alt_enter_submits_in_new_tab() {
+        let mut field = focused("  rust-lang.org  ");
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+        assert_eq!(
+            field.key(Key::Enter, alt),
+            AddressKey::SubmitNewTab("rust-lang.org".to_owned())
+        );
+        assert!(!field.focused());
+    }
+
+    #[test]
+    fn select_word_at_cursor_selects_word_segment() {
+        let mut field = focused("https://example.com/docs");
+        field.set_selection(10, 10); // inside "example"
+        field.select_word_at_cursor();
+        assert_eq!(field.selection(), (8, 15));
+    }
+
+    #[test]
+    fn display_url_elides_https_and_bare_trailing_slash() {
+        assert_eq!(display_url("https://example.com/"), "example.com");
+        assert_eq!(display_url("https://example.com/docs/"), "example.com/docs/");
+        assert_eq!(display_url("https://example.com/?q=1"), "example.com/?q=1");
+        assert_eq!(display_url("http://example.com/"), "http://example.com/");
+        assert_eq!(display_url("about:blank"), "about:blank");
+    }
+
+    #[test]
+    fn selected_text_and_cut_selection_operate_on_active_selection() {
+        let mut field = focused("https://example.com");
+        field.set_selection(8, 15);
+        assert_eq!(field.selected_text(), Some("example"));
+        assert_eq!(field.cut_selection().as_deref(), Some("example"));
+        assert_eq!(field.text(), "https://.com");
+        assert_eq!(field.selected_text(), None);
     }
 }

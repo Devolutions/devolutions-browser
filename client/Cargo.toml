@@ -58,6 +58,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Windows decodes H.264 with its own Media Foundation transform; elsewhere the bundled OpenH264 does.
