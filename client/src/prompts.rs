@@ -51,13 +51,27 @@ impl Prompts {
     }
 }
 
+/// Whether the client can remember a site permission decision locally across server restarts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPersistence {
+    /// Guest or non-persistent session: only offer scopes supported by the server.
+    ServerOnly,
+    /// Persistent client profile: offer client-remembered "Always allow" / "Always block" choices even when the
+    /// server itself is ephemeral and only offers single-request grants.
+    ClientRemembered,
+}
+
 /// What a button, Enter or Escape answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Choice {
     /// OK, Leave, or Allow, with the scope a permission is granted for.
     Allow(NowBrowserScope),
+    /// Allow and save this site permission in the client profile.
+    AllowAlways,
     /// Cancel, Stay, or Block.
     Deny,
+    /// Block and save this site permission in the client profile.
+    DenyAlways,
     /// Closed without choosing, which leaves a permission to be asked again.
     Dismiss,
 }
@@ -77,8 +91,14 @@ pub struct View {
     pub escape: Choice,
 }
 
-/// How the card shows `request`.
+/// How the card shows `request` using only server-offered scopes.
+#[cfg(test)]
 pub fn view(request: &NowBrowserPromptReqMsg) -> View {
+    view_for(request, PermissionPersistence::ServerOnly)
+}
+
+/// How the card shows `request`, optionally adding client-remembered permission buttons for persistent profiles.
+pub fn view_for(request: &NowBrowserPromptReqMsg, persistence: PermissionPersistence) -> View {
     let site = &request.origin.display;
     let ok = Choice::Allow(NowBrowserScope::ONCE);
     match &request.payload {
@@ -128,7 +148,6 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
             }
         },
         NowBrowserPromptPayload::Permission { scopes, permissions } => {
-            let mut buttons = vec![("Block", Choice::Deny)];
             let offered = [
                 (NowBrowserScope::ONCE, "Allow this time"),
                 (NowBrowserScope::SESSION, "Allow while visiting"),
@@ -137,14 +156,38 @@ pub fn view(request: &NowBrowserPromptReqMsg) -> View {
             .into_iter()
             .filter(|(scope, _)| scopes.contains(*scope))
             .collect::<Vec<_>>();
-            match offered.as_slice() {
-                // A server that keeps no grant offers no choice of how long.
-                [] | [(_, _)] => buttons.push((
-                    "Allow",
-                    Choice::Allow(offered.first().map_or(NowBrowserScope::ONCE, |(scope, _)| *scope)),
-                )),
-                _ => buttons.extend(offered.iter().map(|(scope, label)| (*label, Choice::Allow(*scope)))),
-            }
+            let buttons = if persistence == PermissionPersistence::ClientRemembered
+                && !scopes.contains(NowBrowserScope::PERSISTENT)
+            {
+                match offered.as_slice() {
+                    [] | [(_, _)] => {
+                        let once = offered.first().map_or(NowBrowserScope::ONCE, |(scope, _)| *scope);
+                        vec![
+                            ("Always block", Choice::DenyAlways),
+                            ("Block", Choice::Deny),
+                            ("Allow once", Choice::Allow(once)),
+                            ("Always allow", Choice::AllowAlways),
+                        ]
+                    }
+                    _ => {
+                        let mut list = vec![("Block", Choice::Deny)];
+                        list.extend(offered.iter().map(|(scope, label)| (*label, Choice::Allow(*scope))));
+                        list.push(("Always allow", Choice::AllowAlways));
+                        list
+                    }
+                }
+            } else {
+                let mut list = vec![("Block", Choice::Deny)];
+                match offered.as_slice() {
+                    // A server that keeps no grant offers no choice of how long.
+                    [] | [(_, _)] => list.push((
+                        "Allow",
+                        Choice::Allow(offered.first().map_or(NowBrowserScope::ONCE, |(scope, _)| *scope)),
+                    )),
+                    _ => list.extend(offered.iter().map(|(scope, label)| (*label, Choice::Allow(*scope)))),
+                }
+                list
+            };
             View {
                 title: format!("{site} wants to"),
                 message: permissions
@@ -240,16 +283,25 @@ pub fn answer(
     typed: Typed,
 ) -> (NowBrowserDecision, NowBrowserPromptAnswer) {
     let decision = match choice {
-        Choice::Allow(_) => NowBrowserDecision::Allow,
-        Choice::Deny => NowBrowserDecision::Deny,
+        Choice::Allow(_) | Choice::AllowAlways => NowBrowserDecision::Allow,
+        Choice::Deny | Choice::DenyAlways => NowBrowserDecision::Deny,
         Choice::Dismiss => NowBrowserDecision::Dismiss,
     };
     let answer = match &request.payload {
         NowBrowserPromptPayload::Permission { scopes, permissions } => NowBrowserPromptAnswer::Permission {
             scope: match choice {
                 Choice::Allow(scope) => scope,
+                // Client-remembered allow still names the broadest scope the server offered.
+                Choice::AllowAlways => [
+                    NowBrowserScope::PERSISTENT,
+                    NowBrowserScope::SESSION,
+                    NowBrowserScope::ONCE,
+                ]
+                .into_iter()
+                .find(|scope| scopes.contains(*scope))
+                .unwrap_or(NowBrowserScope::ONCE),
                 // A refusal names the narrowest scope offered, which the server checks like any other.
-                Choice::Deny | Choice::Dismiss => [
+                Choice::Deny | Choice::DenyAlways | Choice::Dismiss => [
                     NowBrowserScope::ONCE,
                     NowBrowserScope::SESSION,
                     NowBrowserScope::PERSISTENT,
@@ -362,7 +414,7 @@ impl Card {
         root.set_border_brush(Some(Paint::from(Color::rgb(0xD0, 0xD0, 0xD0))))?;
         root.set_border_thickness(Thickness::uniform(1.0))?;
         root.set_box_shadow("0 4 16 0 #40000000")?;
-        root.set_max_width(460.0)?;
+        root.set_max_width(500.0)?;
         root.set_min_width(320.0)?;
         root.set_horizontal_alignment(HorizontalAlignment::Center)?;
         root.set_vertical_alignment(VerticalAlignment::Top)?;
@@ -414,7 +466,12 @@ impl Card {
 
     /// Shows `request`, `top` device-independent pixels from the window's top, or hides the card for `None`.
     /// Returns whether the card changed to another question or away.
-    pub fn show(&mut self, request: Option<&NowBrowserPromptReqMsg>, top: f64) -> rustolonia::Result<bool> {
+    pub fn show(
+        &mut self,
+        request: Option<&NowBrowserPromptReqMsg>,
+        persistence: PermissionPersistence,
+        top: f64,
+    ) -> rustolonia::Result<bool> {
         self.root.set_margin(Thickness::new(16.0, top + 8.0, 16.0, 16.0))?;
         let Some(request) = request else {
             let changed = self.shown.take().is_some();
@@ -424,7 +481,7 @@ impl Card {
         if self.shown() == Some(request.request_id) {
             return Ok(false);
         }
-        let view = view(request);
+        let view = view_for(request, persistence);
         self.title.set_text(&view.title)?;
         self.message.set_text(&view.message)?;
         self.message.set_visible(!view.message.is_empty())?;
@@ -698,6 +755,41 @@ mod tests {
                 scope: NowBrowserScope::SESSION,
                 answers: vec![NowBrowserDecision::Deny],
             }
+        );
+    }
+
+    #[test]
+    fn client_remembered_permissions_offer_always_choices_and_use_offered_wire_scope() {
+        let once = request(10, 4, location(NowBrowserScope::ONCE));
+        let shown = view_for(&once, PermissionPersistence::ClientRemembered);
+        assert_eq!(
+            shown.buttons,
+            [
+                ("Always block", Choice::DenyAlways),
+                ("Block", Choice::Deny),
+                ("Allow once", Choice::Allow(NowBrowserScope::ONCE)),
+                ("Always allow", Choice::AllowAlways),
+            ]
+        );
+        assert_eq!(
+            answer(&once, Choice::AllowAlways, Typed::Nothing),
+            (
+                NowBrowserDecision::Allow,
+                NowBrowserPromptAnswer::Permission {
+                    scope: NowBrowserScope::ONCE,
+                    answers: vec![NowBrowserDecision::Allow],
+                }
+            )
+        );
+        assert_eq!(
+            answer(&once, Choice::DenyAlways, Typed::Nothing),
+            (
+                NowBrowserDecision::Deny,
+                NowBrowserPromptAnswer::Permission {
+                    scope: NowBrowserScope::ONCE,
+                    answers: vec![NowBrowserDecision::Deny],
+                }
+            )
         );
     }
 }

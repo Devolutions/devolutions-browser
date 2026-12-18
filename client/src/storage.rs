@@ -1,17 +1,25 @@
-//! Per-profile persistent storage: bookmarks, browsing history, saved tab sessions, and clear-data helpers.
+//! Per-profile persistent storage: bookmarks, browsing history, saved tab sessions, site preferences, and clear-data
+//! helpers.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
+use now_browser_pdu::{NowBrowserPermission, NowBrowserPermissionRequest};
 use serde_json::{Value, json};
 
+use crate::launch;
 use crate::settings::write_json_atomic;
 
 const MAX_BOOKMARKS: usize = 2_000;
 const MAX_HISTORY_ENTRIES: usize = 5_000;
 const MAX_DOWNLOAD_RECORDS: usize = 500;
+const MAX_SITE_PREF_ORIGINS: usize = 1_000;
+const MIN_ZOOM_PERCENT: u16 = 25;
+const MAX_ZOOM_PERCENT: u16 = 500;
+const DEFAULT_ZOOM_PERCENT: u16 = 100;
 
 fn now_unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -493,23 +501,298 @@ impl DownloadsStore {
     }
 }
 
+/// Extracts a normalized `scheme://host[:port]` origin for `http` and `https` URLs, stripping default ports.
+/// Returns `None` for non-HTTP(S), malformed, or opaque origins so preferences are never keyed to blank/opaque pages.
+pub fn canonical_origin(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.is_empty()
+        || host_port
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let (addr, tail) = after_open.split_once(']')?;
+        if addr.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let digits = tail.strip_prefix(':')?;
+            if digits.is_empty() {
+                return None;
+            }
+            Some(digits.parse::<u16>().ok()?)
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.is_empty() || p.is_empty() {
+            return None;
+        }
+        (h.to_ascii_lowercase(), Some(p.parse::<u16>().ok()?))
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    match port {
+        Some(p) if p != default_port => Some(format!("{scheme}://{host}:{p}")),
+        _ => Some(format!("{scheme}://{host}")),
+    }
+}
+
+/// Client-remembered decision for a website permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitePermissionDecision {
+    Allow,
+    Deny,
+}
+
+impl SitePermissionDecision {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Maps a known `NOW-BROWSER` permission to a stable storage key. Unknown permissions return `None` and are never
+/// auto-remembered.
+pub fn permission_key(permission: NowBrowserPermission) -> Option<&'static str> {
+    if permission == NowBrowserPermission::LOCATION {
+        Some("location")
+    } else if permission == NowBrowserPermission::NOTIFICATIONS {
+        Some("notifications")
+    } else if permission == NowBrowserPermission::AUTOMATIC_DOWNLOADS {
+        Some("automatic_downloads")
+    } else if permission == NowBrowserPermission::STORAGE_ACCESS {
+        Some("storage_access")
+    } else {
+        None
+    }
+}
+
+/// Client-side per-origin preferences (zoom percentage and remembered site permissions) persisted in `site_prefs.json`
+/// so they survive ephemeral or restarted browser servers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SitePrefsStore {
+    zoom: BTreeMap<String, u16>,
+    permissions: BTreeMap<String, BTreeMap<String, SitePermissionDecision>>,
+}
+
+impl SitePrefsStore {
+    pub fn path(profile_dir: &Path) -> PathBuf {
+        profile_dir.join("site_prefs.json")
+    }
+
+    pub fn load(path: &Path) -> Self {
+        let Ok(bytes) = fs::read(path) else {
+            return Self::default();
+        };
+        let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
+            return Self::default();
+        };
+        let mut store = Self::default();
+        if let Some(map) = root.get("zoom").and_then(Value::as_object) {
+            for (raw_origin, val) in map {
+                let Some(origin) = canonical_origin(raw_origin) else {
+                    continue;
+                };
+                let Some(percent) = val.as_u64().and_then(|v| u16::try_from(v).ok()) else {
+                    continue;
+                };
+                let clamped = percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
+                if clamped != DEFAULT_ZOOM_PERCENT {
+                    store.zoom.insert(origin, clamped);
+                }
+            }
+        }
+        if let Some(map) = root.get("permissions").and_then(Value::as_object) {
+            for (raw_origin, perms) in map {
+                let Some(origin) = canonical_origin(raw_origin) else {
+                    continue;
+                };
+                let Some(perms) = perms.as_object() else {
+                    continue;
+                };
+                let mut entries = BTreeMap::new();
+                for (key, val) in perms {
+                    if let Some(decision) = val.as_str().and_then(SitePermissionDecision::parse) {
+                        entries.insert(key.clone(), decision);
+                    }
+                }
+                if !entries.is_empty() {
+                    store.permissions.insert(origin, entries);
+                }
+            }
+        }
+        store
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut zoom_obj = serde_json::Map::new();
+        for (origin, &percent) in &self.zoom {
+            zoom_obj.insert(origin.clone(), json!(percent));
+        }
+        let mut perms_obj = serde_json::Map::new();
+        for (origin, perms) in &self.permissions {
+            let mut inner = serde_json::Map::new();
+            for (key, &decision) in perms {
+                inner.insert(key.clone(), json!(decision.as_str()));
+            }
+            perms_obj.insert(origin.clone(), Value::Object(inner));
+        }
+        write_json_atomic(
+            path,
+            &json!({
+                "version": 1,
+                "zoom": Value::Object(zoom_obj),
+                "permissions": Value::Object(perms_obj),
+            }),
+        )
+    }
+
+    /// Returns the remembered non-100% zoom percentage for `url`'s origin, if any.
+    pub fn zoom_for_url(&self, url: &str) -> Option<u16> {
+        let origin = canonical_origin(url)?;
+        self.zoom.get(&origin).copied()
+    }
+
+    /// Records `percent` for `url`'s origin (`0` or `100` removes the override). Returns `true` if stored state changed.
+    pub fn set_zoom_for_url(&mut self, url: &str, percent: u16) -> bool {
+        let Some(origin) = canonical_origin(url) else {
+            return false;
+        };
+        if percent == 0 || percent == DEFAULT_ZOOM_PERCENT {
+            return self.zoom.remove(&origin).is_some();
+        }
+        let clamped = percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
+        if self.zoom.get(&origin) == Some(&clamped) {
+            return false;
+        }
+        if !self.zoom.contains_key(&origin) && self.zoom.len() >= MAX_SITE_PREF_ORIGINS {
+            let _ = self.zoom.pop_first();
+        }
+        self.zoom.insert(origin, clamped);
+        true
+    }
+
+    /// Returns a remembered decision for `origin` and `permissions`:
+    /// - `Some(Deny)` if any requested permission is remembered as denied;
+    /// - `Some(Allow)` if every requested permission is remembered as allowed;
+    /// - `None` otherwise (the user must be prompted).
+    pub fn permission_decision(
+        &self,
+        origin: &str,
+        permissions: &[NowBrowserPermissionRequest],
+    ) -> Option<SitePermissionDecision> {
+        if permissions.is_empty() {
+            return None;
+        }
+        let origin = canonical_origin(origin)?;
+        let saved = self.permissions.get(&origin)?;
+        let mut all_allowed = true;
+        for req in permissions {
+            let key = permission_key(req.permission)?;
+            match saved.get(key) {
+                Some(SitePermissionDecision::Deny) => return Some(SitePermissionDecision::Deny),
+                Some(SitePermissionDecision::Allow) => {}
+                None => all_allowed = false,
+            }
+        }
+        all_allowed.then_some(SitePermissionDecision::Allow)
+    }
+
+    /// Saves `decision` for all recognized permissions in `permissions` under `origin`. Returns `true` if changed.
+    pub fn record_permissions(
+        &mut self,
+        origin: &str,
+        permissions: &[NowBrowserPermissionRequest],
+        decision: SitePermissionDecision,
+    ) -> bool {
+        let Some(origin) = canonical_origin(origin) else {
+            return false;
+        };
+        let keys: Vec<&'static str> = permissions
+            .iter()
+            .filter_map(|req| permission_key(req.permission))
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        if !self.permissions.contains_key(&origin) && self.permissions.len() >= MAX_SITE_PREF_ORIGINS {
+            let _ = self.permissions.pop_first();
+        }
+        let entry = self.permissions.entry(origin).or_default();
+        let mut changed = false;
+        for key in keys {
+            if entry.insert(key.to_owned(), decision) != Some(decision) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn clear(&mut self) {
+        self.zoom.clear();
+        self.permissions.clear();
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.zoom.is_empty() && self.permissions.is_empty()
+    }
+}
+
+/// Whether local CEF profile files in `profile_dir` belong to the active browser server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClearScope {
+    /// Local profile: CEF cache/cookies live in `profile_dir` alongside client JSON stores.
+    LocalProfile,
+    /// Connected to a remote/ephemeral server: only client-side JSON stores exist locally.
+    ClientOnly,
+}
+
 /// Which categories of browsing data to clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClearDataOptions {
     pub history: bool,
     pub downloads: bool,
     pub session: bool,
+    pub site_prefs: bool,
     pub cache_and_cookies: bool,
 }
 
-/// Outcome of a clear-browsing-data operation, including any locked-file notices.
+/// Outcome of a clear-browsing-data operation, including any locked-file or remote-scope notices.
 #[derive(Debug, Clone, Default)]
 pub struct ClearDataReport {
     pub history_cleared: bool,
     pub downloads_cleared: bool,
     pub session_cleared: bool,
+    pub site_prefs_cleared: bool,
     pub cache_removed_items: usize,
     pub locked_items: usize,
+    pub remote_cache_skipped: bool,
 }
 
 impl ClearDataReport {
@@ -524,10 +807,13 @@ impl ClearDataReport {
         if self.session_cleared {
             parts.push("saved session".to_owned());
         }
+        if self.site_prefs_cleared {
+            parts.push("site permissions and zoom".to_owned());
+        }
         if self.cache_removed_items > 0 {
             parts.push(format!("{} cache/cookie item(s)", self.cache_removed_items));
         }
-        if parts.is_empty() && self.locked_items == 0 {
+        if parts.is_empty() && self.locked_items == 0 && !self.remote_cache_skipped {
             return "Nothing selected to clear.".to_owned();
         }
         let mut message = if parts.is_empty() {
@@ -535,6 +821,12 @@ impl ClearDataReport {
         } else {
             format!("Cleared {}.", parts.join(", "))
         };
+        if self.remote_cache_skipped {
+            if !message.is_empty() {
+                message.push(' ');
+            }
+            message.push_str("Cookies, cache, and site storage live on the remote server and cannot be cleared here.");
+        }
         if self.locked_items > 0 {
             if !message.is_empty() {
                 message.push(' ');
@@ -548,12 +840,15 @@ impl ClearDataReport {
     }
 }
 
-/// Clears selected browsing data from `profile_dir`, preserving `settings.json`, `bookmarks.json`, and `server.json`.
+/// Clears selected browsing data from `profile_dir`, preserving client JSON stores and active local-server lock/host
+/// metadata (`ironrdp-browser.lock` and `ironrdp-browser.host.json`).
 pub fn clear_profile_data(
     profile_dir: &Path,
+    scope: ClearScope,
     options: ClearDataOptions,
     history: &mut HistoryStore,
     downloads: &mut DownloadsStore,
+    site_prefs: &mut SitePrefsStore,
 ) -> Result<ClearDataReport> {
     let mut report = ClearDataReport::default();
     if options.history {
@@ -570,31 +865,46 @@ pub fn clear_profile_data(
         SessionStore::clear(&SessionStore::path(profile_dir))?;
         report.session_cleared = true;
     }
+    if options.site_prefs {
+        site_prefs.clear();
+        site_prefs.save(&SitePrefsStore::path(profile_dir))?;
+        report.site_prefs_cleared = true;
+    }
     if options.cache_and_cookies {
-        let preserve = [
-            "settings.json",
-            "bookmarks.json",
-            "history.json",
-            "downloads.json",
-            "session.json",
-            "server.json",
-        ];
-        if let Ok(entries) = fs::read_dir(profile_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if preserve.iter().any(|keep| name_str.eq_ignore_ascii_case(keep)) {
-                    continue;
-                }
-                let path = entry.path();
-                let outcome = if path.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                };
-                match outcome {
-                    Ok(()) => report.cache_removed_items += 1,
-                    Err(_) => report.locked_items += 1,
+        match scope {
+            ClearScope::ClientOnly => {
+                report.remote_cache_skipped = true;
+            }
+            ClearScope::LocalProfile => {
+                let preserve = [
+                    "settings.json",
+                    "bookmarks.json",
+                    "history.json",
+                    "downloads.json",
+                    "session.json",
+                    "site_prefs.json",
+                    "server.json",
+                    launch::LOCK_FILE,
+                    launch::HOST_FILE,
+                ];
+                if let Ok(entries) = fs::read_dir(profile_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name_str = name.to_string_lossy();
+                        if preserve.iter().any(|keep| name_str.eq_ignore_ascii_case(keep)) {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let outcome = if path.is_dir() {
+                            fs::remove_dir_all(&path)
+                        } else {
+                            fs::remove_file(&path)
+                        };
+                        match outcome {
+                            Ok(()) => report.cache_removed_items += 1,
+                            Err(_) => report.locked_items += 1,
+                        }
+                    }
                 }
             }
         }
@@ -685,11 +995,106 @@ mod tests {
     }
 
     #[test]
-    fn clear_profile_data_preserves_settings_and_bookmarks() {
+    fn canonical_origin_normalizes_http_and_rejects_opaque() {
+        assert_eq!(
+            canonical_origin("https://Example.COM:443/path?q=1"),
+            Some("https://example.com".to_owned())
+        );
+        assert_eq!(
+            canonical_origin("http://LOCALHOST:80/foo"),
+            Some("http://localhost".to_owned())
+        );
+        assert_eq!(
+            canonical_origin("http://localhost:8080/foo"),
+            Some("http://localhost:8080".to_owned())
+        );
+        assert_eq!(
+            canonical_origin("https://[::1]:443/app"),
+            Some("https://[::1]".to_owned())
+        );
+        assert_eq!(
+            canonical_origin("https://[::1]:8443/app"),
+            Some("https://[::1]:8443".to_owned())
+        );
+        for opaque in [
+            "",
+            "about:blank",
+            "data:text/html,hi",
+            "file:///etc/hosts",
+            "null",
+            "https://",
+        ] {
+            assert_eq!(canonical_origin(opaque), None, "input {opaque:?}");
+        }
+    }
+
+    #[test]
+    fn site_prefs_round_trips_zoom_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = SitePrefsStore::path(dir.path());
+        let mut store = SitePrefsStore::default();
+
+        assert!(store.set_zoom_for_url("https://App.Example.com:443/dash", 125));
+        assert!(!store.set_zoom_for_url("https://app.example.com/other", 125));
+        assert_eq!(store.zoom_for_url("https://app.example.com/settings"), Some(125));
+        assert!(!store.set_zoom_for_url("about:blank", 150));
+
+        let loc = NowBrowserPermissionRequest {
+            permission: NowBrowserPermission::LOCATION,
+            optional: false,
+            label: "know your location".to_owned(),
+            detail: String::new(),
+        };
+        let notif = NowBrowserPermissionRequest {
+            permission: NowBrowserPermission::NOTIFICATIONS,
+            optional: false,
+            label: "show notifications".to_owned(),
+            detail: String::new(),
+        };
+        assert!(store.record_permissions(
+            "https://app.example.com",
+            std::slice::from_ref(&loc),
+            SitePermissionDecision::Allow
+        ));
+        assert_eq!(
+            store.permission_decision("https://app.example.com:443/page", std::slice::from_ref(&loc)),
+            Some(SitePermissionDecision::Allow)
+        );
+        assert_eq!(
+            store.permission_decision("https://app.example.com", &[loc.clone(), notif.clone()]),
+            None,
+            "missing permission must still prompt"
+        );
+        assert!(store.record_permissions(
+            "https://app.example.com",
+            std::slice::from_ref(&notif),
+            SitePermissionDecision::Deny
+        ));
+        assert_eq!(
+            store.permission_decision("https://app.example.com", &[loc.clone(), notif.clone()]),
+            Some(SitePermissionDecision::Deny),
+            "any denied permission in a bundle denies the request"
+        );
+        store.save(&path).unwrap();
+
+        let mut loaded = SitePrefsStore::load(&path);
+        assert_eq!(loaded.zoom_for_url("https://app.example.com/"), Some(125));
+        assert_eq!(
+            loaded.permission_decision("https://app.example.com", &[loc]),
+            Some(SitePermissionDecision::Allow)
+        );
+        assert!(loaded.set_zoom_for_url("https://app.example.com/", 100));
+        assert_eq!(loaded.zoom_for_url("https://app.example.com/"), None);
+    }
+
+    #[test]
+    fn clear_profile_data_preserves_settings_bookmarks_and_server_metadata() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("settings.json"), b"{}").unwrap();
         fs::write(dir.path().join("bookmarks.json"), b"[]").unwrap();
         fs::write(dir.path().join("server.json"), b"{}").unwrap();
+        fs::write(dir.path().join(launch::LOCK_FILE), b"").unwrap();
+        fs::write(dir.path().join(launch::HOST_FILE), br#"{"artifacts":"C:/run"}"#).unwrap();
         fs::create_dir_all(dir.path().join("cache")).unwrap();
         fs::write(dir.path().join("cache").join("data"), b"abc").unwrap();
         fs::write(dir.path().join("Cookies"), b"cookie").unwrap();
@@ -711,28 +1116,77 @@ mod tests {
         downloads.record("a.zip", "https://example.com", "completed", 100, 100);
         downloads.save(&DownloadsStore::path(dir.path())).unwrap();
 
+        let mut site_prefs = SitePrefsStore::default();
+        site_prefs.set_zoom_for_url("https://example.com/", 125);
+        site_prefs.save(&SitePrefsStore::path(dir.path())).unwrap();
+
         let report = clear_profile_data(
             dir.path(),
+            ClearScope::LocalProfile,
             ClearDataOptions {
                 history: true,
                 downloads: true,
                 session: true,
+                site_prefs: true,
                 cache_and_cookies: true,
             },
             &mut history,
             &mut downloads,
+            &mut site_prefs,
         )
         .unwrap();
         assert!(report.history_cleared);
         assert!(report.downloads_cleared);
         assert!(report.session_cleared);
+        assert!(report.site_prefs_cleared);
         assert_eq!(report.cache_removed_items, 2);
+        assert_eq!(report.locked_items, 0);
         assert!(history.items().is_empty());
+        assert!(site_prefs.is_empty());
         assert!(dir.path().join("settings.json").exists());
         assert!(dir.path().join("bookmarks.json").exists());
         assert!(dir.path().join("server.json").exists());
+        assert!(dir.path().join("site_prefs.json").exists());
+        assert!(dir.path().join(launch::LOCK_FILE).exists());
+        assert!(dir.path().join(launch::HOST_FILE).exists());
         assert!(!dir.path().join("cache").exists());
         assert!(!dir.path().join("Cookies").exists());
         assert!(!SessionStore::path(dir.path()).exists());
+    }
+
+    #[test]
+    fn clear_profile_data_client_only_leaves_local_cef_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Cookies"), b"local-cef").unwrap();
+        let mut history = HistoryStore::default();
+        history.record("https://example.com/", "Example");
+        let mut downloads = DownloadsStore::default();
+        let mut site_prefs = SitePrefsStore::default();
+        site_prefs.set_zoom_for_url("https://example.com/", 150);
+
+        let report = clear_profile_data(
+            dir.path(),
+            ClearScope::ClientOnly,
+            ClearDataOptions {
+                history: true,
+                downloads: false,
+                session: false,
+                site_prefs: true,
+                cache_and_cookies: true,
+            },
+            &mut history,
+            &mut downloads,
+            &mut site_prefs,
+        )
+        .unwrap();
+        assert!(report.history_cleared);
+        assert!(report.site_prefs_cleared);
+        assert!(report.remote_cache_skipped);
+        assert_eq!(report.cache_removed_items, 0);
+        assert!(
+            dir.path().join("Cookies").exists(),
+            "client-only scope must not delete local CEF files"
+        );
+        assert!(report.summary().contains("remote server"));
     }
 }

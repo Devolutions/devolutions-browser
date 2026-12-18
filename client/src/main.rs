@@ -31,11 +31,13 @@ use clap::{ArgAction, Parser};
 #[derive(Parser)]
 #[command(about = "Devolutions Browser: a browser window for pages that run in an IronRDP browser server")]
 struct Args {
-    /// The profile to open: its pages, cookies, history and site permissions persist across runs.
+    /// The local profile to open: its bookmarks, history, settings, saved tabs, site permissions and zoom persist
+    /// across runs, including when connected to a remote `--connect` server (unless `--guest` is set).
     #[arg(long, default_value = "Default", env = "DEVOLUTIONS_BROWSER_PROFILE")]
     profile: String,
-    /// Open an ephemeral Guest window whose cookies, history and session are discarded on exit.
-    #[arg(long, conflicts_with = "connect")]
+    /// Open an ephemeral Guest window whose history, bookmarks, settings and session are not written to disk (and for
+    /// a local server, whose cookies and cache are discarded on exit).
+    #[arg(long)]
     guest: bool,
     /// List the profiles on this machine and exit.
     #[arg(long)]
@@ -98,17 +100,32 @@ fn main() -> anyhow::Result<()> {
         match &args.connect {
             Some(addr) => {
                 let host = remote_host(&args, addr)?;
+                let (title, profile_name, profile_dir) = if args.guest {
+                    (
+                        format!("Guest @ {addr} - Devolutions Browser"),
+                        "Guest".to_owned(),
+                        None,
+                    )
+                } else {
+                    let profile = layout.profile(&args.profile)?;
+                    let title = if args.profile.eq_ignore_ascii_case("Default") {
+                        format!("{addr} - Devolutions Browser")
+                    } else {
+                        format!("{} ({addr}) - Devolutions Browser", args.profile)
+                    };
+                    (title, args.profile.clone(), Some(profile))
+                };
                 let ctx = ui::ProfileContext {
                     layout: layout.clone(),
-                    profile_name: addr.clone(),
-                    profile_dir: None,
-                    guest: false,
-                    remote: true,
+                    profile_name,
+                    profile_dir,
+                    guest: args.guest,
+                    remote_addr: Some(addr.clone()),
                     server_bin: args.server_bin.clone(),
                     window_bounds,
                 };
                 (
-                    format!("{addr} - Devolutions Browser"),
+                    title,
                     ctx,
                     !args.allow_location.is_empty(),
                     Arc::new(move |_| Ok(host.clone())),
@@ -128,7 +145,7 @@ fn main() -> anyhow::Result<()> {
                     profile_name: "Guest".to_owned(),
                     profile_dir: None,
                     guest: true,
-                    remote: false,
+                    remote_addr: None,
                     server_bin: args.server_bin.clone(),
                     window_bounds,
                 };
@@ -162,7 +179,7 @@ fn main() -> anyhow::Result<()> {
                     profile_name: args.profile.clone(),
                     profile_dir: Some(profile),
                     guest: false,
-                    remote: false,
+                    remote_addr: None,
                     server_bin: args.server_bin.clone(),
                     window_bounds,
                 };
@@ -262,4 +279,62 @@ fn default_server_bin() -> anyhow::Result<PathBuf> {
         }
     }
     Ok(dir.join(format!("devolutions-browser-server{}", std::env::consts::EXE_SUFFIX)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_accepts_named_profile_and_guest_flag() {
+        let with_profile = Args::try_parse_from([
+            "devolutions-browser",
+            "--connect",
+            "127.0.0.1:3389",
+            "--username",
+            "browser",
+            "--password-file",
+            "pass.txt",
+            "--certificate",
+            "server.pem",
+            "--profile",
+            "Work",
+        ])
+        .expect("--connect with --profile should parse");
+        assert_eq!(with_profile.connect.as_deref(), Some("127.0.0.1:3389"));
+        assert_eq!(with_profile.profile, "Work");
+        assert!(!with_profile.guest);
+
+        let guest_remote = Args::try_parse_from([
+            "devolutions-browser",
+            "--connect",
+            "127.0.0.1:3389",
+            "--username",
+            "browser",
+            "--password-file",
+            "pass.txt",
+            "--certificate",
+            "server.pem",
+            "--guest",
+        ])
+        .expect("--connect with --guest should parse");
+        assert_eq!(guest_remote.connect.as_deref(), Some("127.0.0.1:3389"));
+        assert!(guest_remote.guest);
+        assert_eq!(guest_remote.profile, "Default");
+
+        let default_remote = Args::try_parse_from([
+            "devolutions-browser",
+            "--connect",
+            "127.0.0.1:3389",
+            "--username",
+            "browser",
+            "--password-file",
+            "pass.txt",
+            "--certificate",
+            "server.pem",
+        ])
+        .expect("--connect with default profile should parse");
+        assert_eq!(default_remote.profile, "Default");
+        assert!(!default_remote.guest);
+    }
 }

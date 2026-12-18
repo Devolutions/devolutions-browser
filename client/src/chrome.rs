@@ -419,6 +419,19 @@ impl Chrome {
         }
     }
 
+    /// URL currently loaded in tab `id`, if known.
+    pub fn tab_url(&self, id: u32) -> Option<&str> {
+        self.tabs.get(&id).map(|tab| tab.url.as_str())
+    }
+
+    /// Zoom percentage currently reported for tab `id` (100 when unset).
+    pub fn tab_zoom(&self, id: u32) -> u32 {
+        match self.tabs.get(&id).map_or(0, |tab| tab.zoom_percent) {
+            0 => 100,
+            z => z,
+        }
+    }
+
     /// The current address bar text (either typed by the user or the active tab's URL).
     pub fn address_text(&self) -> &str {
         self.toolbar.address().text()

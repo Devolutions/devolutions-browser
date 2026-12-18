@@ -24,7 +24,7 @@ use rustolonia::{
 
 use crate::omnibox::Suggestion;
 use crate::settings::{SearchEngine, Settings, StartupBehavior, ThemeMode, parse_origin_list};
-use crate::storage::{Bookmark, ClearDataOptions, HistoryEntry};
+use crate::storage::{Bookmark, ClearDataOptions, ClearScope, HistoryEntry};
 
 /// Height of the bookmarks bar in device-independent pixels when visible.
 pub const BOOKMARKS_BAR_HEIGHT: f64 = 30.0;
@@ -2061,6 +2061,7 @@ pub struct ClearDataPanel {
     history: CheckBox,
     downloads: CheckBox,
     session: CheckBox,
+    site_prefs: CheckBox,
     cache_and_cookies: CheckBox,
     status: TextBlock,
 }
@@ -2079,8 +2080,12 @@ impl ClearDataPanel {
         session.set_content_text("Saved open tabs (session restore)")?;
         session.set_checked(Some(true))?;
 
+        let site_prefs = CheckBox::new()?;
+        site_prefs.set_content_text("Site permissions and zoom levels")?;
+        site_prefs.set_checked(Some(false))?;
+
         let cache_and_cookies = CheckBox::new()?;
-        cache_and_cookies.set_content_text("Cookies, cache & site storage (CEF profile data)")?;
+        cache_and_cookies.set_content_text("Cookies, cache & site storage (local CEF profile data)")?;
         cache_and_cookies.set_checked(Some(false))?;
 
         let warning = label(
@@ -2100,12 +2105,14 @@ impl ClearDataPanel {
             let history = history.clone();
             let downloads = downloads.clone();
             let session = session.clone();
+            let site_prefs = site_prefs.clone();
             let cache_and_cookies = cache_and_cookies.clone();
             clear.on_click(scope, move |()| {
                 events(OverlayEvent::ClearData(ClearDataOptions {
                     history: history.is_checked().ok().flatten().unwrap_or(false),
                     downloads: downloads.is_checked().ok().flatten().unwrap_or(false),
                     session: session.is_checked().ok().flatten().unwrap_or(false),
+                    site_prefs: site_prefs.is_checked().ok().flatten().unwrap_or(false),
                     cache_and_cookies: cache_and_cookies.is_checked().ok().flatten().unwrap_or(false),
                 }));
             })?;
@@ -2135,6 +2142,7 @@ impl ClearDataPanel {
         column.children()?.add(history.clone())?;
         column.children()?.add(downloads.clone())?;
         column.children()?.add(session.clone())?;
+        column.children()?.add(site_prefs.clone())?;
         column.children()?.add(cache_and_cookies.clone())?;
         column.children()?.add(warning.clone())?;
         column.children()?.add(status.clone())?;
@@ -2149,6 +2157,7 @@ impl ClearDataPanel {
             history,
             downloads,
             session,
+            site_prefs,
             cache_and_cookies,
             status,
         })
@@ -2162,12 +2171,27 @@ impl ClearDataPanel {
         apply_card_theme(&self.root, &self.theme_scope, theme)
     }
 
-    pub fn open(&self, top: f64, note: &str) -> rustolonia::Result<()> {
+    pub fn open(&self, top: f64, scope: ClearScope, note: &str) -> rustolonia::Result<()> {
         self.root.set_margin(Thickness::new(16.0, top + 16.0, 16.0, 16.0))?;
         self.history.set_checked(Some(true))?;
         self.downloads.set_checked(Some(true))?;
         self.session.set_checked(Some(true))?;
+        self.site_prefs.set_checked(Some(false))?;
         self.cache_and_cookies.set_checked(Some(false))?;
+        match scope {
+            ClearScope::LocalProfile => {
+                self.cache_and_cookies.set_visible(true)?;
+                self.warning.set_text(
+                    "Bookmarks and settings are preserved. Cookie/cache files locked by a running profile can be cleared after closing it.",
+                )?;
+            }
+            ClearScope::ClientOnly => {
+                self.cache_and_cookies.set_visible(false)?;
+                self.warning.set_text(
+                    "Bookmarks and settings are preserved. Cookies, cache, and site storage live on the remote server and cannot be cleared here.",
+                )?;
+            }
+        }
         self.status.set_text(note)?;
         self.root.set_visible(true)
     }
