@@ -24,7 +24,7 @@ const IDLE_SECONDS: u32 = 120;
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where a client reaches a running server and how it logs on.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Host {
     pub endpoint: Endpoint,
     pub username: String,
@@ -33,6 +33,8 @@ pub struct Host {
     pub certificate: Vec<u8>,
     /// The server's artifact directory, holding its log.
     pub artifacts: PathBuf,
+    /// `true` when joining an already-running server that already holds live tabs.
+    pub joined_existing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub enum Endpoint {
 }
 
 /// The directories profiles and server runs live in.
+#[derive(Debug, Clone)]
 pub struct Layout {
     pub root: PathBuf,
     pub profiles: PathBuf,
@@ -87,10 +90,74 @@ impl Layout {
         names.sort_unstable();
         names
     }
+
+    /// Whether a browser server currently holds the lock for `name`.
+    pub fn is_profile_running(&self, name: &str) -> bool {
+        self.profile(name)
+            .ok()
+            .and_then(|dir| running_server(&dir).ok())
+            .flatten()
+            .is_some()
+    }
+
+    /// Creates a new profile directory named `name`.
+    pub fn create_profile(&self, name: &str) -> anyhow::Result<PathBuf> {
+        let dir = self.profile(name)?;
+        anyhow::ensure!(!dir.exists(), "profile \"{name}\" already exists");
+        std::fs::create_dir_all(&dir).with_context(|| format!("failed to create profile {}", dir.display()))?;
+        Ok(dir)
+    }
+
+    /// Renames an inactive profile `old` to `new`.
+    pub fn rename_profile(&self, old: &str, new: &str) -> anyhow::Result<()> {
+        let old_dir = self.profile(old)?;
+        let new_dir = self.profile(new)?;
+        anyhow::ensure!(old_dir.exists(), "profile \"{old}\" does not exist");
+        anyhow::ensure!(!new_dir.exists(), "profile \"{new}\" already exists");
+        anyhow::ensure!(
+            running_server(&old_dir)?.is_none(),
+            "profile \"{old}\" is currently running; close its windows first"
+        );
+        std::fs::rename(&old_dir, &new_dir).with_context(|| format!("failed to rename profile \"{old}\" to \"{new}\""))
+    }
+
+    /// Deletes an inactive profile directory named `name`.
+    pub fn delete_profile(&self, name: &str) -> anyhow::Result<()> {
+        let dir = self.profile(name)?;
+        anyhow::ensure!(dir.exists(), "profile \"{name}\" does not exist");
+        anyhow::ensure!(
+            running_server(&dir)?.is_none(),
+            "profile \"{name}\" is currently running; close its windows first"
+        );
+        std::fs::remove_dir_all(&dir).with_context(|| format!("failed to delete profile \"{name}\""))
+    }
+
+    /// Launches a new Devolutions Browser window for `profile` (or an ephemeral Guest window when `guest` is true).
+    pub fn spawn_window(&self, profile: Option<&str>, guest: bool, server_bin: Option<&Path>) -> anyhow::Result<()> {
+        let exe = std::env::current_exe().context("cannot locate this program")?;
+        let mut command = Command::new(exe);
+        command.arg("--data-dir").arg(&self.root);
+        if guest {
+            command.arg("--guest");
+        } else if let Some(name) = profile {
+            anyhow::ensure!(valid_profile_name(name), "invalid profile name");
+            command.arg("--profile").arg(name);
+        }
+        if let Some(bin) = server_bin {
+            command.arg("--server-bin").arg(bin);
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("failed to open new browser window")?;
+        Ok(())
+    }
 }
 
 /// A name that is one plain path component on every platform.
-fn valid_profile_name(name: &str) -> bool {
+pub fn valid_profile_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name.trim() == name
@@ -129,40 +196,92 @@ pub struct DevicePolicy {
     pub location: Vec<String>,
 }
 
-/// Finds the server using `profile`, or starts `server_bin` on it with `policy`, and waits until it accepts
-/// connections. A server already using the profile keeps the policy it started with.
+/// Options passed to a newly launched local browser server.
+#[derive(Clone, Debug)]
+pub struct LaunchOptions {
+    pub policy: DevicePolicy,
+    pub proxy_server: String,
+    pub proxy_bypass_list: String,
+    pub idle_timeout_seconds: u64,
+    pub initial_url: Option<String>,
+}
+
+impl Default for LaunchOptions {
+    fn default() -> Self {
+        Self {
+            policy: DevicePolicy::default(),
+            proxy_server: String::new(),
+            proxy_bypass_list: String::new(),
+            idle_timeout_seconds: u64::from(IDLE_SECONDS),
+            initial_url: None,
+        }
+    }
+}
+
+/// Finds the server using `profile`, or starts `server_bin` on it with `options`, and waits until it accepts
+/// connections. A server already using the profile keeps the options it started with.
 pub fn local_host(
     server_bin: &Path,
     profile: &Path,
     runs: &Path,
     size: (u16, u16),
-    policy: &DevicePolicy,
+    options: &LaunchOptions,
 ) -> anyhow::Result<Host> {
     if let Some(artifacts) = running_server(profile)? {
         tracing::info!(artifacts = %artifacts.display(), "Joining the server already using this profile");
-        return wait_for_host(&artifacts, None);
+        let mut host = wait_for_host(&artifacts, None)?;
+        host.joined_existing = true;
+        return Ok(host);
     }
+    spawn_server(server_bin, Some(profile), runs, size, options)
+}
+
+/// Starts an ephemeral Guest server (no `--profile-dir`), so cookies, cache and history are discarded on exit.
+pub fn guest_host(server_bin: &Path, runs: &Path, size: (u16, u16), options: &LaunchOptions) -> anyhow::Result<Host> {
+    let mut guest_opts = options.clone();
+    guest_opts.idle_timeout_seconds = guest_opts.idle_timeout_seconds.min(5);
+    spawn_server(server_bin, None, runs, size, &guest_opts)
+}
+
+fn spawn_server(
+    server_bin: &Path,
+    profile: Option<&Path>,
+    runs: &Path,
+    size: (u16, u16),
+    options: &LaunchOptions,
+) -> anyhow::Result<Host> {
     std::fs::create_dir_all(runs).with_context(|| format!("failed to create {}", runs.display()))?;
     let suffix = random_suffix()?;
     let artifacts = runs.join(format!("run-{suffix}"));
     std::fs::create_dir(&artifacts).with_context(|| format!("failed to create {}", artifacts.display()))?;
     let log = File::create(artifacts.join("server.log")).context("failed to create the server log")?;
     let mut command = Command::new(server_bin);
+    if let Some(profile) = profile {
+        std::fs::create_dir_all(profile).with_context(|| format!("failed to create {}", profile.display()))?;
+        command.arg("--profile-dir").arg(profile);
+    }
     command
-        .arg("--profile-dir")
-        .arg(profile)
         .arg("--artifacts")
         .arg(&artifacts)
-        .arg(format!("--idle-timeout-seconds={IDLE_SECONDS}"))
+        .arg(format!("--idle-timeout-seconds={}", options.idle_timeout_seconds))
         .arg(format!("--width={}", size.0))
         .arg(format!("--height={}", size.1))
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    for origin in &policy.media {
+    if let Some(url) = options.initial_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        command.arg(format!("--url={url}"));
+    }
+    if !options.proxy_server.trim().is_empty() {
+        command.arg(format!("--proxy-server={}", options.proxy_server.trim()));
+        if !options.proxy_bypass_list.trim().is_empty() {
+            command.arg(format!("--proxy-bypass-list={}", options.proxy_bypass_list.trim()));
+        }
+    }
+    for origin in &options.policy.media {
         command.arg(format!("--allow-media={origin}"));
     }
-    for origin in &policy.location {
+    for origin in &options.policy.location {
         command.arg(format!("--allow-location={origin}"));
     }
     if cfg!(windows) {
@@ -175,7 +294,12 @@ pub fn local_host(
     let child = command
         .spawn()
         .with_context(|| format!("failed to start {}", server_bin.display()))?;
-    tracing::info!(pid = child.id(), artifacts = %artifacts.display(), "Started a browser server for this profile");
+    tracing::info!(
+        pid = child.id(),
+        guest = profile.is_none(),
+        artifacts = %artifacts.display(),
+        "Started a browser server"
+    );
     wait_for_host(&artifacts, Some(child))
 }
 
@@ -216,6 +340,7 @@ fn wait_for_host(artifacts: &Path, mut child: Option<std::process::Child>) -> an
         password,
         certificate: leaf_certificate(&certificate)?,
         artifacts: artifacts.to_owned(),
+        joined_existing: false,
     })
 }
 
@@ -275,5 +400,32 @@ mod tests {
         let pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nBAUG\n-----END CERTIFICATE-----\n";
         assert_eq!(leaf_certificate(pem).expect("leaf"), vec![1, 2, 3]);
         assert!(leaf_certificate("no pem").is_err());
+    }
+
+    #[test]
+    fn profile_crud_rejects_running_and_invalid_profiles() {
+        let dir = tempfile::tempdir().expect("root");
+        let layout = Layout::new(Some(dir.path().to_path_buf())).expect("layout");
+
+        let work = layout.create_profile("Work").expect("create Work");
+        assert!(work.is_dir());
+        assert!(layout.create_profile("Work").is_err(), "duplicate rejected");
+        assert!(layout.create_profile("../escape").is_err(), "traversal rejected");
+
+        layout.rename_profile("Work", "Work 2").expect("rename");
+        assert_eq!(layout.profiles(), vec!["Work 2"]);
+
+        let locked_dir = layout.profile("Work 2").unwrap();
+        std::fs::write(locked_dir.join(HOST_FILE), r#"{"artifacts":"C:/run"}"#).unwrap();
+        let lock = File::create(locked_dir.join(LOCK_FILE)).unwrap();
+        lock.lock().unwrap();
+        assert!(layout.is_profile_running("Work 2"));
+        assert!(layout.rename_profile("Work 2", "Work 3").is_err());
+        assert!(layout.delete_profile("Work 2").is_err());
+        drop(lock);
+
+        assert!(!layout.is_profile_running("Work 2"));
+        layout.delete_profile("Work 2").expect("delete inactive");
+        assert!(layout.profiles().is_empty());
     }
 }

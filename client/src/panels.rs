@@ -3,36 +3,60 @@
 //! asks for it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
-use devolutions_browser_chrome::HistoryButton;
+use devolutions_browser_chrome::{HistoryButton, Theme};
 use now_browser_pdu::{
     NowBrowserDownloadAction, NowBrowserDownloadState, NowBrowserDownloadStateMsg, NowBrowserTabHistoryRspMsg,
 };
 use rustolonia::{
     AppScope, AsControl, Border, Button, Color, CornerRadius, FontWeight, HorizontalAlignment, Key, KeyModifiers,
-    MenuFlyout, MenuItem, NavigationMethod, Orientation, Paint, PlacementMode, ProgressBar, StackPanel, TextBlock,
-    TextBox, ThemeVariantScope, Thickness, VerticalAlignment,
+    MenuFlyout, MenuItem, NavigationMethod, Orientation, Paint, PlacementMode, ProgressBar, ScrollViewer, StackPanel,
+    TextBlock, TextBox, ThemeVariantScope, Thickness, VerticalAlignment,
 };
 
-/// The most downloads the panel lists, newest first.
-const DOWNLOAD_ROWS: usize = 5;
+use crate::storage::DownloadRecord;
+
+/// The most downloads the scrollable panel lists (active + persisted), newest first.
+const DOWNLOAD_ROWS: usize = 25;
 /// The most entries a history menu lists, nearest first.
 const HISTORY_ENTRIES: usize = 12;
 
-/// Text on the light panels.
+fn theme_palette(theme: Theme) -> (Color, Color, Color, Color, Color, &'static str) {
+    match theme {
+        Theme::Light => (
+            Color::rgb(0x20, 0x21, 0x24), // ink
+            Color::rgb(0x5F, 0x63, 0x68), // muted
+            Color::rgb(0xFF, 0xFF, 0xFF), // surface
+            Color::rgb(0xF1, 0xF3, 0xF4), // status bg
+            Color::rgb(0xD0, 0xD0, 0xD0), // border
+            "Light",
+        ),
+        Theme::Dark => (
+            Color::rgb(0xE8, 0xEA, 0xED), // ink
+            Color::rgb(0x9A, 0xA0, 0xA6), // muted
+            Color::rgb(0x29, 0x2A, 0x2D), // surface
+            Color::rgb(0x29, 0x2A, 0x2D), // status bg
+            Color::rgb(0x4A, 0x4C, 0x52), // border
+            "Dark",
+        ),
+    }
+}
+
+/// Primary text on the default light panels.
 const INK: Color = Color::rgb(0x20, 0x21, 0x24);
-/// Secondary text on the light panels.
+/// Secondary text on the default light panels.
 const MUTED: Color = Color::rgb(0x5F, 0x63, 0x68);
 
-/// A light card floating over the page, as the toolbar above it is light whatever theme the window follows.
-fn card(child: &impl AsControl, padding: Thickness) -> rustolonia::Result<Border> {
-    let light = ThemeVariantScope::new()?;
-    light.set_requested_theme_variant("Light")?;
-    light.set_child(child)?;
+/// A themed card floating over the page.
+fn card(child: &impl AsControl, padding: Thickness) -> rustolonia::Result<(Border, ThemeVariantScope)> {
+    let scope = ThemeVariantScope::new()?;
+    scope.set_requested_theme_variant("Light")?;
+    scope.set_child(child)?;
     let root = Border::new()?;
-    root.set_child(&light)?;
+    root.set_child(&scope)?;
     root.set_padding(padding)?;
     root.set_corner_radius(CornerRadius::uniform(8.0))?;
     root.set_background(Some(Paint::from(Color::rgb(0xFF, 0xFF, 0xFF))))?;
@@ -40,7 +64,15 @@ fn card(child: &impl AsControl, padding: Thickness) -> rustolonia::Result<Border
     root.set_border_thickness(Thickness::uniform(1.0))?;
     root.set_box_shadow("0 4 16 0 #40000000")?;
     root.set_visible(false)?;
-    Ok(root)
+    Ok((root, scope))
+}
+
+fn apply_card_theme(root: &Border, scope: &ThemeVariantScope, theme: Theme) -> rustolonia::Result<()> {
+    let (_, _, surface, _, border, variant) = theme_palette(theme);
+    scope.set_requested_theme_variant(variant)?;
+    root.set_background(Some(Paint::from(surface)))?;
+    root.set_border_brush(Some(Paint::from(border)))?;
+    Ok(())
 }
 
 fn text(size: f64, color: Color) -> rustolonia::Result<TextBlock> {
@@ -87,6 +119,13 @@ impl StatusBubble {
         }
         self.root.set_visible(!text.is_empty())
     }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, _, _, status_bg, border, _) = theme_palette(theme);
+        self.text.set_foreground(Some(Paint::from(ink)))?;
+        self.root.set_background(Some(Paint::from(status_bg)))?;
+        self.root.set_border_brush(Some(Paint::from(border)))
+    }
 }
 
 /// The note that a page went fullscreen, at the top of the screen for a few seconds, as Chrome shows it.
@@ -117,12 +156,21 @@ impl FullscreenHint {
 
     /// Says that `site` is fullscreen, or hides the note for `None`.
     pub fn show(&self, site: Option<&str>) -> rustolonia::Result<()> {
-        if let Some(site) = site {
-            self.text.set_text(fullscreen_hint(site))?;
+        let owned = site.map(fullscreen_hint);
+        self.show_message(owned.as_deref())
+    }
+
+    /// Shows a custom fullscreen notice, or hides the note for `None`.
+    pub fn show_message(&self, message: Option<&str>) -> rustolonia::Result<()> {
+        if let Some(message) = message {
+            self.text.set_text(message)?;
         }
-        self.root.set_visible(site.is_some())
+        self.root.set_visible(message.is_some())
     }
 }
+
+/// Hint displayed when the user toggles browser-level fullscreen (`F11`).
+pub const BROWSER_FULLSCREEN_HINT: &str = "Press F11 or Esc to exit full screen";
 
 /// What the fullscreen note says for `site`.
 pub fn fullscreen_hint(site: &str) -> String {
@@ -148,6 +196,7 @@ pub enum FindEvent {
 /// The find bar, in the page's top right corner while it finds in a tab.
 pub struct FindBar {
     root: Border,
+    theme_scope: ThemeVariantScope,
     input: TextBox,
     count: TextBlock,
     /// The tab it finds in, while it shows.
@@ -200,14 +249,21 @@ impl FindBar {
             button.on_click(scope, move |()| events(event.clone()))?;
             row.children()?.add(button)?;
         }
-        let root = card(&row, Thickness::uniform(8.0))?;
+        let (root, theme_scope) = card(&row, Thickness::uniform(8.0))?;
         root.set_horizontal_alignment(HorizontalAlignment::Right)?;
         Ok(Self {
             root,
+            theme_scope,
             input,
             count,
             tab: None,
         })
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (_, muted, _, _, _, _) = theme_palette(theme);
+        self.count.set_foreground(Some(Paint::from(muted)))?;
+        apply_card_theme(&self.root, &self.theme_scope, theme)
     }
 
     pub fn root(&self) -> &Border {
@@ -298,6 +354,18 @@ impl Downloads {
 
     pub fn is_empty(&self) -> bool {
         self.list.is_empty()
+    }
+
+    /// Whether any download is currently in progress, waiting, or paused.
+    pub fn has_active(&self) -> bool {
+        self.list.values().any(|download| {
+            matches!(
+                download.state,
+                NowBrowserDownloadState::IN_PROGRESS
+                    | NowBrowserDownloadState::WAITING
+                    | NowBrowserDownloadState::PAUSED
+            )
+        })
     }
 }
 
@@ -403,12 +471,22 @@ fn size_text(bytes: u64) -> String {
     format!("{size:.1} {}", UNITS[unit])
 }
 
+/// Actions emitted by [`DownloadsPanel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadPanelAction {
+    Server(u32, NowBrowserDownloadAction),
+    ClearHistory,
+}
+
 /// One row of the downloads panel.
 struct DownloadRow {
     root: StackPanel,
     name: TextBlock,
     status: TextBlock,
     bar: ProgressBar,
+    open_file: Button,
+    show_folder: Button,
+    file_name: Rc<RefCell<String>>,
     button: Button,
     /// The download and what the button does to it.
     target: Target,
@@ -419,44 +497,69 @@ struct DownloadRow {
 /// A download and what a row's button does to it.
 type Target = Rc<Cell<Option<(u32, Act)>>>;
 
-/// The downloads, in the page's bottom right corner while there are any.
+/// The downloads, in the page's top right corner below the toolbar.
 pub struct DownloadsPanel {
     root: Border,
+    theme_scope: ThemeVariantScope,
+    title: TextBlock,
     rows: Vec<DownloadRow>,
+    empty: TextBlock,
     clear: Button,
     /// The downloads the Clear button takes off the list.
     ended: Rc<RefCell<Vec<u32>>>,
+    /// Explicit visibility controlled by the toolbar Downloads button / `Ctrl+J` / Close button.
+    open: Rc<Cell<bool>>,
 }
 
 impl DownloadsPanel {
     /// Builds the panel, hidden; what the user asks of a download goes to `act`.
-    pub fn new(scope: &AppScope, act: Rc<dyn Fn(u32, NowBrowserDownloadAction)>) -> rustolonia::Result<Self> {
+    pub fn new(scope: &AppScope, act: Rc<dyn Fn(DownloadPanelAction)>) -> rustolonia::Result<Self> {
         let title = text(14.0, INK)?;
         title.set_text("Downloads")?;
         title.set_font_weight(FontWeight::DemiBold)?;
         title.set_vertical_alignment(VerticalAlignment::Center)?;
-        title.set_width(220.0)?;
+        title.set_width(180.0)?;
+        let folder = Button::new()?;
+        folder.set_content_text("Folder")?;
+        folder.set_tool_tip_tip("Open Downloads folder")?;
+        folder.on_click(scope, move |()| {
+            open_downloads_folder();
+        })?;
         let clear = Button::new()?;
         clear.set_content_text("Clear")?;
+        clear.set_tool_tip_tip("Clear finished downloads")?;
         let ended = Rc::new(RefCell::new(Vec::new()));
         {
             let act = Rc::clone(&act);
             let ended = Rc::clone(&ended);
             clear.on_click(scope, move |()| {
                 for &id in ended.borrow().iter() {
-                    act(id, NowBrowserDownloadAction::REMOVE);
+                    act(DownloadPanelAction::Server(id, NowBrowserDownloadAction::REMOVE));
                 }
+                act(DownloadPanelAction::ClearHistory);
             })?;
         }
+        let close = Button::new()?;
+        close.set_content_text("\u{2715}")?;
+        close.set_tool_tip_tip("Close")?;
+        close.set_min_width(30.0)?;
+        let open = Rc::new(Cell::new(false));
         let header = StackPanel::new()?;
         header.set_orientation(Orientation::Horizontal)?;
-        header.set_spacing(8.0)?;
-        header.children()?.add(title)?;
+        header.set_spacing(6.0)?;
+        header.children()?.add(title.clone())?;
+        header.children()?.add(folder)?;
         header.children()?.add(clear.clone())?;
-        let column = StackPanel::new()?;
-        column.set_orientation(Orientation::Vertical)?;
-        column.set_spacing(10.0)?;
-        column.children()?.add(header)?;
+        header.children()?.add(close.clone())?;
+        let empty = text(12.0, MUTED)?;
+        empty.set_text("No downloads yet.")?;
+        empty.set_visible(false)?;
+
+        let list = StackPanel::new()?;
+        list.set_orientation(Orientation::Vertical)?;
+        list.set_spacing(10.0)?;
+        list.children()?.add(empty.clone())?;
+
         let mut rows = Vec::with_capacity(DOWNLOAD_ROWS);
         for _ in 0..DOWNLOAD_ROWS {
             let name = text(13.0, INK)?;
@@ -469,20 +572,52 @@ impl DownloadsPanel {
             let info = StackPanel::new()?;
             info.set_orientation(Orientation::Vertical)?;
             info.set_spacing(2.0)?;
-            info.set_width(220.0)?;
+            info.set_width(210.0)?;
             info.children()?.add(name.clone())?;
             info.children()?.add(status.clone())?;
             info.children()?.add(bar.clone())?;
+
+            let file_name = Rc::new(RefCell::new(String::new()));
+            let open_file = Button::new()?;
+            open_file.set_content_text("Open")?;
+            open_file.set_tool_tip_tip("Open downloaded file")?;
+            open_file.set_min_width(54.0)?;
+            open_file.set_vertical_alignment(VerticalAlignment::Center)?;
+            {
+                let file_name = Rc::clone(&file_name);
+                open_file.on_click(scope, move |()| {
+                    let fname = file_name.borrow().clone();
+                    if !fname.is_empty() {
+                        open_downloaded_file(&fname);
+                    }
+                })?;
+            }
+
+            let show_folder = Button::new()?;
+            show_folder.set_content_text("Show")?;
+            show_folder.set_tool_tip_tip("Show in folder")?;
+            show_folder.set_min_width(54.0)?;
+            show_folder.set_vertical_alignment(VerticalAlignment::Center)?;
+            {
+                let file_name = Rc::clone(&file_name);
+                show_folder.on_click(scope, move |()| {
+                    let fname = file_name.borrow().clone();
+                    if !fname.is_empty() {
+                        show_downloaded_file(&fname);
+                    }
+                })?;
+            }
+
             let action_button = || -> rustolonia::Result<(Button, Target)> {
                 let button = Button::new()?;
-                button.set_min_width(64.0)?;
+                button.set_min_width(60.0)?;
                 button.set_vertical_alignment(VerticalAlignment::Center)?;
                 let target: Target = Rc::new(Cell::new(None));
                 let act = Rc::clone(&act);
                 let clicked = Rc::clone(&target);
                 button.on_click(scope, move |()| {
                     if let Some((id, what)) = clicked.get() {
-                        act(id, what.action());
+                        act(DownloadPanelAction::Server(id, what.action()));
                     }
                 })?;
                 Ok((button, target))
@@ -491,52 +626,116 @@ impl DownloadsPanel {
             let (button, target) = action_button()?;
             let root = StackPanel::new()?;
             root.set_orientation(Orientation::Horizontal)?;
-            root.set_spacing(8.0)?;
+            root.set_spacing(6.0)?;
             root.children()?.add(info)?;
+            root.children()?.add(open_file.clone())?;
+            root.children()?.add(show_folder.clone())?;
             root.children()?.add(pause.clone())?;
             root.children()?.add(button.clone())?;
             root.set_visible(false)?;
-            column.children()?.add(root.clone())?;
+            list.children()?.add(root.clone())?;
             rows.push(DownloadRow {
                 root,
                 name,
                 status,
                 bar,
+                open_file,
+                show_folder,
+                file_name,
                 button,
                 target,
                 pause,
                 pause_target,
             });
         }
-        let root = card(&column, Thickness::uniform(14.0))?;
+
+        let scroll = ScrollViewer::new()?;
+        scroll.set_max_height(360.0)?;
+        scroll.set_content(&list)?;
+
+        let column = StackPanel::new()?;
+        column.set_orientation(Orientation::Vertical)?;
+        column.set_spacing(10.0)?;
+        column.children()?.add(header)?;
+        column.children()?.add(scroll)?;
+
+        let (root, theme_scope) = card(&column, Thickness::uniform(14.0))?;
         root.set_horizontal_alignment(HorizontalAlignment::Right)?;
+        {
+            let root_ref = root.clone();
+            let open_ref = Rc::clone(&open);
+            close.on_click(scope, move |()| {
+                open_ref.set(false);
+                let _ = root_ref.set_visible(false);
+            })?;
+        }
         Ok(Self {
             root,
+            theme_scope,
+            title,
             rows,
+            empty,
             clear,
             ended,
+            open,
         })
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, muted, _, _, _, _) = theme_palette(theme);
+        self.title.set_foreground(Some(Paint::from(ink)))?;
+        self.empty.set_foreground(Some(Paint::from(muted)))?;
+        for slot in &self.rows {
+            slot.name.set_foreground(Some(Paint::from(ink)))?;
+            slot.status.set_foreground(Some(Paint::from(muted)))?;
+        }
+        apply_card_theme(&self.root, &self.theme_scope, theme)
     }
 
     pub fn root(&self) -> &Border {
         &self.root
     }
 
-    /// Shows `downloads`, newest first, or hides the panel when there are none.
-    pub fn show(&self, downloads: &Downloads) -> rustolonia::Result<()> {
-        let mut newest = downloads.newest();
-        for slot in &self.rows {
-            let Some(download) = newest.next() else {
-                slot.target.set(None);
-                slot.pause_target.set(None);
-                slot.root.set_visible(false)?;
-                continue;
+    pub fn is_open(&self) -> bool {
+        self.open.get()
+    }
+
+    /// Toggles the panel open or closed and refreshes its contents.
+    pub fn toggle(&self, downloads: &Downloads, persisted: &[DownloadRecord]) -> rustolonia::Result<()> {
+        let next = !self.open.get();
+        self.open.set(next);
+        self.render(downloads, persisted)
+    }
+
+    /// Closes the panel.
+    pub fn close(&self) -> rustolonia::Result<()> {
+        self.open.set(false);
+        self.root.set_visible(false)
+    }
+
+    /// Refreshes the panel contents without forcibly popping it open on progress updates.
+    pub fn show(&self, downloads: &Downloads, persisted: &[DownloadRecord]) -> rustolonia::Result<()> {
+        self.render(downloads, persisted)
+    }
+
+    fn render(&self, downloads: &Downloads, persisted: &[DownloadRecord]) -> rustolonia::Result<()> {
+        let mut live_names = HashSet::new();
+        let mut slot_index = 0usize;
+
+        for download in downloads.newest() {
+            let Some(slot) = self.rows.get(slot_index) else {
+                break;
             };
+            live_names.insert(download.file_name.clone());
             let shown = row(download);
+            let complete = download.state == NowBrowserDownloadState::COMPLETE;
             slot.name.set_text(&download.file_name)?;
             slot.status.set_text(&shown.status)?;
             slot.bar.set_visible(shown.progress.is_some())?;
             slot.bar.set_value(shown.progress.unwrap_or_default())?;
+            *slot.file_name.borrow_mut() = download.file_name.clone();
+            slot.open_file.set_visible(complete)?;
+            slot.show_folder.set_visible(complete)?;
             for (button, target, what) in [
                 (&slot.pause, &slot.pause_target, shown.pause),
                 (&slot.button, &slot.target, shown.action),
@@ -554,12 +753,110 @@ impl DownloadsPanel {
                 }
             }
             slot.root.set_visible(true)?;
+            slot_index += 1;
         }
+
+        for record in persisted {
+            if live_names.contains(&record.file_name) {
+                continue;
+            }
+            let Some(slot) = self.rows.get(slot_index) else {
+                break;
+            };
+            let complete = record.outcome == "completed";
+            let status_text = match record.outcome.as_str() {
+                "completed" => format!("Done, {}", size_text(record.total_bytes.max(record.received_bytes))),
+                "cancelled" => "Cancelled".to_owned(),
+                _ => "Failed".to_owned(),
+            };
+            slot.name.set_text(&record.file_name)?;
+            slot.status.set_text(&status_text)?;
+            slot.bar.set_visible(false)?;
+            *slot.file_name.borrow_mut() = record.file_name.clone();
+            slot.open_file.set_visible(complete)?;
+            slot.show_folder.set_visible(complete)?;
+            slot.pause.set_visible(false)?;
+            slot.pause_target.set(None);
+            slot.button.set_visible(false)?;
+            slot.target.set(None);
+            slot.root.set_visible(true)?;
+            slot_index += 1;
+        }
+
+        for slot in &self.rows[slot_index..] {
+            slot.target.set(None);
+            slot.pause_target.set(None);
+            slot.file_name.borrow_mut().clear();
+            slot.root.set_visible(false)?;
+        }
+
         let ended = downloads.ended();
-        self.clear.set_visible(!ended.is_empty())?;
+        self.clear.set_visible(!ended.is_empty() || !persisted.is_empty())?;
         *self.ended.borrow_mut() = ended;
-        self.root.set_visible(!downloads.is_empty())
+        self.empty.set_visible(slot_index == 0)?;
+        self.root.set_visible(self.open.get())
     }
+}
+
+fn downloaded_file_path(file_name: &str) -> Option<PathBuf> {
+    let base = dirs::download_dir().or_else(dirs::home_dir)?;
+    // Use only the file name component so a server-supplied path cannot escape Downloads.
+    let safe_name = std::path::Path::new(file_name).file_name()?;
+    Some(base.join(safe_name))
+}
+
+/// Opens a completed downloaded file with the system's default application.
+fn open_downloaded_file(file_name: &str) {
+    let Some(path) = downloaded_file_path(file_name) else {
+        open_downloads_folder();
+        return;
+    };
+    if !path.exists() {
+        open_downloads_folder();
+        return;
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(&path)
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+}
+
+/// Reveals a completed downloaded file in the system file manager.
+fn show_downloaded_file(file_name: &str) {
+    let Some(path) = downloaded_file_path(file_name) else {
+        open_downloads_folder();
+        return;
+    };
+    if !path.exists() {
+        open_downloads_folder();
+        return;
+    }
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg("-R").arg(&path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    open_downloads_folder();
+}
+
+/// Opens the user's Downloads directory in the system file manager.
+fn open_downloads_folder() {
+    let Some(dir) = dirs::download_dir().or_else(dirs::home_dir) else {
+        return;
+    };
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(&dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
 }
 
 /// The entries a history menu lists: their labels and how far each is from the current entry, nearest first.

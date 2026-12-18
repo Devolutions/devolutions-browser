@@ -10,15 +10,23 @@ use std::time::{Duration, Instant};
 
 use devolutions_browser_chrome::{
     AddressKey, BLANK_PAGE, HistoryButton, Hit, Key, Modifiers, Page, PixelRect, SPINNER_STEPS, Security, TAB_SLOTS,
-    TabAudio, TabState, Toolbar, ToolbarCommand, strip_title,
+    TabAudio, TabState, Theme, Toolbar, ToolbarCommand, strip_title,
 };
 use now_browser_pdu::{
     NowBrowserSecurity, NowBrowserTabChanged, NowBrowserTabCommand as Command, NowBrowserTabCommandMsg,
     NowBrowserTabFlags, NowBrowserTabStateMsg,
 };
 
+use crate::favicons::FaviconCache;
+
 /// How long each step of the loading indicators shows, as the server's chrome draws them.
 const SPINNER_STEP: Duration = Duration::from_millis(50);
+/// Chrome's standard zoom ladder (percentages).
+const ZOOM_LEVELS: &[u32] = &[
+    25, 33, 50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300, 400, 500,
+];
+/// How many recently closed tab URLs are remembered for `Ctrl+Shift+T`.
+const MAX_CLOSED_TABS: usize = 20;
 
 /// Who draws the chrome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +39,57 @@ pub enum Mode {
     Server,
 }
 
+/// Shell-level display state shown by the toolbar alongside the active tab's state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShellState {
+    pub show_home: bool,
+    pub bookmarked: bool,
+    pub show_downloads: bool,
+    pub downloads_active: bool,
+    pub show_profile: bool,
+    /// Optional custom URL opened by `+` / `Ctrl+T` when configured in settings.
+    pub new_tab_url: Option<String>,
+}
+
+/// High-level browser actions triggered by toolbar buttons or keyboard shortcuts for the window to execute.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChromeAction {
+    /// Navigate the active tab (or open a new tab on `Alt+Enter`) with raw omnibox input.
+    SubmitAddress { text: String, new_tab: bool },
+    /// Close the browser window (triggered when closing the last open tab).
+    CloseWindow,
+    /// Navigate to the configured homepage.
+    GoHome,
+    /// Bookmark or unbookmark the active tab.
+    ToggleBookmark,
+    /// Toggle the downloads overlay panel.
+    ToggleDownloads,
+    /// Open the profiles switcher/manager panel.
+    OpenProfiles,
+    /// Open the main browser menu flyout.
+    OpenMenu,
+    /// Open the settings panel (`Ctrl+,`).
+    OpenSettings,
+    /// Open the browsing history panel (`Ctrl+H`).
+    OpenHistory,
+    /// Open the bookmarks manager panel (`Ctrl+Shift+O`).
+    OpenBookmarksManager,
+    /// Toggle visibility of the bookmarks bar (`Ctrl+Shift+B`).
+    ToggleBookmarksBar,
+    /// Open the clear browsing data dialog (`Ctrl+Shift+Delete`).
+    OpenClearData,
+    /// Toggle browser-level fullscreen (`F11`).
+    ToggleFullscreen,
+    /// Open another browser window on the current profile (`Ctrl+N`).
+    NewWindow,
+    /// Open a new ephemeral guest window (`Ctrl+Shift+N`).
+    NewGuestWindow,
+    /// Move the omnibox suggestion highlight (`-1` up, `+1` down).
+    OmniboxMove(i32),
+    /// The address bar text or focus changed; refresh omnibox suggestions.
+    OmniboxChanged,
+}
+
 /// What the window does with a key.
 #[derive(Debug, PartialEq)]
 pub enum KeyOutcome {
@@ -38,12 +97,22 @@ pub enum KeyOutcome {
     Page,
     /// Keep the key away from the page, but let the platform generate text input for the address field.
     TextInput,
-    /// The chrome took it; it may have sent commands or changed what it shows.
-    Chrome(Vec<NowBrowserTabCommandMsg>),
+    /// The chrome took it; it may have produced server commands and/or window actions.
+    Chrome {
+        commands: Vec<NowBrowserTabCommandMsg>,
+        actions: Vec<ChromeAction>,
+    },
     /// The chrome took it and asks to copy `text` to the clipboard.
     Copy(String),
     /// The chrome took it and asks for the clipboard's text, for [`Chrome::paste`].
     Paste,
+}
+
+/// Commands and shell actions produced by a pointer interaction on the chrome.
+#[derive(Debug, Default, PartialEq)]
+pub struct PointerResult {
+    pub commands: Vec<NowBrowserTabCommandMsg>,
+    pub actions: Vec<ChromeAction>,
 }
 
 /// The window's chrome.
@@ -52,6 +121,8 @@ pub struct Chrome {
     mode: Mode,
     /// Every tab's latest state, by tab.
     tabs: BTreeMap<u32, NowBrowserTabStateMsg>,
+    /// Recently closed tab URLs, most recent last, for `Ctrl+Shift+T`.
+    closed_tabs: Vec<String>,
     /// The tabs the window knew when the user asked for a new one, whose address field then takes focus.
     awaiting: Option<Vec<u32>>,
     started: Instant,
@@ -64,6 +135,10 @@ pub struct Chrome {
     site_info: bool,
     /// A page is fullscreen, which hides the chrome.
     fullscreen: bool,
+    /// Shell buttons state (home, bookmark star, downloads badge, profile pill).
+    shell: ShellState,
+    /// Deterministic per-domain monogram favicons for tabs.
+    favicons: FaviconCache,
 }
 
 /// What a tab's menu offers.
@@ -71,6 +146,10 @@ pub struct Chrome {
 pub struct TabMenu {
     pub tab: u32,
     pub muted: bool,
+    pub pinned: bool,
+    pub others: Vec<u32>,
+    pub to_right: Vec<u32>,
+    pub can_reopen: bool,
 }
 
 /// An entry of a tab's menu.
@@ -78,35 +157,54 @@ pub struct TabMenu {
 pub enum TabMenuEntry {
     Reload,
     Duplicate,
+    /// Pin, or unpin a pinned tab.
+    TogglePin,
     /// Mute, or unmute a muted tab.
     ToggleMute,
     Close,
+    CloseOthers,
+    CloseRight,
+    ReopenClosed,
 }
 
 impl TabMenuEntry {
-    pub const ALL: [Self; 4] = [Self::Reload, Self::Duplicate, Self::ToggleMute, Self::Close];
-
-    /// The entry's label in the menu of a tab muted or not.
-    pub fn label(self, muted: bool) -> &'static str {
+    /// The entry's label in the menu of a tab given its muted and pinned states.
+    pub fn label(self, muted: bool, pinned: bool) -> &'static str {
         match self {
             Self::Reload => "Reload",
             Self::Duplicate => "Duplicate",
+            Self::TogglePin if pinned => "Unpin tab",
+            Self::TogglePin => "Pin tab",
             Self::ToggleMute if muted => "Unmute tab",
             Self::ToggleMute => "Mute tab",
             Self::Close => "Close tab",
+            Self::CloseOthers => "Close other tabs",
+            Self::CloseRight => "Close tabs to the right",
+            Self::ReopenClosed => "Reopen closed tab",
         }
     }
+}
 
-    /// The command picking this entry in `menu` sends.
-    pub fn command(self, menu: &TabMenu) -> NowBrowserTabCommandMsg {
-        match self {
-            Self::Reload => NowBrowserTabCommandMsg::new(menu.tab, Command::RELOAD),
-            Self::Duplicate => NowBrowserTabCommandMsg::new(menu.tab, Command::DUPLICATE),
-            Self::ToggleMute => {
-                NowBrowserTabCommandMsg::new(menu.tab, Command::SET_MUTED).with_value(u32::from(!menu.muted))
-            }
-            Self::Close => NowBrowserTabCommandMsg::new(menu.tab, Command::CLOSE),
+impl TabMenu {
+    /// Entries applicable to this tab in display order.
+    pub fn entries(&self) -> Vec<TabMenuEntry> {
+        let mut items = vec![
+            TabMenuEntry::Reload,
+            TabMenuEntry::Duplicate,
+            TabMenuEntry::TogglePin,
+            TabMenuEntry::ToggleMute,
+            TabMenuEntry::Close,
+        ];
+        if !self.others.is_empty() {
+            items.push(TabMenuEntry::CloseOthers);
         }
+        if !self.to_right.is_empty() {
+            items.push(TabMenuEntry::CloseRight);
+        }
+        if self.can_reopen {
+            items.push(TabMenuEntry::ReopenClosed);
+        }
+        items
     }
 }
 
@@ -123,13 +221,34 @@ impl Chrome {
             toolbar,
             mode: Mode::Waiting,
             tabs: BTreeMap::new(),
+            closed_tabs: Vec::new(),
             awaiting: None,
             started: Instant::now(),
             spinner: 0,
+            shell: ShellState::default(),
+            favicons: FaviconCache::default(),
         };
         chrome.allocate();
         chrome.sync();
         Ok(chrome)
+    }
+
+    /// Updates shell-level toolbar state (home button, bookmark star, downloads badge, profile label).
+    pub fn set_shell(&mut self, shell: ShellState) {
+        if self.shell != shell {
+            self.shell = shell;
+            self.sync();
+        }
+    }
+
+    /// Switches the toolbar's light/dark theme.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.toolbar.set_theme(theme);
+    }
+
+    /// Reserves `inset` DIPs on the right of the tab strip for window caption buttons.
+    pub fn set_caption_inset(&mut self, inset: f64) {
+        self.toolbar.set_caption_inset(inset);
     }
 
     fn allocate(&mut self) {
@@ -274,6 +393,192 @@ impl Chrome {
             .filter(|title| !title.is_empty())
     }
 
+    /// The active tab's non-blank URL, if any.
+    pub fn active_url(&self) -> Option<&str> {
+        self.active()
+            .map(|tab| tab.url.as_str())
+            .filter(|url| !url.is_empty() && *url != BLANK_PAGE)
+    }
+
+    /// Whether the active tab is currently on the blank / built-in New Tab Page.
+    pub fn active_is_blank(&self) -> bool {
+        self.active()
+            .is_some_and(|tab| tab.url.is_empty() || tab.url == BLANK_PAGE)
+    }
+
+    /// Number of currently open tabs.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
+    /// The active tab's current zoom percentage (100 when unset).
+    pub fn active_zoom(&self) -> u32 {
+        match self.active().map_or(0, |tab| tab.zoom_percent) {
+            0 => 100,
+            z => z,
+        }
+    }
+
+    /// The current address bar text (either typed by the user or the active tab's URL).
+    pub fn address_text(&self) -> &str {
+        self.toolbar.address().text()
+    }
+
+    /// The currently selected substring in the address bar, if any.
+    pub fn address_selected_text(&self) -> Option<String> {
+        self.toolbar.address().selected_text().map(str::to_owned)
+    }
+
+    /// Cuts the current selection from the address bar and returns it.
+    pub fn cut_address_selection(&mut self) -> Option<String> {
+        let cut = self.toolbar.address_mut().cut_selection();
+        if cut.is_some() {
+            self.toolbar.refresh();
+        }
+        cut
+    }
+
+    /// Previews `text` inline inside the focused address bar (e.g. while stepping through omnibox suggestions).
+    pub fn preview_address(&mut self, text: &str) {
+        if self.toolbar.address().focused() {
+            self.toolbar.address_mut().show(text);
+            self.toolbar.refresh();
+        }
+    }
+
+    /// Hover tooltip text for the toolbar control or tab at (`x`, `y`) device pixels.
+    pub fn hover_tip(&self, x: f64, y: f64) -> Option<String> {
+        self.shown().then(|| self.toolbar.hover_tip(x, y)).flatten()
+    }
+
+    /// The open tabs in strip order: `(tab_id, url, title, active)`.
+    pub fn ordered_tabs(&self) -> Vec<(u32, String, String, bool)> {
+        self.ordered()
+            .into_iter()
+            .map(|tab| {
+                (
+                    tab.context.tab_id,
+                    tab.url.clone(),
+                    strip_title(&tab.title, &tab.url).to_owned(),
+                    tab.state.contains(NowBrowserTabFlags::ACTIVE),
+                )
+            })
+            .collect()
+    }
+
+    /// Command to open a new tab (optionally navigating directly to `url`).
+    pub fn new_tab_command(&mut self, url: Option<String>) -> Option<NowBrowserTabCommandMsg> {
+        if self.tabs.len() >= TAB_SLOTS {
+            return None;
+        }
+        let active = self.active().map(|tab| tab.context.tab_id).unwrap_or(0);
+        if url.is_none() {
+            let ordered: Vec<u32> = self.ordered().iter().map(|tab| tab.context.tab_id).collect();
+            self.awaiting = Some(ordered);
+        }
+        let msg = NowBrowserTabCommandMsg::new(active, Command::NEW_TAB);
+        Some(match url {
+            Some(url) if !url.is_empty() => msg.with_text(url),
+            _ => msg,
+        })
+    }
+
+    /// Command to navigate the active tab to `url`, or open a new tab if none is active.
+    pub fn open_url_command(&mut self, url: String) -> Option<NowBrowserTabCommandMsg> {
+        if url.is_empty() {
+            return None;
+        }
+        match self.active() {
+            Some(tab) => Some(NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::NAVIGATE).with_text(url)),
+            None => self.new_tab_command(Some(url)),
+        }
+    }
+
+    /// Command to reopen the most recently closed tab (`Ctrl+Shift+T`).
+    pub fn reopen_closed_tab(&mut self) -> Option<NowBrowserTabCommandMsg> {
+        if self.tabs.len() >= TAB_SLOTS {
+            return None;
+        }
+        let url = self.closed_tabs.pop()?;
+        let active = self.active().map(|tab| tab.context.tab_id).unwrap_or(0);
+        Some(NowBrowserTabCommandMsg::new(active, Command::NEW_TAB).with_text(url))
+    }
+
+    /// Command to step the active tab's zoom (`direction > 0` zooms in, `< 0` zooms out, `0` resets to 100%).
+    pub fn zoom_step_command(&self, direction: i32) -> Option<NowBrowserTabCommandMsg> {
+        let active = self.active()?;
+        let value = if direction == 0 {
+            0
+        } else {
+            next_zoom(self.active_zoom(), direction)
+        };
+        Some(NowBrowserTabCommandMsg::new(active.context.tab_id, Command::SET_ZOOM).with_value(value))
+    }
+
+    /// Closes tab `id`, or asks the window to close when it is the last open tab.
+    pub fn close_tab(&self, id: u32) -> PointerResult {
+        if self.tabs.len() <= 1 {
+            PointerResult {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::CloseWindow],
+            }
+        } else {
+            PointerResult {
+                commands: vec![NowBrowserTabCommandMsg::new(id, Command::CLOSE)],
+                actions: Vec::new(),
+            }
+        }
+    }
+
+    /// Command and/or shell action to execute a tab context-menu item.
+    pub fn execute_tab_menu(&mut self, menu: &TabMenu, entry: TabMenuEntry) -> PointerResult {
+        let mut result = PointerResult::default();
+        match entry {
+            TabMenuEntry::Reload => result
+                .commands
+                .push(NowBrowserTabCommandMsg::new(menu.tab, Command::RELOAD)),
+            TabMenuEntry::Duplicate => result
+                .commands
+                .push(NowBrowserTabCommandMsg::new(menu.tab, Command::DUPLICATE)),
+            TabMenuEntry::TogglePin => result
+                .commands
+                .push(NowBrowserTabCommandMsg::new(menu.tab, Command::SET_PINNED).with_value(u32::from(!menu.pinned))),
+            TabMenuEntry::ToggleMute => result
+                .commands
+                .push(NowBrowserTabCommandMsg::new(menu.tab, Command::SET_MUTED).with_value(u32::from(!menu.muted))),
+            TabMenuEntry::Close => return self.close_tab(menu.tab),
+            TabMenuEntry::CloseOthers => {
+                result.commands.extend(
+                    menu.others
+                        .iter()
+                        .map(|&id| NowBrowserTabCommandMsg::new(id, Command::CLOSE)),
+                );
+            }
+            TabMenuEntry::CloseRight => {
+                result.commands.extend(
+                    menu.to_right
+                        .iter()
+                        .map(|&id| NowBrowserTabCommandMsg::new(id, Command::CLOSE)),
+                );
+            }
+            TabMenuEntry::ReopenClosed => {
+                result.commands.extend(self.reopen_closed_tab());
+            }
+        }
+        result
+    }
+
+    /// The tab at (`x`, `y`) device pixels of the chrome, if any.
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<u32> {
+        let index = self.toolbar.tab_at(x, y).filter(|_| self.shown())?;
+        self.ordered().get(index).map(|tab| tab.context.tab_id)
+    }
+
+    /// Whether (`x`, `y`) device pixels falls on the empty tab strip background.
+    pub fn on_empty_tab_strip(&self, x: f64, y: f64) -> bool {
+        self.shown() && self.toolbar.on_empty_tab_strip(x, y)
+    }
+
     fn url(&self) -> String {
         self.active()
             .map(|tab| tab.url.as_str())
@@ -282,40 +587,64 @@ impl Chrome {
             .to_owned()
     }
 
-    fn page(&self) -> Page {
-        let active = self.active();
+    fn page(&mut self) -> Page {
+        let active = self.active().cloned();
+        let url = self.url();
+        let ordered: Vec<_> = self.ordered().into_iter().cloned().collect();
+        let tabs = ordered
+            .iter()
+            .map(|tab| TabState {
+                title: strip_title(&tab.title, &tab.url).to_owned(),
+                loading: tab.state.contains(NowBrowserTabFlags::LOADING),
+                active: tab.state.contains(NowBrowserTabFlags::ACTIVE),
+                pinned: tab.state.contains(NowBrowserTabFlags::PINNED),
+                favicon: self.favicons.for_url(&tab.url),
+                audio: if tab.state.contains(NowBrowserTabFlags::MUTED) {
+                    TabAudio::Muted
+                } else if tab.state.contains(NowBrowserTabFlags::AUDIBLE) {
+                    TabAudio::Playing
+                } else {
+                    TabAudio::Silent
+                },
+            })
+            .collect();
         Page {
-            tabs: self
-                .ordered()
-                .into_iter()
-                .map(|tab| TabState {
-                    title: strip_title(&tab.title, &tab.url).to_owned(),
-                    loading: tab.state.contains(NowBrowserTabFlags::LOADING),
-                    active: tab.state.contains(NowBrowserTabFlags::ACTIVE),
-                    audio: if tab.state.contains(NowBrowserTabFlags::MUTED) {
-                        TabAudio::Muted
-                    } else if tab.state.contains(NowBrowserTabFlags::AUDIBLE) {
-                        TabAudio::Playing
-                    } else {
-                        TabAudio::Silent
-                    },
-                })
-                .collect(),
+            tabs,
             can_add_tab: self.tabs.len() < TAB_SLOTS,
             navigable: active.is_some(),
-            loading: active.is_some_and(|tab| tab.state.contains(NowBrowserTabFlags::LOADING)),
-            url: self.url(),
+            can_go_back: Some(
+                active
+                    .as_ref()
+                    .is_some_and(|tab| tab.state.contains(NowBrowserTabFlags::CAN_GO_BACK)),
+            ),
+            can_go_forward: Some(
+                active
+                    .as_ref()
+                    .is_some_and(|tab| tab.state.contains(NowBrowserTabFlags::CAN_GO_FORWARD)),
+            ),
+            loading: active
+                .as_ref()
+                .is_some_and(|tab| tab.state.contains(NowBrowserTabFlags::LOADING)),
+            show_home: self.shell.show_home,
+            show_bookmark: active.is_some() && !url.is_empty(),
+            bookmarked: self.shell.bookmarked,
+            show_downloads: self.shell.show_downloads,
+            downloads_active: self.shell.downloads_active,
+            show_profile: self.shell.show_profile,
+            show_menu: true,
+            url,
             error: false,
             spinner: self.spinner,
-            security: active.map_or(Security::Unknown, |tab| match tab.security {
+            security: active.as_ref().map_or(Security::Unknown, |tab| match tab.security {
                 NowBrowserSecurity::SECURE => Security::Secure,
                 NowBrowserSecurity::WARNING => Security::Warning,
                 NowBrowserSecurity::DANGEROUS => Security::Dangerous,
                 NowBrowserSecurity::INTERNAL => Security::Internal,
                 _ => Security::NotSecure,
             }),
-            zoom_percent: active.map_or(0, |tab| tab.zoom_percent),
+            zoom_percent: active.as_ref().map_or(0, |tab| tab.zoom_percent),
             progress: active
+                .as_ref()
                 .filter(|tab| tab.state.contains(NowBrowserTabFlags::LOADING))
                 .map(|tab| tab.load_progress),
         }
@@ -356,7 +685,16 @@ impl Chrome {
     /// A tab went away.
     pub fn closed(&mut self, id: u32) {
         let before = self.active().map(|tab| tab.context.tab_id);
-        self.tabs.remove(&id);
+        if let Some(removed) = self.tabs.remove(&id)
+            && !removed.url.is_empty()
+            && removed.url != BLANK_PAGE
+        {
+            self.closed_tabs.push(removed.url);
+            if self.closed_tabs.len() > MAX_CLOSED_TABS {
+                let overflow = self.closed_tabs.len() - MAX_CLOSED_TABS;
+                self.closed_tabs.drain(..overflow);
+            }
+        }
         self.sync_after(before);
     }
 
@@ -394,10 +732,28 @@ impl Chrome {
     /// The menu of the tab at (`x`, `y`) device pixels, which a secondary press shows.
     pub fn tab_menu(&self, x: f64, y: f64) -> Option<TabMenu> {
         let index = self.toolbar.tab_at(x, y).filter(|_| self.shown())?;
-        let tab = *self.ordered().get(index)?;
+        let ordered = self.ordered();
+        let tab = *ordered.get(index)?;
+        let id = tab.context.tab_id;
+        // Like Chrome and Edge, Close Others and Close to the Right leave pinned tabs intact.
+        let others: Vec<u32> = ordered
+            .iter()
+            .filter(|t| t.context.tab_id != id && !t.state.contains(NowBrowserTabFlags::PINNED))
+            .map(|t| t.context.tab_id)
+            .collect();
+        let to_right: Vec<u32> = ordered
+            .iter()
+            .skip(index + 1)
+            .filter(|t| !t.state.contains(NowBrowserTabFlags::PINNED))
+            .map(|t| t.context.tab_id)
+            .collect();
         Some(TabMenu {
-            tab: tab.context.tab_id,
+            tab: id,
             muted: tab.state.contains(NowBrowserTabFlags::MUTED),
+            pinned: tab.state.contains(NowBrowserTabFlags::PINNED),
+            others,
+            to_right,
+            can_reopen: !self.closed_tabs.is_empty(),
         })
     }
 
@@ -435,13 +791,20 @@ impl Chrome {
     }
 
     /// Presses or releases the primary button at (`x`, `y`) device pixels of the chrome, and returns the commands
-    /// that sends.
-    pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool) -> Vec<NowBrowserTabCommandMsg> {
+    /// and shell actions that triggers.
+    pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool) -> PointerResult {
+        let mut result = PointerResult::default();
         let commands = self.toolbar.pointer_button(x, y, pressed);
-        commands
-            .into_iter()
-            .filter_map(|command| self.command(command))
-            .collect()
+        for command in commands {
+            let (msg, action) = self.command(command);
+            if let Some(msg) = msg {
+                result.commands.push(msg);
+            }
+            if let Some(action) = action {
+                result.actions.push(action);
+            }
+        }
+        result
     }
 
     /// Gives the keyboard back to the page, showing the active tab's address again.
@@ -478,29 +841,75 @@ impl Chrome {
         if !self.shown() {
             return KeyOutcome::Page;
         }
+        // Global Clear Browsing Data shortcut wins even while the address field is focused.
+        if key == Key::Delete && modifiers.ctrl && modifiers.shift && !modifiers.alt {
+            return KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::OpenClearData],
+            };
+        }
         if self.toolbar.address().focused() {
+            if !modifiers.ctrl && !modifiers.alt {
+                match key {
+                    Key::Up => {
+                        return KeyOutcome::Chrome {
+                            commands: Vec::new(),
+                            actions: vec![ChromeAction::OmniboxMove(-1)],
+                        };
+                    }
+                    Key::Down => {
+                        return KeyOutcome::Chrome {
+                            commands: Vec::new(),
+                            actions: vec![ChromeAction::OmniboxMove(1)],
+                        };
+                    }
+                    _ => {}
+                }
+            }
             return match self.toolbar.address_mut().key(key, modifiers) {
                 AddressKey::Unhandled => {
-                    // Tab shortcuts still apply; ordinary keys are left to the platform's text input.
+                    // Browser shortcuts still apply; ordinary keys are left to the platform's text input.
                     match self.shortcut(key, modifiers) {
-                        Some(commands) => KeyOutcome::Chrome(commands),
+                        Some((commands, actions)) => KeyOutcome::Chrome { commands, actions },
                         None => KeyOutcome::TextInput,
                     }
                 }
                 AddressKey::Consumed => {
                     self.toolbar.refresh();
-                    KeyOutcome::Chrome(Vec::new())
+                    KeyOutcome::Chrome {
+                        commands: Vec::new(),
+                        actions: vec![ChromeAction::OmniboxChanged],
+                    }
                 }
                 AddressKey::Submit(text) => {
                     self.toolbar.refresh();
-                    let commands = self
-                        .active()
-                        .filter(|_| !text.is_empty())
-                        .map(|tab| NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::NAVIGATE).with_text(text))
-                        .into_iter()
-                        .collect();
-                    // The field shows the address until the page reports where it went.
-                    KeyOutcome::Chrome(commands)
+                    let actions = if text.is_empty() {
+                        vec![ChromeAction::OmniboxChanged]
+                    } else {
+                        vec![
+                            ChromeAction::SubmitAddress { text, new_tab: false },
+                            ChromeAction::OmniboxChanged,
+                        ]
+                    };
+                    KeyOutcome::Chrome {
+                        commands: Vec::new(),
+                        actions,
+                    }
+                }
+                AddressKey::SubmitNewTab(text) => {
+                    self.toolbar.refresh();
+                    let actions = if text.is_empty() {
+                        vec![ChromeAction::OmniboxChanged]
+                    } else {
+                        vec![
+                            ChromeAction::SubmitAddress { text, new_tab: true },
+                            ChromeAction::OmniboxChanged,
+                        ]
+                    };
+                    KeyOutcome::Chrome {
+                        commands: Vec::new(),
+                        actions,
+                    }
                 }
                 AddressKey::Copy(text) => {
                     self.toolbar.refresh();
@@ -509,93 +918,228 @@ impl Chrome {
                 AddressKey::Paste => KeyOutcome::Paste,
                 AddressKey::Cancel => {
                     self.blur();
-                    KeyOutcome::Chrome(Vec::new())
+                    KeyOutcome::Chrome {
+                        commands: Vec::new(),
+                        actions: vec![ChromeAction::OmniboxChanged],
+                    }
                 }
             };
         }
         match self.shortcut(key, modifiers) {
-            Some(commands) => KeyOutcome::Chrome(commands),
+            Some((commands, actions)) => KeyOutcome::Chrome { commands, actions },
             None => KeyOutcome::Page,
         }
     }
 
     /// The browser's own shortcuts, which the window keeps from the page while it draws the chrome.
-    fn shortcut(&mut self, key: Key, modifiers: Modifiers) -> Option<Vec<NowBrowserTabCommandMsg>> {
+    fn shortcut(
+        &mut self,
+        key: Key,
+        modifiers: Modifiers,
+    ) -> Option<(Vec<NowBrowserTabCommandMsg>, Vec<ChromeAction>)> {
         let active = self.active().map(|tab| tab.context.tab_id);
         let on_active = |command: Command| active.map(|id| NowBrowserTabCommandMsg::new(id, command));
-        let commands = match key {
-            Key::Character('l' | 'L') if modifiers.ctrl && !modifiers.alt => {
+        let mut commands = Vec::new();
+        let mut actions = Vec::new();
+        match key {
+            Key::Character('l' | 'L') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
                 self.focus_address();
-                Vec::new()
+                actions.push(ChromeAction::OmniboxChanged);
             }
             Key::Character('d' | 'D') if modifiers.alt && !modifiers.ctrl => {
                 self.focus_address();
-                Vec::new()
+                actions.push(ChromeAction::OmniboxChanged);
+            }
+            Key::Character('d' | 'D') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                actions.push(ChromeAction::ToggleBookmark);
+            }
+            Key::Character('t' | 'T') if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                commands.extend(self.reopen_closed_tab());
             }
             Key::Character('t' | 'T') if modifiers.ctrl && !modifiers.alt => {
-                self.command(ToolbarCommand::NewTab).into_iter().collect()
+                let (msg, act) = self.command(ToolbarCommand::NewTab);
+                commands.extend(msg);
+                actions.extend(act);
             }
-            Key::Character('w' | 'W') if modifiers.ctrl && !modifiers.alt => {
-                on_active(Command::CLOSE).into_iter().collect()
+            Key::Character('w' | 'W') | Key::F4 if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                if let Some(id) = active {
+                    let outcome = self.close_tab(id);
+                    commands.extend(outcome.commands);
+                    actions.extend(outcome.actions);
+                }
+            }
+            Key::Character('n' | 'N') if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                actions.push(ChromeAction::NewGuestWindow);
+            }
+            Key::Character('n' | 'N') if modifiers.ctrl && !modifiers.alt => {
+                actions.push(ChromeAction::NewWindow);
+            }
+            Key::Character('r' | 'R') if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                commands.extend(on_active(Command::RELOAD).map(|msg| msg.with_value(1)));
             }
             Key::Character('r' | 'R') if modifiers.ctrl && !modifiers.alt => {
-                on_active(Command::RELOAD).into_iter().collect()
+                commands.extend(on_active(Command::RELOAD));
             }
-            Key::F5 => on_active(Command::RELOAD).into_iter().collect(),
-            Key::Left if modifiers.alt && !modifiers.ctrl => on_active(Command::BACK).into_iter().collect(),
-            Key::Right if modifiers.alt && !modifiers.ctrl => on_active(Command::FORWARD).into_iter().collect(),
+            Key::F5 if modifiers.ctrl || modifiers.shift => {
+                commands.extend(on_active(Command::RELOAD).map(|msg| msg.with_value(1)));
+            }
+            Key::F5 => {
+                commands.extend(on_active(Command::RELOAD));
+            }
+            Key::F11 if !modifiers.ctrl && !modifiers.alt => {
+                actions.push(ChromeAction::ToggleFullscreen);
+            }
+            Key::Character('p' | 'P') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                commands.extend(on_active(Command::PRINT));
+            }
+            Key::Character('h' | 'H') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                actions.push(ChromeAction::OpenHistory);
+            }
+            Key::Character('j' | 'J') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                actions.push(ChromeAction::ToggleDownloads);
+            }
+            Key::Character('b' | 'B') if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                actions.push(ChromeAction::ToggleBookmarksBar);
+            }
+            Key::Character('o' | 'O') if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                actions.push(ChromeAction::OpenBookmarksManager);
+            }
+            Key::Character(',') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                actions.push(ChromeAction::OpenSettings);
+            }
+            Key::Delete if modifiers.ctrl && modifiers.shift && !modifiers.alt => {
+                actions.push(ChromeAction::OpenClearData);
+            }
+            Key::Character('+' | '=') if modifiers.ctrl && !modifiers.alt => {
+                commands.extend(self.zoom_step_command(1));
+            }
+            Key::Character('-') if modifiers.ctrl && !modifiers.alt => {
+                commands.extend(self.zoom_step_command(-1));
+            }
+            Key::Character('0') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                commands.extend(self.zoom_step_command(0));
+            }
+            Key::Character(digit @ '1'..='9') if modifiers.ctrl && !modifiers.alt && !modifiers.shift => {
+                let tabs = self.ordered();
+                let target = if digit == '9' {
+                    tabs.last()
+                } else {
+                    tabs.get((digit as usize) - ('1' as usize))
+                };
+                if let Some(tab) = target {
+                    commands.push(NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::ACTIVATE));
+                }
+            }
+            Key::Left if modifiers.alt && !modifiers.ctrl => {
+                commands.extend(on_active(Command::BACK));
+            }
+            Key::Right if modifiers.alt && !modifiers.ctrl => {
+                commands.extend(on_active(Command::FORWARD));
+            }
+            Key::Home if modifiers.alt && !modifiers.ctrl => {
+                actions.push(ChromeAction::GoHome);
+            }
             Key::Tab | Key::PageDown | Key::PageUp if modifiers.ctrl => {
                 let backwards = key == Key::PageUp || (key == Key::Tab && modifiers.shift);
                 let tabs = self.ordered();
                 let Some(index) = tabs.iter().position(|tab| Some(tab.context.tab_id) == active) else {
-                    return Some(Vec::new());
+                    return Some((Vec::new(), Vec::new()));
                 };
                 let next = if backwards {
                     (index + tabs.len() - 1) % tabs.len()
                 } else {
                     (index + 1) % tabs.len()
                 };
-                vec![NowBrowserTabCommandMsg::new(
+                commands.push(NowBrowserTabCommandMsg::new(
                     tabs[next].context.tab_id,
                     Command::ACTIVATE,
-                )]
+                ));
             }
             _ => return None,
-        };
-        Some(commands)
+        }
+        Some((commands, actions))
     }
 
-    /// The command a toolbar click sends.
-    fn command(&mut self, command: ToolbarCommand) -> Option<NowBrowserTabCommandMsg> {
+    /// The command and/or shell action a toolbar click triggers.
+    fn command(&mut self, command: ToolbarCommand) -> (Option<NowBrowserTabCommandMsg>, Option<ChromeAction>) {
         let active = self.active().map(|tab| tab.context.tab_id);
         let ordered: Vec<u32> = self.ordered().iter().map(|tab| tab.context.tab_id).collect();
-        let message = match command {
-            ToolbarCommand::Activate(index) => NowBrowserTabCommandMsg::new(*ordered.get(index)?, Command::ACTIVATE),
-            ToolbarCommand::Close(index) => NowBrowserTabCommandMsg::new(*ordered.get(index)?, Command::CLOSE),
-            ToolbarCommand::NewTab => {
-                if self.tabs.len() >= TAB_SLOTS {
-                    return None;
+        match command {
+            ToolbarCommand::Activate(index) => (
+                ordered
+                    .get(index)
+                    .map(|&id| NowBrowserTabCommandMsg::new(id, Command::ACTIVATE)),
+                None,
+            ),
+            ToolbarCommand::Close(index) => {
+                if let Some(&id) = ordered.get(index) {
+                    if self.tabs.len() <= 1 {
+                        (None, Some(ChromeAction::CloseWindow))
+                    } else {
+                        (Some(NowBrowserTabCommandMsg::new(id, Command::CLOSE)), None)
+                    }
+                } else {
+                    (None, None)
                 }
-                // The new tab's address field takes typing as soon as the server reports the tab.
-                self.awaiting = Some(ordered);
-                NowBrowserTabCommandMsg::new(active.unwrap_or(0), Command::NEW_TAB)
             }
-            ToolbarCommand::Back => NowBrowserTabCommandMsg::new(active?, Command::BACK),
-            ToolbarCommand::Forward => NowBrowserTabCommandMsg::new(active?, Command::FORWARD),
-            ToolbarCommand::Reload => NowBrowserTabCommandMsg::new(active?, Command::RELOAD),
-            ToolbarCommand::Stop => NowBrowserTabCommandMsg::new(active?, Command::STOP),
-            ToolbarCommand::ToggleMute(index) => {
-                let tab = self.tabs.get(ordered.get(index)?)?;
-                let muted = tab.state.contains(NowBrowserTabFlags::MUTED);
-                NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::SET_MUTED).with_value(u32::from(!muted))
+            ToolbarCommand::MoveTab { from, to } => (
+                ordered.get(from).and_then(|&id| {
+                    u32::try_from(to)
+                        .ok()
+                        .map(|index| NowBrowserTabCommandMsg::new(id, Command::MOVE).with_value(index))
+                }),
+                None,
+            ),
+            ToolbarCommand::NewTab => {
+                let url = self.shell.new_tab_url.clone();
+                (self.new_tab_command(url), None)
             }
-            ToolbarCommand::ResetZoom => NowBrowserTabCommandMsg::new(active?, Command::SET_ZOOM).with_value(0),
+            ToolbarCommand::Back => (active.map(|id| NowBrowserTabCommandMsg::new(id, Command::BACK)), None),
+            ToolbarCommand::Forward => (
+                active.map(|id| NowBrowserTabCommandMsg::new(id, Command::FORWARD)),
+                None,
+            ),
+            ToolbarCommand::Reload => (active.map(|id| NowBrowserTabCommandMsg::new(id, Command::RELOAD)), None),
+            ToolbarCommand::Stop => (active.map(|id| NowBrowserTabCommandMsg::new(id, Command::STOP)), None),
+            ToolbarCommand::ToggleMute(index) => (
+                ordered.get(index).and_then(|id| self.tabs.get(id)).map(|tab| {
+                    let muted = tab.state.contains(NowBrowserTabFlags::MUTED);
+                    NowBrowserTabCommandMsg::new(tab.context.tab_id, Command::SET_MUTED).with_value(u32::from(!muted))
+                }),
+                None,
+            ),
+            ToolbarCommand::ResetZoom => (
+                active.map(|id| NowBrowserTabCommandMsg::new(id, Command::SET_ZOOM).with_value(0)),
+                None,
+            ),
             ToolbarCommand::SiteInfo => {
                 self.site_info = active.is_some();
-                return None;
+                (None, None)
             }
-        };
-        Some(message)
+            ToolbarCommand::Home => (None, Some(ChromeAction::GoHome)),
+            ToolbarCommand::ToggleBookmark => (None, Some(ChromeAction::ToggleBookmark)),
+            ToolbarCommand::Downloads => (None, Some(ChromeAction::ToggleDownloads)),
+            ToolbarCommand::Profiles => (None, Some(ChromeAction::OpenProfiles)),
+            ToolbarCommand::Menu => (None, Some(ChromeAction::OpenMenu)),
+        }
+    }
+}
+
+/// Steps `current` zoom percent along [`ZOOM_LEVELS`].
+fn next_zoom(current: u32, direction: i32) -> u32 {
+    if direction > 0 {
+        ZOOM_LEVELS
+            .iter()
+            .copied()
+            .find(|&level| level > current)
+            .unwrap_or(*ZOOM_LEVELS.last().expect("non-empty zoom ladder"))
+    } else {
+        ZOOM_LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&level| level < current)
+            .unwrap_or(*ZOOM_LEVELS.first().expect("non-empty zoom ladder"))
     }
 }
 
@@ -652,11 +1196,32 @@ pub fn chrome_key(key: rustolonia::Key) -> Option<Key> {
         K::Home => Key::Home,
         K::End => Key::End,
         K::Tab => Key::Tab,
+        K::F4 => Key::F4,
         K::F5 => Key::F5,
+        K::F11 => Key::F11,
+        K::D0 | K::NumPad0 => Key::Character('0'),
+        K::D1 | K::NumPad1 => Key::Character('1'),
+        K::D2 | K::NumPad2 => Key::Character('2'),
+        K::D3 | K::NumPad3 => Key::Character('3'),
+        K::D4 | K::NumPad4 => Key::Character('4'),
+        K::D5 | K::NumPad5 => Key::Character('5'),
+        K::D6 | K::NumPad6 => Key::Character('6'),
+        K::D7 | K::NumPad7 => Key::Character('7'),
+        K::D8 | K::NumPad8 => Key::Character('8'),
+        K::D9 | K::NumPad9 => Key::Character('9'),
+        K::OemPlus | K::Add => Key::Character('+'),
+        K::OemMinus | K::Subtract => Key::Character('-'),
+        K::OemComma => Key::Character(','),
         K::A => Key::Character('a'),
+        K::B => Key::Character('b'),
         K::C => Key::Character('c'),
         K::D => Key::Character('d'),
+        K::H => Key::Character('h'),
+        K::J => Key::Character('j'),
         K::L => Key::Character('l'),
+        K::N => Key::Character('n'),
+        K::O => Key::Character('o'),
+        K::P => Key::Character('p'),
         K::R => Key::Character('r'),
         K::T => Key::Character('t'),
         K::V => Key::Character('v'),
@@ -787,21 +1352,44 @@ mod tests {
         assert_eq!(page.tabs[0].audio, TabAudio::Muted);
         assert_eq!(page.progress, None);
 
-        let menu = TabMenu { tab: 1, muted: true };
-        assert_eq!(TabMenuEntry::ToggleMute.label(true), "Unmute tab");
+        let menu = TabMenu {
+            tab: 1,
+            muted: true,
+            pinned: false,
+            others: vec![2],
+            to_right: vec![2],
+            can_reopen: false,
+        };
+        assert_eq!(TabMenuEntry::ToggleMute.label(true, false), "Unmute tab");
+        assert_eq!(TabMenuEntry::TogglePin.label(false, false), "Pin tab");
+        assert_eq!(TabMenuEntry::TogglePin.label(false, true), "Unpin tab");
         assert_eq!(
-            TabMenuEntry::ToggleMute.command(&menu),
-            NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0)
+            chrome.execute_tab_menu(&menu, TabMenuEntry::TogglePin).commands,
+            [NowBrowserTabCommandMsg::new(1, Command::SET_PINNED).with_value(1)]
+        );
+        assert_eq!(
+            chrome.execute_tab_menu(&menu, TabMenuEntry::ToggleMute).commands,
+            [NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0)]
+        );
+        assert_eq!(
+            chrome.execute_tab_menu(&menu, TabMenuEntry::CloseOthers).commands,
+            [NowBrowserTabCommandMsg::new(2, Command::CLOSE)]
         );
         assert_eq!(
             chrome.command(ToolbarCommand::ToggleMute(0)),
-            Some(NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0))
+            (
+                Some(NowBrowserTabCommandMsg::new(1, Command::SET_MUTED).with_value(0)),
+                None
+            )
         );
         assert_eq!(
             chrome.command(ToolbarCommand::ResetZoom),
-            Some(NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(0))
+            (
+                Some(NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(0)),
+                None
+            )
         );
-        assert_eq!(chrome.command(ToolbarCommand::SiteInfo), None);
+        assert_eq!(chrome.command(ToolbarCommand::SiteInfo), (None, None));
         assert_eq!(
             chrome.take_site_info().as_deref(),
             Some("Your connection to this site is not secure")
@@ -815,7 +1403,13 @@ mod tests {
     #[test]
     fn typed_addresses_and_shortcuts_become_tab_commands() {
         let mut chrome = chrome();
-        assert_eq!(chrome.key(Key::Character('l'), CTRL), KeyOutcome::Chrome(Vec::new()));
+        assert_eq!(
+            chrome.key(Key::Character('l'), CTRL),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::OmniboxChanged],
+            }
+        );
         assert!(chrome.takes_keys());
         assert_eq!(
             chrome.key(Key::Character('a'), Modifiers::default()),
@@ -823,19 +1417,29 @@ mod tests {
         );
         assert_eq!(chrome.key(Key::Character('v'), CTRL), KeyOutcome::Paste);
         chrome.text("example.test");
-        let KeyOutcome::Chrome(commands) = chrome.key(Key::Enter, Modifiers::default()) else {
+        let KeyOutcome::Chrome { commands, actions } = chrome.key(Key::Enter, Modifiers::default()) else {
             panic!("the field takes Enter");
         };
+        assert!(commands.is_empty());
         assert_eq!(
-            commands,
-            [NowBrowserTabCommandMsg::new(1, Command::NAVIGATE).with_text("example.test".to_owned())]
+            actions,
+            [
+                ChromeAction::SubmitAddress {
+                    text: "example.test".to_owned(),
+                    new_tab: false,
+                },
+                ChromeAction::OmniboxChanged,
+            ]
         );
         assert!(!chrome.takes_keys(), "Enter gives the keyboard back to the page");
 
         assert_eq!(chrome.key(Key::Character('a'), Modifiers::default()), KeyOutcome::Page);
         assert_eq!(
             chrome.key(Key::F5, Modifiers::default()),
-            KeyOutcome::Chrome(vec![NowBrowserTabCommandMsg::new(1, Command::RELOAD)])
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::RELOAD)],
+                actions: Vec::new(),
+            }
         );
         let alt = Modifiers {
             alt: true,
@@ -843,15 +1447,24 @@ mod tests {
         };
         assert_eq!(
             chrome.key(Key::Left, alt),
-            KeyOutcome::Chrome(vec![NowBrowserTabCommandMsg::new(1, Command::BACK)])
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::BACK)],
+                actions: Vec::new(),
+            }
         );
         assert_eq!(
             chrome.key(Key::Tab, CTRL),
-            KeyOutcome::Chrome(vec![NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)])
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)],
+                actions: Vec::new(),
+            }
         );
         assert_eq!(
             chrome.key(Key::Character('w'), CTRL),
-            KeyOutcome::Chrome(vec![NowBrowserTabCommandMsg::new(1, Command::CLOSE)])
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::CLOSE)],
+                actions: Vec::new(),
+            }
         );
 
         // While the server draws the chrome, every key is the page's.
@@ -859,12 +1472,112 @@ mod tests {
         assert_eq!(chrome.key(Key::F5, Modifiers::default()), KeyOutcome::Page);
     }
 
+    #[test]
+    fn zoom_ladder_reopen_closed_and_browser_shortcuts() {
+        let mut chrome = chrome();
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::default()
+        };
+        let alt = Modifiers {
+            alt: true,
+            ..Modifiers::default()
+        };
+
+        // Zoom in from default 100 -> 110, out -> 90, reset -> 0.
+        assert_eq!(
+            chrome.key(Key::Character('+'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(110)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('-'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(90)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('0'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::SET_ZOOM).with_value(0)],
+                actions: Vec::new(),
+            }
+        );
+
+        // Hard reload, Print, Ctrl+1..9, Alt+Home, F11, shell overlays.
+        assert_eq!(
+            chrome.key(Key::Character('r'), ctrl_shift),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::RELOAD).with_value(1)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('p'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(1, Command::PRINT)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('2'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('9'), CTRL),
+            KeyOutcome::Chrome {
+                commands: vec![NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)],
+                actions: Vec::new(),
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Home, alt),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::GoHome],
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::F11, Modifiers::default()),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::ToggleFullscreen],
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Delete, ctrl_shift),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::OpenClearData],
+            }
+        );
+
+        // Closing a tab records its URL for Ctrl+Shift+T.
+        chrome.closed(2);
+        assert_eq!(
+            chrome.key(Key::Character('t'), ctrl_shift),
+            KeyOutcome::Chrome {
+                commands: vec![
+                    NowBrowserTabCommandMsg::new(1, Command::NEW_TAB).with_text("https://b.test/".to_owned())
+                ],
+                actions: Vec::new(),
+            }
+        );
+    }
+
     // oracle: Chrome's new tab takes typing in an empty address field
     // mutant: the new tab's address field left without focus, or focused for a tab a page opened
     #[test]
     fn a_tab_the_user_opens_takes_typing_in_its_address_field() {
         let mut chrome = chrome();
-        let KeyOutcome::Chrome(commands) = chrome.key(Key::Character('t'), CTRL) else {
+        let KeyOutcome::Chrome { commands, .. } = chrome.key(Key::Character('t'), CTRL) else {
             panic!("Ctrl+T is the chrome's");
         };
         assert_eq!(commands[0].command, Command::NEW_TAB);
@@ -891,13 +1604,43 @@ mod tests {
     fn toolbar_clicks_name_the_tab_they_hit() {
         let mut chrome = chrome();
         // The second tab's slot starts after the first's; the strip lays both out at their widest.
-        let commands = chrome.pointer_button(300.0, 20.0, true);
+        let result = chrome.pointer_button(300.0, 20.0, true);
         chrome.pointer_button(300.0, 20.0, false);
-        assert_eq!(commands, [NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)]);
+        assert_eq!(result.commands, [NowBrowserTabCommandMsg::new(2, Command::ACTIVATE)]);
         let rendered = chrome.render();
         assert!(!rendered.is_empty());
         for (rect, pixels) in rendered {
             assert_eq!(pixels.len(), rect.width as usize * rect.height as usize * 4);
         }
+    }
+
+    #[test]
+    fn closing_last_tab_and_ctrl_f4_request_window_close_and_move_tab_emits_move() {
+        let mut chrome = chrome();
+        assert_eq!(
+            chrome.command(ToolbarCommand::MoveTab { from: 0, to: 1 }),
+            (Some(NowBrowserTabCommandMsg::new(1, Command::MOVE).with_value(1)), None)
+        );
+        // Close tab 2 so only tab 1 remains.
+        chrome.closed(2);
+        assert_eq!(chrome.tab_count(), 1);
+        assert_eq!(
+            chrome.key(Key::F4, CTRL),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::CloseWindow],
+            }
+        );
+        assert_eq!(
+            chrome.key(Key::Character('w'), CTRL),
+            KeyOutcome::Chrome {
+                commands: Vec::new(),
+                actions: vec![ChromeAction::CloseWindow],
+            }
+        );
+        assert_eq!(
+            chrome.command(ToolbarCommand::Close(0)),
+            (None, Some(ChromeAction::CloseWindow))
+        );
     }
 }

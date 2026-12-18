@@ -294,6 +294,7 @@ const BUTTONS: usize = 4;
 /// The card a question shows in, floating over the page below the chrome.
 pub struct Card {
     root: Border,
+    theme_scope: ThemeVariantScope,
     title: TextBlock,
     message: TextBlock,
     input: TextBox,
@@ -350,12 +351,11 @@ impl Card {
         column.children()?.add(username.clone())?;
         column.children()?.add(password.clone())?;
         column.children()?.add(row)?;
-        // The card is light like the toolbar above it, whatever theme the window follows.
-        let light = ThemeVariantScope::new()?;
-        light.set_requested_theme_variant("Light")?;
-        light.set_child(&column)?;
+        let theme_scope = ThemeVariantScope::new()?;
+        theme_scope.set_requested_theme_variant("Light")?;
+        theme_scope.set_child(&column)?;
         let root = Border::new()?;
-        root.set_child(&light)?;
+        root.set_child(&theme_scope)?;
         root.set_padding(Thickness::uniform(20.0))?;
         root.set_corner_radius(CornerRadius::uniform(8.0))?;
         root.set_background(Some(Paint::from(Color::rgb(0xFF, 0xFF, 0xFF))))?;
@@ -376,6 +376,7 @@ impl Card {
         })?;
         Ok(Self {
             root,
+            theme_scope,
             title,
             message,
             input,
@@ -384,6 +385,22 @@ impl Card {
             buttons,
             shown: None,
         })
+    }
+
+    /// Updates the card's color palette to match `theme`.
+    pub fn set_theme(&self, theme: devolutions_browser_chrome::Theme) -> rustolonia::Result<()> {
+        let (variant, bg, border) = match theme {
+            devolutions_browser_chrome::Theme::Light => {
+                ("Light", Color::rgb(0xFF, 0xFF, 0xFF), Color::rgb(0xD0, 0xD0, 0xD0))
+            }
+            devolutions_browser_chrome::Theme::Dark => {
+                ("Dark", Color::rgb(0x2B, 0x2B, 0x2B), Color::rgb(0x45, 0x45, 0x45))
+            }
+        };
+        self.theme_scope.set_requested_theme_variant(variant)?;
+        self.root.set_background(Some(Paint::from(bg)))?;
+        self.root.set_border_brush(Some(Paint::from(border)))?;
+        Ok(())
     }
 
     pub fn root(&self) -> &Border {

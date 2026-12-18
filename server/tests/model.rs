@@ -106,13 +106,13 @@ fn dimensions_and_tab_count_are_bounded_without_partial_mutation() {
     let mut model = model();
     assert!(model.resize(u32::MAX, u32::MAX).is_err());
     assert_eq!(model.dimensions(), (320, 240));
-    for _ in 1..8 {
+    for _ in 1..ironrdp_browser::model::MAX_TABS {
         model.new_tab("about:blank").unwrap();
     }
     let active = model.active_id();
     assert!(model.new_tab("about:blank").is_err());
     assert_eq!(model.active_id(), active);
-    assert_eq!(model.tabs().len(), 8);
+    assert_eq!(model.tabs().len(), ironrdp_browser::model::MAX_TABS);
 }
 
 #[test]
@@ -382,7 +382,7 @@ fn selected_unicode_text_can_be_replaced_without_invalidating_utf8() {
 fn new_tab_shortcuts_respect_the_limit_and_navigation_keys_keep_the_active_id() {
     // oracle: mutant routing navigation to an inactive tab or creating a ninth tab.
     let mut model = model();
-    for _ in 1..8 {
+    for _ in 1..ironrdp_browser::model::MAX_TABS {
         model.new_tab("about:blank").unwrap();
     }
     let id = model.active_id();
@@ -401,7 +401,7 @@ fn new_tab_shortcuts_respect_the_limit_and_navigation_keys_keep_the_active_id() 
     };
     assert_eq!(model.key(Key::Left, alt), KeyResult::Action(Action::Back { id }));
     assert_eq!(model.key(Key::Right, alt), KeyResult::Action(Action::Forward { id }));
-    assert_eq!(model.tabs().len(), 8);
+    assert_eq!(model.tabs().len(), ironrdp_browser::model::MAX_TABS);
 }
 
 #[test]

@@ -8,12 +8,12 @@ mod address;
 pub mod style;
 mod toolbar;
 
-pub use address::{AddressField, AddressKey, Key, Modifiers};
+pub use address::{AddressField, AddressKey, Key, Modifiers, display_url};
 pub use rustolonia_core::offscreen::PixelRect;
-pub use style::{Hit, device_length, load_font};
+pub use style::{Hit, Theme, device_length, load_font};
 pub use toolbar::{
-    BAR_HEIGHT, BLANK_PAGE, HistoryButton, Page, SPINNER_STEPS, Security, TAB_SLOTS, TAB_STRIP_HEIGHT, TabAudio,
-    TabState, Toolbar, ToolbarCommand, strip_title,
+    BAR_HEIGHT, BLANK_PAGE, Favicon, HistoryButton, Page, SPINNER_STEPS, Security, TAB_SLOTS, TAB_STRIP_HEIGHT,
+    TabAudio, TabState, Toolbar, ToolbarCommand, strip_title,
 };
 
 /// How long until a chrome surface changes on its own (a timer or an animation), so the next render picks it up;

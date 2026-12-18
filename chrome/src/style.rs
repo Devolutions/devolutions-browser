@@ -22,6 +22,14 @@ pub enum Hit {
     Background,
 }
 
+/// Visual color theme for chrome surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
 /// What is at (`x`, `y`) device pixels of `view`: `field` counts as the address field.
 pub fn classify(view: &OffscreenView, x: f64, y: f64, field: Option<NodeId>) -> Hit {
     let Some(hit) = view.hit_test(x, y) else {
@@ -123,6 +131,13 @@ pub const SPEAKER: &str = "M2,6 H4.5 L8,3 V13 L4.5,10 H2 Z M10.5,5.75 A3.25,3.25
 pub const SPEAKER_MUTED: &str = "M2,6 H4.5 L8,3 V13 L4.5,10 H2 Z M10.5,6 L14,10 M14,6 L10.5,10";
 pub const KEY: &str = "M10.75,1.75 A3.5,3.5 0 1 1 10.75,8.75 A3.5,3.5 0 1 1 10.75,1.75 M8.3,7.7 L2,14 M3.75,12.25 L5.5,14 \
                    M5.5,10.5 L7,12 M11.5,4.25 V4.35";
+pub const HOME: &str = "M2,8 L8,2.25 L14,8 M3.75,7 V13.75 H12.25 V7 M6.5,13.75 V10 H9.5 V13.75";
+pub const STAR: &str =
+    "M8,1.75 L9.85,5.7 L14.25,6.25 L11,9.25 L11.85,13.6 L8,11.45 L4.15,13.6 L5,9.25 L1.75,6.25 L6.15,5.7 Z";
+pub const MENU: &str = "M2.5,4.25 H13.5 M2.5,8 H13.5 M2.5,11.75 H13.5";
+pub const PROFILE: &str = "M8,1.5 A6.5,6.5 0 1 0 8,14.5 A6.5,6.5 0 1 0 8,1.5 \
+                           M8,4.15 A2.1,2.1 0 1 0 8,8.35 A2.1,2.1 0 1 0 8,4.15 \
+                           M3.8,12.9 A4.5,3.5 0 0 1 12.2,12.9";
 
 // Microsoft Edge's light theme, measured from Edge 158 on Windows 11: a grey strip, a white active tab outlined
 // like the toolbar it opens into, a white toolbar with square-rounded buttons and a pill address field with a thin
@@ -217,6 +232,13 @@ pub const STYLES: &str = r##"
     <Style Selector="Path.danger">
       <Setter Property="Stroke" Value="#C50F1F"/>
     </Style>
+    <Style Selector="Path.accent">
+      <Setter Property="Stroke" Value="#0F6CBD"/>
+    </Style>
+    <Style Selector="Path.star-filled">
+      <Setter Property="Stroke" Value="#0F6CBD"/>
+      <Setter Property="Fill" Value="#0F6CBD"/>
+    </Style>
     <Style Selector="Button.badge">
       <Setter Property="Height" Value="24"/>
       <Setter Property="Padding" Value="8,0"/>
@@ -307,6 +329,121 @@ pub const STYLES: &str = r##"
     </Style>
     <Style Selector="Border.address.error TextBox.address">
       <Setter Property="Foreground" Value="#B10E1C"/>
+    </Style>
+    <Style Selector="Window.strip-window">
+      <Setter Property="Background" Value="#E3E3E3"/>
+    </Style>
+    <Style Selector="Border.strip-divider">
+      <Setter Property="Background" Value="#D1D1D1"/>
+    </Style>
+    <Style Selector="Border.toolbar-bar">
+      <Setter Property="Background" Value="#FFFFFF"/>
+      <Setter Property="BorderBrush" Value="#E0E0E0"/>
+    </Style>
+    <Style Selector="TextBlock.tab-title">
+      <Setter Property="Foreground" Value="#242424"/>
+    </Style>
+    <Style Selector="Border.tab-sep">
+      <Setter Property="Background" Value="#9A9A9A"/>
+    </Style>
+    <Style Selector="TextBlock.zoom-text">
+      <Setter Property="Foreground" Value="#424242"/>
+    </Style>
+    <Style Selector="Border.progress-bar">
+      <Setter Property="Background" Value="#0F6CBD"/>
+    </Style>
+    <Style Selector="Window.strip-window.dark">
+      <Setter Property="Background" Value="#1E1E1E"/>
+    </Style>
+    <Style Selector="Window.dark Border.strip-divider">
+      <Setter Property="Background" Value="#383838"/>
+    </Style>
+    <Style Selector="Window.dark Border.toolbar-bar">
+      <Setter Property="Background" Value="#2B2B2B"/>
+      <Setter Property="BorderBrush" Value="#3D3D3D"/>
+    </Style>
+    <Style Selector="Window.dark Button.chrome">
+      <Setter Property="Foreground" Value="#F3F3F3"/>
+    </Style>
+    <Style Selector="Window.dark Button.chrome:pointerover /template/ Border#Bg">
+      <Setter Property="Background" Value="#18FFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.chrome:pressed /template/ Border#Bg">
+      <Setter Property="Background" Value="#28FFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.strip:pointerover /template/ Border#Bg">
+      <Setter Property="Background" Value="#1CFFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.strip:pressed /template/ Border#Bg">
+      <Setter Property="Background" Value="#2EFFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.tab:pointerover /template/ Border#Bg">
+      <Setter Property="Background" Value="#18FFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.tab:pressed /template/ Border#Bg">
+      <Setter Property="Background" Value="#24FFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark Button.tab.active /template/ Border#Bg">
+      <Setter Property="Background" Value="#2B2B2B"/>
+      <Setter Property="BorderBrush" Value="#3D3D3D"/>
+    </Style>
+    <Style Selector="Window.dark TextBlock.tab-title">
+      <Setter Property="Foreground" Value="#F3F3F3"/>
+    </Style>
+    <Style Selector="Window.dark Border.tab-sep">
+      <Setter Property="Background" Value="#555555"/>
+    </Style>
+    <Style Selector="Window.dark Path.icon">
+      <Setter Property="Stroke" Value="#F3F3F3"/>
+    </Style>
+    <Style Selector="Window.dark Path.faint">
+      <Setter Property="Stroke" Value="#B8B8B8"/>
+    </Style>
+    <Style Selector="Window.dark Path.danger">
+      <Setter Property="Stroke" Value="#FF99A4"/>
+    </Style>
+    <Style Selector="Window.dark Path.accent">
+      <Setter Property="Stroke" Value="#60CDFF"/>
+    </Style>
+    <Style Selector="Window.dark Path.star-filled">
+      <Setter Property="Stroke" Value="#60CDFF"/>
+      <Setter Property="Fill" Value="#60CDFF"/>
+    </Style>
+    <Style Selector="Window.dark Path.spinner">
+      <Setter Property="Stroke" Value="#60CDFF"/>
+    </Style>
+    <Style Selector="Window.dark Border.progress-bar">
+      <Setter Property="Background" Value="#60CDFF"/>
+    </Style>
+    <Style Selector="Window.dark TextBlock.zoom-text">
+      <Setter Property="Foreground" Value="#D6D6D6"/>
+    </Style>
+    <Style Selector="Window.dark Border.address">
+      <Setter Property="Background" Value="#1F1F1F"/>
+      <Setter Property="BorderBrush" Value="#474747"/>
+    </Style>
+    <Style Selector="Window.dark Border.address:pointerover">
+      <Setter Property="Background" Value="#252525"/>
+      <Setter Property="BorderBrush" Value="#5A5A5A"/>
+    </Style>
+    <Style Selector="Window.dark Border.address:focus-within">
+      <Setter Property="Background" Value="#1F1F1F"/>
+      <Setter Property="BorderBrush" Value="#60CDFF"/>
+    </Style>
+    <Style Selector="Window.dark Border.address.error:not(:focus-within)">
+      <Setter Property="BorderBrush" Value="#FF99A4"/>
+    </Style>
+    <Style Selector="Window.dark TextBox.address">
+      <Setter Property="Foreground" Value="#F3F3F3"/>
+      <Setter Property="CaretBrush" Value="#F3F3F3"/>
+      <Setter Property="SelectionBrush" Value="#2673D6"/>
+      <Setter Property="SelectionForegroundBrush" Value="#FFFFFF"/>
+    </Style>
+    <Style Selector="Window.dark TextBox.address:pointerover, Window.dark TextBox.address:focus">
+      <Setter Property="Foreground" Value="#F3F3F3"/>
+    </Style>
+    <Style Selector="Window.dark Border.address.error TextBox.address">
+      <Setter Property="Foreground" Value="#FF99A4"/>
     </Style>
   </Window.Styles>"##;
 
