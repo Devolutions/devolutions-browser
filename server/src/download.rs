@@ -115,9 +115,16 @@ impl Budget {
     }
 }
 
+/// Maximum length of a safe download filename, in UTF-8 bytes.
+const MAX_NAME_BYTES: usize = 180;
+
+/// Second-level extensions that pair with `.tar` as a compound archive extension (matching Chromium/Edge's
+/// `InsertBeforeExtension` behavior so `archive.tar.gz` becomes `archive (1).tar.gz`).
+const COMPOUND_TAR_EXTENSIONS: &[&str] = &["gz", "bz2", "xz", "zst", "lz", "lzma", "br", "sz", "z"];
+
 pub fn safe_name(name: &str) -> anyhow::Result<String> {
     anyhow::ensure!(
-        !name.is_empty() && name.len() <= 180,
+        !name.is_empty() && name.len() <= MAX_NAME_BYTES,
         "download filename must contain 1..=180 UTF-8 bytes"
     );
     anyhow::ensure!(
@@ -139,14 +146,51 @@ pub fn safe_name(name: &str) -> anyhow::Result<String> {
     Ok(name.to_owned())
 }
 
+/// Splits `name` into `(stem, extension_with_dot)` following Chromium/Edge rules, keeping compound `.tar.<ext>`
+/// extensions intact when a non-empty stem precedes them.
+fn split_stem_and_extension(name: &str) -> (&str, &str) {
+    let Some(last_dot) = name.rfind('.') else {
+        return (name, "");
+    };
+    if last_dot == 0 {
+        return (name, "");
+    }
+    let last_ext = &name[last_dot + 1..];
+    let before_last = &name[..last_dot];
+    if COMPOUND_TAR_EXTENSIONS
+        .iter()
+        .any(|ext| last_ext.eq_ignore_ascii_case(ext))
+        && let Some(prev_dot) = before_last.rfind('.')
+        && prev_dot > 0
+        && before_last[prev_dot + 1..].eq_ignore_ascii_case("tar")
+    {
+        return (&name[..prev_dot], &name[prev_dot..]);
+    }
+    (&name[..last_dot], &name[last_dot..])
+}
+
+/// Produces the Edge/Chrome-style uniquified filename for `attempt` (`report.pdf` -> `report (1).pdf`,
+/// `archive.tar.gz` -> `archive (1).tar.gz`), clamping long stems at a UTF-8 boundary to stay within
+/// [`MAX_NAME_BYTES`] when possible.
 pub fn collision_name(name: &str, attempt: u32) -> String {
     if attempt == 0 {
         return name.to_owned();
     }
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => format!("{stem} ({attempt}).{extension}"),
-        None => format!("{name} ({attempt})"),
-    }
+    let (stem, ext_with_dot) = split_stem_and_extension(name);
+    let suffix = format!(" ({attempt})");
+    let max_stem = MAX_NAME_BYTES.saturating_sub(suffix.len() + ext_with_dot.len());
+    let stem = if max_stem > 0 && stem.len() > max_stem {
+        let end = stem.floor_char_boundary(max_stem);
+        let truncated = stem[..end].trim_end_matches([' ', '.']);
+        if truncated.is_empty() {
+            if end > 0 { &stem[..end] } else { stem }
+        } else {
+            truncated
+        }
+    } else {
+        stem
+    };
+    format!("{stem}{suffix}{ext_with_dot}")
 }
 
 pub fn pdf_file_name(title: &str) -> String {

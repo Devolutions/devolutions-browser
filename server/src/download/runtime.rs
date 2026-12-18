@@ -709,6 +709,7 @@ impl Downloads {
         {
             let mut state = self.0.lock().unwrap();
             let entry = state.entries.get_mut(&id).unwrap();
+            entry.name = published.clone();
             entry.committed = true;
             entry.status = format!("Published: {published}; awaiting client close");
         }

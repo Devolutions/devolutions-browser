@@ -928,6 +928,7 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-input",
  "ironrdp-pdu",
+ "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",
  "ironrdp-svc",
  "now-browser-pdu",

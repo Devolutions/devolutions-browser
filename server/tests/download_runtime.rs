@@ -327,6 +327,9 @@ fn multi_chunk_delivery_retries_collision_and_completes_only_after_close() {
         })
         .unwrap();
     wait_until(|| fixture.downloads.status().contains("Completed: fixture (1).bin"));
+    let listed = fixture.downloads.listed();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "fixture (1).bin");
     wait_until(|| !stage.exists());
 }
 
