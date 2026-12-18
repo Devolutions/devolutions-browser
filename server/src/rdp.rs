@@ -905,4 +905,18 @@ mod tests {
             "a client without the pipeline gets bitmaps at once"
         );
     }
+
+    #[test]
+    fn generated_tls_identity_builds_server_config_and_public_key() {
+        let identity = TlsIdentity::generate().expect("generate self-signed TLS identity");
+        identity
+            .server_config()
+            .expect("generated key must match leaf certificate");
+        let public_key = identity.public_key().expect("extract leaf subject public key");
+        assert!(!public_key.is_empty(), "leaf public key must not be empty");
+        assert!(
+            identity.leaf_pem().starts_with("-----BEGIN CERTIFICATE-----"),
+            "leaf PEM should contain a PEM-encoded certificate"
+        );
+    }
 }

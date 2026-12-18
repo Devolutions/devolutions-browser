@@ -72,7 +72,7 @@ tokio-rustls = { version = "0.26", optional = true }
 openh264 = { version = "0.9", default-features = false, features = ["source"], optional = true }
 # The raw encoder parameters, to split frames into slices that OpenH264 encodes in parallel.
 openh264-sys2 = { version = "0.9", default-features = false, optional = true }
-rcgen = { version = "0.14", optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 pem = { version = "4", optional = true }
 x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true }
 sha2 = { version = "0.10", optional = true }
