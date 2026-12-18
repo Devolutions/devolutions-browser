@@ -19,6 +19,9 @@ anyhow = "1"
 rustolonia-core = { version = "12.2.4", default-features = false }
 rustolonia-theme-fluent = "12.2.4"
 
+[profile.dev.package."*"]
+debug = 0
+
 [profile.ci-test]
 inherits = "test"
 opt-level = 0

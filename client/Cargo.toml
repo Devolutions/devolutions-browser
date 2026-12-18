@@ -75,11 +75,38 @@ ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", branch 
 tempfile = "3"
 
 # Every frame goes through EGFX parsing, colour conversion and pixel copies, which are several times slower unoptimized;
-# optimize the dependencies even in development builds so a debug client keeps up with the server.
+# optimize those hot-path crates in development builds so a debug client keeps up with the server without compiling the
+# entire dependency graph (such as rustolonia) at opt-level 3.
 [profile.dev]
 opt-level = 1
 
 [profile.dev.package."*"]
+opt-level = 0
+debug = 0
+
+[profile.dev.package.ironrdp-bulk]
+opt-level = 3
+
+[profile.dev.package.ironrdp-egfx]
+opt-level = 3
+
+[profile.dev.package.ironrdp-egfx-native]
+opt-level = 3
+
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+
+[profile.dev.package.ironrdp-pdu]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+debug = false
+
+[profile.dev.package.wide]
+opt-level = 3
+
+[profile.dev.package.yuv]
 opt-level = 3
 
 [profile.ci-test]
