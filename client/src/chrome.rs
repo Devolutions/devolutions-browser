@@ -36,6 +36,8 @@ pub enum Mode {
 pub enum KeyOutcome {
     /// The remote page gets it.
     Page,
+    /// Keep the key away from the page, but let the platform generate text input for the address field.
+    TextInput,
     /// The chrome took it; it may have sent commands or changed what it shows.
     Chrome(Vec<NowBrowserTabCommandMsg>),
     /// The chrome took it and asks to copy `text` to the clipboard.
@@ -479,10 +481,10 @@ impl Chrome {
         if self.toolbar.address().focused() {
             return match self.toolbar.address_mut().key(key, modifiers) {
                 AddressKey::Unhandled => {
-                    // Shortcuts that act on tabs still apply; everything else stays with the field.
+                    // Tab shortcuts still apply; ordinary keys are left to the platform's text input.
                     match self.shortcut(key, modifiers) {
                         Some(commands) => KeyOutcome::Chrome(commands),
-                        None => KeyOutcome::Chrome(Vec::new()),
+                        None => KeyOutcome::TextInput,
                     }
                 }
                 AddressKey::Consumed => {
@@ -815,6 +817,11 @@ mod tests {
         let mut chrome = chrome();
         assert_eq!(chrome.key(Key::Character('l'), CTRL), KeyOutcome::Chrome(Vec::new()));
         assert!(chrome.takes_keys());
+        assert_eq!(
+            chrome.key(Key::Character('a'), Modifiers::default()),
+            KeyOutcome::TextInput
+        );
+        assert_eq!(chrome.key(Key::Character('v'), CTRL), KeyOutcome::Paste);
         chrome.text("example.test");
         let KeyOutcome::Chrome(commands) = chrome.key(Key::Enter, Modifiers::default()) else {
             panic!("the field takes Enter");
