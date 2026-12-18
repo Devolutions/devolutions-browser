@@ -18,3 +18,11 @@ anyhow = "1"
 # Drawn in memory by rustolonia's Rust core, without its windowing platform.
 rustolonia-core = { version = "12.2.4", default-features = false }
 rustolonia-theme-fluent = "12.2.4"
+
+[profile.ci-test]
+inherits = "test"
+opt-level = 0
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 0

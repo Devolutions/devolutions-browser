@@ -40,11 +40,29 @@ jobs:
       PACKAGE_VERSION: ${{ inputs.version }}
       PACKAGE_ARCH: ${{ matrix.arch }}
       PACKAGE_NAME: devolutions-browser-${{ inputs.version }}-${{ matrix.platform }}-${{ matrix.arch }}
+      CARGO_INCREMENTAL: 0
 
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            client -> ../target/client
+            server -> ../target/server
+          shared-key: package-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/browser-cef
+          key: cef-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('server/cef-distro.json') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rustolonia-host
+          key: rustolonia-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('client/Cargo.lock') }}
 
       - name: Check runner and prepare output
         run: |
@@ -58,6 +76,7 @@ jobs:
         shell: pwsh
 
       - uses: ./.github/actions/install-build-deps
+        if: ${{ runner.os != 'Linux' }}
 
       - name: Install Linux packaging and runtime libraries
         if: ${{ runner.os == 'Linux' }}
@@ -72,6 +91,12 @@ jobs:
             libasound2t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
             libgtk-3-0t64 libgbm1 libnss3 libx11-xcb1 libxcb-dri3-0 libxcomposite1 \
             libxdamage1 libxrandr2 libxkbcommon0 libxss1 libxtst6 libxshmfence1
+
+      - uses: actions/cache@v4
+        if: ${{ runner.os == 'Windows' }}
+        with:
+            path: ${{ runner.temp }}/wix
+            key: wix-${{ runner.os }}-${{ runner.arch }}-5.0.2
 
       - name: Build client and bundle patched CEF server
         run: ./package/stage.ps1 -Payload $env:PAYLOAD -HostCache "$env:RUNNER_TEMP/rustolonia-host"
@@ -104,7 +129,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 5.0.2
+          if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP/wix/wix.exe")) {
+            dotnet tool install --tool-path "$env:RUNNER_TEMP/wix" wix --version 5.0.2
+          }
           & "$env:RUNNER_TEMP/wix/wix.exe" build ./package/browser.wxs -arch $env:PACKAGE_ARCH `
             -d "Version=$env:PACKAGE_VERSION" -d "Payload=$env:PAYLOAD" -out "$env:OUTPUT/$env:PACKAGE_NAME.msi"
           tar -a -cf "$env:OUTPUT/$env:PACKAGE_NAME.zip" -C $env:PAYLOAD .

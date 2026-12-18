@@ -29,8 +29,8 @@ plutil -replace CFBundleShortVersionString -string "$version" "$server/Contents/
 plutil -replace CFBundleVersion -string "$version" "$server/Contents/Info.plist"
 mach_arch=$arch
 [[ $arch != x64 ]] || mach_arch=x86_64
-lipo -verify_arch "$mach_arch" "$app/Contents/MacOS/devolutions-browser"
-lipo -verify_arch "$mach_arch" "$server/Contents/MacOS/devolutions-browser-server"
+lipo "$app/Contents/MacOS/devolutions-browser" -verify_arch "$mach_arch"
+lipo "$server/Contents/MacOS/devolutions-browser-server" -verify_arch "$mach_arch"
 
 # cef-distro supplies a flat framework. Developer ID signing needs the standard versioned layout.
 if [[ ! -d "$framework/Versions" ]]; then

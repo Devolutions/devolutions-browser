@@ -12,7 +12,7 @@ Each is its own Cargo workspace with its own lock file, so the client does not b
 
 ## Distribution
 
-CI uploads unsigned packages for x64 and ARM64: Windows ZIP and MSI, macOS DMG (ad-hoc signed), and Linux tar.gz, DEB and RPM. Every package includes the client, the Rustolonia native host, and the server with the pinned patched CEF distribution. The Linux packages target Ubuntu 24.04 or compatible systems (DEB), and recent RPM distributions with glibc 2.39 or newer. For a portable Linux install, install the system libraries listed in [the server requirements](server/README.md) before starting the extracted `devolutions-browser`.
+CI uploads unsigned packages for x64 and ARM64 on pushes to `master`, manual dispatches, and when a pull request has the `full-package` label. Other pull requests run cross-platform client/server checks instead. Packages include the client, the Rustolonia native host, and the server with the pinned patched CEF distribution: Windows ZIP and MSI, macOS DMG (ad-hoc signed), and Linux tar.gz, DEB and RPM. The Linux packages target Ubuntu 24.04 or compatible systems (DEB), and recent RPM distributions with glibc 2.39 or newer. For a portable Linux install, install the system libraries listed in [the server requirements](server/README.md) before starting the extracted `devolutions-browser`.
 
 To prepare a release, dispatch **Release** with a numeric `X.Y.Z` version. Leave **dry run** enabled to build without production signing or publishing a GitHub release. CI's macOS DMGs are ad-hoc signed; Linux packages are unsigned. To publish, dispatch from `master` with dry run disabled; Windows binaries and MSI must pass Authenticode verification, the macOS DMGs must be signed and notarized, and the release includes SHA-256 checksums.
 

@@ -151,3 +151,11 @@ opt-level = 3
 # Without debug info, its build script assembles without `-g`, with which NASM 3.02 crashes on several of
 # OpenH264's sources, leaving the encoder without its SIMD routines.
 debug = false
+
+[profile.ci-test]
+inherits = "test"
+opt-level = 0
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 0
