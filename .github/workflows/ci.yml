@@ -1,8 +1,8 @@
 name: CI
 
 # Checks formatting, lints and runs the unit and integration tests of the three
-# workspaces. The browser suites, which need a packaged bundle, run in the CEF
-# browser workflow.
+# workspaces, and builds unsigned distribution artifacts. The browser suites
+# still run independently in the CEF browser workflow.
 
 on:
   pull_request:
@@ -19,6 +19,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  package:
+    uses: ./.github/workflows/package.yml
+    permissions:
+      contents: read
+      id-token: write
+
   format:
     name: Format
     runs-on: ubuntu-latest

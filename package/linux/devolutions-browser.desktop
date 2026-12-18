@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Devolutions Browser
+Exec=devolutions-browser
+Icon=devolutions-browser
+Categories=Network;WebBrowser;
+Terminal=false
