@@ -1038,13 +1038,16 @@ pub fn build(
                             return Ok(true);
                         }
                     }
-                    let taken = with_chrome(|window| {
+                    let handling = with_chrome(|window| {
                         chrome_key_input(&mut state, &surface, window, *down, *key, *physical_key, *modifiers)
                     })
                     .transpose()?
-                    .unwrap_or(false);
-                    if taken {
-                        return Ok(true);
+                    .unwrap_or(ChromeKeyInput::Page);
+                    match handling {
+                        ChromeKeyInput::Page => {}
+                        // Win32 suppresses the text event if the key down was marked handled.
+                        ChromeKeyInput::TextInput => return Ok(false),
+                        ChromeKeyInput::Handled => return Ok(true),
                     }
                     let Some(scancode) = physical_key.and_then(keymap::scancode) else {
                         return Ok(false);
@@ -1220,8 +1223,13 @@ fn find_key(
     Ok(true)
 }
 
-/// Hands a key to the chrome: the address field's editing while it has focus, and the browser's shortcuts. Returns
-/// whether the chrome took it, keeping it from the page.
+enum ChromeKeyInput {
+    Page,
+    TextInput,
+    Handled,
+}
+
+/// Routes the address field's editing keys and browser shortcuts separately from page input.
 fn chrome_key_input(
     state: &mut State,
     surface: &PixelSurface,
@@ -1230,18 +1238,22 @@ fn chrome_key_input(
     key: Option<rustolonia::Key>,
     physical_key: Option<rustolonia::PhysicalKey>,
     modifiers: rustolonia::pixel_surface::Modifiers,
-) -> rustolonia::Result<bool> {
+) -> rustolonia::Result<ChromeKeyInput> {
     let chrome = &mut window.chrome;
     if !chrome.shown() {
-        return Ok(false);
+        return Ok(ChromeKeyInput::Page);
     }
     if !down {
         let held = physical_key.and_then(|physical| state.chrome_keys.iter().position(|&key| key == physical));
         if let Some(index) = held {
             state.chrome_keys.swap_remove(index);
-            return Ok(true);
+            return Ok(ChromeKeyInput::Handled);
         }
-        return Ok(chrome.takes_keys());
+        return Ok(if chrome.takes_keys() {
+            ChromeKeyInput::Handled
+        } else {
+            ChromeKeyInput::Page
+        });
     }
     let typing = chrome.takes_keys();
     let outcome = match key.and_then(chrome_key) {
@@ -1255,11 +1267,13 @@ fn chrome_key_input(
             },
         ),
         // Other keys type text, which arrives on its own while the address field has focus.
-        None if typing => KeyOutcome::Chrome(Vec::new()),
+        None if typing => KeyOutcome::TextInput,
         None => KeyOutcome::Page,
     };
+    let awaits_text = matches!(outcome, KeyOutcome::TextInput);
     match outcome {
-        KeyOutcome::Page => return Ok(false),
+        KeyOutcome::Page => return Ok(ChromeKeyInput::Page),
+        KeyOutcome::TextInput => {}
         KeyOutcome::Chrome(commands) => state.send_commands(commands),
         KeyOutcome::Copy(text) => {
             #[cfg(windows)]
@@ -1280,13 +1294,16 @@ fn chrome_key_input(
     if let Some(physical) = physical_key {
         state.chrome_keys.push(physical);
     }
+    if awaits_text {
+        return Ok(ChromeKeyInput::TextInput);
+    }
     if !typing && chrome.takes_keys() {
         // Keys held for the page come up there before the address field takes the keyboard.
         let events = state.keyboard.release_all();
         state.send(events);
     }
     state.draw(surface, window)?;
-    Ok(true)
+    Ok(ChromeKeyInput::Handled)
 }
 
 fn pointer_input(state: &mut State, surface: &PixelSurface, pointer: &PointerInput) -> rustolonia::Result<()> {
