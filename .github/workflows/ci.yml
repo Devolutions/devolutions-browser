@@ -2,7 +2,7 @@ name: CI
 
 # Checks formatting, lints and runs the unit and integration tests of the three
 # workspaces, and builds unsigned distribution artifacts. The browser suites
-# still run independently in the CEF browser workflow.
+# run only on manual dispatch in the CEF browser workflow.
 
 on:
   pull_request:
