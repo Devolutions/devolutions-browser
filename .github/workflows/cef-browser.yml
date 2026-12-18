@@ -2,11 +2,12 @@ name: CEF browser
 
 # Builds the CEF browser server against a patched CEF release from cef-distro
 # (server/cef-distro.json) and runs its browser suites, which exercise what
-# the patches add at runtime. cef-distro does not test its releases with
-# Devolutions Browser, so this is where a patched CEF release is checked for it.
-# Dispatched with a cef-distro build run instead, it tests that run's
-# unpublished windows-x64 candidate, so patches can be tried here before they
-# are released.
+# the patches add at runtime. Runs only on manual dispatch because the full
+# browser suites are too slow for automatic pull request and push CI.
+# cef-distro does not test its releases with Devolutions Browser, so this is
+# where a patched CEF release is checked for it. Dispatched with a cef-distro
+# build run instead, it tests that run's unpublished windows-x64 candidate, so
+# patches can be tried here before they are released.
 
 on:
   workflow_dispatch:
@@ -27,18 +28,6 @@ on:
         description: IronRDP branch to install ironrdp-agent from (default master)
         type: string
         required: false
-  pull_request:
-    paths:
-      - 'server/**'
-      - 'chrome/**'
-      - '.github/workflows/cef-browser.yml'
-  push:
-    branches:
-      - master
-    paths:
-      - 'server/**'
-      - 'chrome/**'
-      - '.github/workflows/cef-browser.yml'
 
 permissions:
   contents: read
