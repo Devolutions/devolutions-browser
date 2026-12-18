@@ -49,6 +49,7 @@ winresource = "0.1"
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", branch = "master", features = ["rdpdr", "easy-print", "camera", "webauthn", "location"] }
 ironrdp-cliprdr = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 ironrdp-cliprdr-native = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
+ironrdp-rdpdr = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 windows = { version = "0.62", features = [
     "Devices_Geolocation",
@@ -64,6 +65,11 @@ windows = { version = "0.62", features = [
 # Windows decodes H.264 with its own Media Foundation transform; elsewhere the bundled OpenH264 does.
 [target.'cfg(not(windows))'.dependencies]
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", branch = "master", features = ["rustls", "openh264", "sound", "clipboard"] }
+
+# macOS and Linux redirect the user's Downloads folder through IronRDP's restricted RDPDR download sink (`DL`).
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", branch = "master", features = ["rdpdr"] }
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 
 [dev-dependencies]
 tempfile = "3"

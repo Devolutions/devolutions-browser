@@ -25,6 +25,41 @@ fn unsafe_names_are_rejected_without_rewriting() {
     assert_eq!(collision_name("no-extension", 2), "no-extension (2)");
 }
 
+// oracle: mutant splitting compound archive extensions or exceeding the 180-byte safe-name limit on collision.
+#[test]
+fn collision_names_follow_edge_chrome_rules() {
+    assert_eq!(collision_name("report.pdf", 0), "report.pdf");
+    assert_eq!(collision_name("report.pdf", 1), "report (1).pdf");
+    assert_eq!(collision_name("report.pdf", 2), "report (2).pdf");
+    assert_eq!(collision_name("report.final.pdf", 1), "report.final (1).pdf");
+    assert_eq!(collision_name("file (1).txt", 1), "file (1) (1).txt");
+    assert_eq!(collision_name("README", 1), "README (1)");
+
+    // Compound .tar.* extensions keep the whole archive suffix together, preserving original case.
+    assert_eq!(collision_name("archive.tar.gz", 1), "archive (1).tar.gz");
+    assert_eq!(collision_name("archive.tar.bz2", 2), "archive (2).tar.bz2");
+    assert_eq!(collision_name("archive.tar.xz", 1), "archive (1).tar.xz");
+    assert_eq!(collision_name("archive.tar.zst", 3), "archive (3).tar.zst");
+    assert_eq!(collision_name("backup.TAR.GZ", 1), "backup (1).TAR.GZ");
+    // Without a stem before `tar.<ext>`, fall back to splitting on the last dot.
+    assert_eq!(collision_name("tar.gz", 1), "tar (1).gz");
+
+    // 180-byte filenames clamp the stem at a UTF-8 boundary so the deduplicated candidate remains safe.
+    let long_ascii = format!("{}.bin", "a".repeat(176));
+    assert_eq!(long_ascii.len(), 180);
+    let candidate = collision_name(&long_ascii, 1);
+    assert_eq!(candidate.len(), 180);
+    assert!(candidate.ends_with(" (1).bin"));
+    assert!(safe_name(&candidate).is_ok());
+
+    let long_utf8 = format!("{}.tar.gz", "é".repeat(86));
+    assert!(long_utf8.len() <= 180);
+    let candidate = collision_name(&long_utf8, 12);
+    assert!(candidate.len() <= 180);
+    assert!(candidate.ends_with(" (12).tar.gz"));
+    assert!(safe_name(&candidate).is_ok());
+}
+
 // oracle: mutant refunding observed bytes after a failed download.
 #[test]
 fn limits_count_growth_once_and_never_refund_failed_downloads() {

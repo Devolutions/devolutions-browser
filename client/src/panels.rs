@@ -799,7 +799,7 @@ impl DownloadsPanel {
 }
 
 fn downloaded_file_path(file_name: &str) -> Option<PathBuf> {
-    let base = dirs::download_dir().or_else(dirs::home_dir)?;
+    let base = crate::session::download_dir().or_else(dirs::home_dir)?;
     // Use only the file name component so a server-supplied path cannot escape Downloads.
     let safe_name = std::path::Path::new(file_name).file_name()?;
     Some(base.join(safe_name))
@@ -848,7 +848,7 @@ fn show_downloaded_file(file_name: &str) {
 
 /// Opens the user's Downloads directory in the system file manager.
 fn open_downloads_folder() {
-    let Some(dir) = dirs::download_dir().or_else(dirs::home_dir) else {
+    let Some(dir) = crate::session::download_dir().or_else(dirs::home_dir) else {
         return;
     };
     #[cfg(windows)]

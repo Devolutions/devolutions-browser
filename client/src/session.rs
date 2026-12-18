@@ -1,6 +1,7 @@
 //! One RDP session to a browser server, run by `ironrdp-client` on its own thread.
 
 use std::num::NonZeroU16;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +14,48 @@ use ironrdp_client::rdp::{RdpClient, RdpInputSender, RdpOutputEvent};
 use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 
 use crate::launch::{Endpoint, Host};
+
+/// The client's designated Downloads folder, creating it if it does not yet exist.
+///
+/// Existing symlinks or reparse points are left untouched so IronRDP's restricted download sink can apply its own
+/// directory validation policy.
+pub fn download_dir() -> Option<PathBuf> {
+    let dir = dirs::download_dir()?;
+    if let Err(error) = std::fs::symlink_metadata(&dir)
+        && error.kind() == std::io::ErrorKind::NotFound
+        && let Err(create_error) = std::fs::create_dir_all(&dir)
+    {
+        tracing::warn!(
+            error = %create_error,
+            folder = %dir.display(),
+            "Failed to create the Downloads folder"
+        );
+    }
+    Some(dir)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn nix_download_sink() -> Option<ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory> {
+    let dir = download_dir()?;
+    let Some(path) = dir.to_str() else {
+        tracing::warn!(
+            folder = %dir.display(),
+            "Downloads folder path is not valid UTF-8; restricted download directory is unavailable"
+        );
+        return None;
+    };
+    ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory::new(path.to_owned())
+        .with_download_sink()
+        .map(|factory| factory.with_drive(1, "DL".to_owned()))
+        .inspect_err(|error| {
+            tracing::warn!(
+                %error,
+                folder = %dir.display(),
+                "Restricted download directory is unavailable; downloads will ask where to save"
+            );
+        })
+        .ok()
+}
 
 /// What the window learns from the session.
 pub enum Event {
@@ -119,6 +162,14 @@ pub fn start(
             builder.with_webauthn_parent_hwnd(devices.window)
         }
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let nix_downloads = nix_download_sink();
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = if nix_downloads.is_some() {
+        builder.with_rdpdr(true)
+    } else {
+        builder
+    };
     let builder = match devices.chrome {
         Some((link, deliver)) => builder.with_dvc(move |_| Some(link.processor(Arc::clone(&deliver)))),
         None => builder,
@@ -155,7 +206,12 @@ pub fn start(
     #[cfg(windows)]
     let (client, drive_watcher) = {
         let (factory, watcher) = crate::devices::drives_and_printers(&input)?;
-        (client.with_rdpdr_backend_factory(Box::new(factory)), watcher)
+        (client.with_rdpdr_backend_factory(factory), watcher)
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let client = match nix_downloads {
+        Some(factory) => client.with_rdpdr_backend_factory(Box::new(factory)),
+        None => client,
     };
     let ended = Arc::new(AtomicBool::new(false));
     #[cfg(windows)]

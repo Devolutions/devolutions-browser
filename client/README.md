@@ -26,8 +26,8 @@ With the chrome, the window also draws over the page:
   it, the lock or information icon, which shows the page's connection, and a load progress line under the toolbar;
 - a page going fullscreen takes the window fullscreen without the chrome, with a note that Escape leaves it.
 
-The server's file panel, where a download is saved and a page's files are chosen, and its printing and passkey offers
-stay in the remote desktop.
+The server's file panel, where a page's files are chosen (or where a download is saved when the restricted `DL`
+download directory is unavailable), and its printing and passkey offers stay in the remote desktop.
 
 ## Profiles
 
@@ -67,7 +67,8 @@ The client offers the server everything the browser uses, as mstsc does with its
 | Clipboard | Copy and paste of text, HTML, images and files in both directions |
 | Speakers and microphone | Page sound plays locally; the microphone feeds pages allowed to use it |
 | Cameras | Every camera, for pages allowed to use it |
-| Drives | Every drive, including drives connected later, and the Downloads folder as its own drive, in the file panel for page uploads, saves and downloads; saves start in the Downloads folder |
+| Downloads (`DL`) | Restricted write-only RDPDR download directory mapped to the user's Downloads folder; browser downloads and Save as PDF save there automatically without prompting, appending ` (1)`, ` (2)`, etc. on filename conflicts |
+| Drives | Every drive, including drives connected later, and the Downloads folder as its own drive, in the file panel for page uploads and saves; saves start in the Downloads folder |
 | Printers | Every printer, through Easy Print, for Ctrl+P |
 | Passkeys and security keys | Web Authentication goes to Windows Hello and the local authenticators |
 | Location | The location from Windows location services, for pages allowed to read it |
@@ -84,8 +85,9 @@ The location is only read while `--allow-location` is given, and Windows must le
 **Privacy & security** > **Location**). These options take effect when the profile's server starts; a server already
 running for the profile keeps the websites it started with. With `--connect`, the remote server decides.
 
-Drives, printers, cameras, passkeys and location are redirected from Windows only. Touch and pen reach pages as mouse
-input, because the window toolkit does not tell them apart.
+Full drives, printers, cameras, passkeys and location are redirected from Windows only; the restricted `DL` download
+directory is redirected on Windows, macOS and Linux. Touch and pen reach pages as mouse input, because the window
+toolkit does not tell them apart.
 
 ## Remote servers
 
