@@ -225,6 +225,10 @@ struct Args {
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
     simulate_devices: bool,
+    /// Prevent Chromium from auto-de-elevating on Windows when started from an elevated process.
+    #[cfg(windows)]
+    #[arg(long = "do-not-de-elevate", hide = true)]
+    _do_not_de_elevate: bool,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]

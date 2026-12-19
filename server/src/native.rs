@@ -1513,6 +1513,8 @@ wrap_app! {
                         );
                     }
                 }
+                #[cfg(windows)]
+                command.append_switch(Some(&"do-not-de-elevate".into()));
                 command.append_switch(Some(&"no-startup-window".into()));
                 command.append_switch(Some(&"disable-gpu".into()));
                 command.append_switch(Some(&"disable-gpu-compositing".into()));

@@ -23,12 +23,14 @@ use rustolonia::pixel_surface::{
     Cursor, Interpolation, MouseButton, PixelFormat, Placement, PointerInput, PointerKind, SurfaceMetrics,
 };
 use rustolonia::{
-    AppScope, Border, Button, Color, Orientation, Paint, Panel, PixelSurface, StackPanel, SurfaceInput, TextBlock,
-    Thickness, VerticalAlignment, Window, WindowState,
+    AppScope, Border, Button, Color, Dock, DockPanel, Paint, Panel, PixelSurface, SurfaceInput, TextBlock,
+    TextWrapping, Thickness, VerticalAlignment, Window, WindowState,
 };
 use smallvec::SmallVec;
 
-use crate::chrome::{Chrome, ChromeAction, KeyOutcome, Mode, PointerResult, ShellState, TabMenu, chrome_key};
+use crate::chrome::{
+    Chrome, ChromeAction, KeyOutcome, Mode, PointerResult, ShellState, TabMenu, chrome_key_from_input,
+};
 use crate::keymap;
 use crate::launch::{Host, Layout};
 use crate::now;
@@ -90,6 +92,8 @@ enum Message {
     HideHint(u64),
     /// Puts the window in this state, which resizes it and so must not hold the window's state.
     WindowState(WindowState),
+    /// Re-evaluates the OS light/dark theme after `actual_theme_variant` changes.
+    SystemThemeChanged,
     /// Closes the window outside the window-state lock (for closing the last tab).
     CloseWindow,
 }
@@ -576,6 +580,16 @@ impl State {
 
     /// Applies the resolved light or dark theme across the chrome surface and all native overlays.
     fn apply_theme(&self, surface: &PixelSurface, window: &mut WindowChrome) -> rustolonia::Result<()> {
+        if let Some(frame) = window.window.as_ref() {
+            let requested = match window.settings.theme {
+                ThemeMode::System => "Default",
+                ThemeMode::Light => "Light",
+                ThemeMode::Dark => "Dark",
+            };
+            if frame.requested_theme_variant().ok().flatten().as_deref() != Some(requested) {
+                frame.set_requested_theme_variant(requested)?;
+            }
+        }
         let theme = resolve_theme(window.settings.theme, window.window.as_ref());
         window.chrome.set_theme(theme);
         window.overlays.set_theme(theme)?;
@@ -820,7 +834,11 @@ impl State {
         let Some(frame) = window.window.clone() else {
             return Ok(());
         };
-        if let Some(restore) = window.browser_fullscreen.take() {
+        let exit_restore = window
+            .browser_fullscreen
+            .take()
+            .or_else(|| matches!(frame.window_state(), Ok(WindowState::FullScreen)).then_some(WindowState::Normal));
+        if let Some(restore) = exit_restore {
             window.hint.show_message(None)?;
             window.chrome.set_caption_inset(caption_inset_for_fullscreen(false));
             self.set_window_state(restore);
@@ -2079,10 +2097,13 @@ pub fn build(
     status.set_text("Starting the browser…")?;
     status.set_foreground(Some(Paint::from(Color::rgb(0xFF, 0xFF, 0xFF))))?;
     status.set_vertical_alignment(VerticalAlignment::Center)?;
+    status.set_text_wrapping(TextWrapping::Wrap)?;
 
     let reconnect = Button::new()?;
     reconnect.set_content_text("Reconnect")?;
     reconnect.set_visible(false)?;
+    reconnect.set_margin(Thickness::new(12.0, 0.0, 0.0, 0.0))?;
+    reconnect.set_vertical_alignment(VerticalAlignment::Center)?;
     {
         let state = Arc::clone(&state);
         let status = status.clone();
@@ -2108,11 +2129,11 @@ pub fn build(
         })?;
     }
 
-    let banner_row = StackPanel::new()?;
-    banner_row.set_orientation(Orientation::Horizontal)?;
-    banner_row.set_spacing(12.0)?;
-    banner_row.children()?.add(status.clone())?;
+    let banner_row = DockPanel::new()?;
+    banner_row.set_last_child_fill(true)?;
+    DockPanel::set_dock(&reconnect, Dock::Right)?;
     banner_row.children()?.add(reconnect.clone())?;
+    banner_row.children()?.add(status.clone())?;
 
     // The status floats over the surface, so showing or hiding it never resizes the desktop.
     let banner = Border::new()?;
@@ -2120,6 +2141,8 @@ pub fn build(
     banner.set_padding(Thickness::uniform(8.0))?;
     banner.set_background(Some(Paint::from(Color::rgb(0, 0, 0))))?;
     banner.set_vertical_alignment(VerticalAlignment::Top)?;
+    #[cfg(windows)]
+    banner.set_margin(Thickness::new(0.0, TITLEBAR_HEIGHT_DIPS, 0.0, 0.0))?;
 
     // Window sizes go to a thread that waits for them to settle before resizing the desktop.
     let (resizes, settled) = mpsc::channel::<(u16, u16, u32)>();
@@ -2161,6 +2184,10 @@ pub fn build(
             if let Message::WindowState(next) = message {
                 if let Some(frame) = with_chrome(|window| window.window.clone()).flatten() {
                     frame.set_window_state(next)?;
+                }
+                let surface = state.lock().expect("window state lock poisoned").surface.clone();
+                if let Some(surface) = surface {
+                    let _ = surface.focus();
                 }
                 return Ok(());
             }
@@ -2382,6 +2409,16 @@ pub fn build(
                     }
                 }
                 // Taken before the state is locked.
+                Message::SystemThemeChanged => {
+                    with_chrome(|wc| {
+                        if wc.settings.theme == ThemeMode::System {
+                            state.apply_theme(&surface, wc)
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .transpose()?;
+                }
                 Message::WindowState(_) | Message::CloseWindow => {}
                 Message::HideHint(hint) => {
                     with_chrome(|window| {
@@ -2534,6 +2571,7 @@ pub fn build(
                     key,
                     physical_key,
                     modifiers,
+                    key_symbol,
                     ..
                 } => {
                     // Alt+F4 closes this window rather than the remote page.
@@ -2566,7 +2604,12 @@ pub fn build(
                                 state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::EXIT_FULLSCREEN)]);
                                 return Ok(true);
                             }
-                            if window.browser_fullscreen.is_some() {
+                            if window.browser_fullscreen.is_some()
+                                || matches!(
+                                    window.window.as_ref().and_then(|f| f.window_state().ok()),
+                                    Some(WindowState::FullScreen)
+                                )
+                            {
                                 state.toggle_browser_fullscreen(&surface, window)?;
                                 return Ok(true);
                             }
@@ -2587,7 +2630,16 @@ pub fn build(
                         }
                     }
                     let handling = with_chrome(|window| {
-                        chrome_key_input(&mut state, &surface, window, *down, *key, *physical_key, *modifiers)
+                        chrome_key_input(
+                            &mut state,
+                            &surface,
+                            window,
+                            *down,
+                            *key,
+                            *physical_key,
+                            key_symbol.as_deref(),
+                            *modifiers,
+                        )
                     })
                     .transpose()?
                     .unwrap_or(ChromeKeyInput::Page);
@@ -2609,18 +2661,28 @@ pub fn build(
                     state.send(events);
                     Ok(true)
                 }
-                // Keys carry the text: the server types them with the client's keyboard layout. The address field
-                // takes typed text while it has focus.
+                // Physical keys with hardware scancodes are already handled above, so `SurfaceInput::Text` only fires
+                // here for the focused address field, IME commits, or Unicode text injection without a scancode.
                 SurfaceInput::Text(text) => {
-                    with_chrome(|window| {
+                    let chrome_took_text = with_chrome(|window| {
                         if window.chrome.takes_keys() {
                             window.chrome.text(text);
                             state.refresh_omnibox(window)?;
                             state.draw(&surface, window)?;
+                            rustolonia::Result::Ok(true)
+                        } else {
+                            rustolonia::Result::Ok(false)
                         }
-                        rustolonia::Result::Ok(())
                     })
-                    .transpose()?;
+                    .transpose()?
+                    .unwrap_or(false);
+                    if !chrome_took_text {
+                        let operations = unicode_text_operations(text);
+                        if !operations.is_empty() {
+                            let events = state.keyboard.apply(operations);
+                            state.send(events);
+                        }
+                    }
                     Ok(true)
                 }
             }
@@ -2637,18 +2699,35 @@ pub fn build(
     layers.children()?.add(corner_root)?;
     layers.children()?.add(hint_root)?;
     layers.children()?.add(card_root)?;
-    // Window-wide fallback so F11 and Esc exit fullscreen even if focus left the pixel surface.
+
+    let window = Window::new()?;
+    // Window-wide fallback so F11, Esc, and global zoom/settings shortcuts work even when no child control has focus
+    // (for example after a menu flyout closes).
     {
         let state = Arc::clone(&state);
-        layers.on_key_down(scope, move |args| {
+        window.on_key_down(scope, move |args| {
             if args.handled {
                 return;
             }
-            let is_f11 = args.key == rustolonia::Key::F11
-                && !args.key_modifiers.contains(rustolonia::KeyModifiers::CONTROL)
-                && !args.key_modifiers.contains(rustolonia::KeyModifiers::ALT);
-            let is_escape = args.key == rustolonia::Key::Escape && args.key_modifiers == rustolonia::KeyModifiers::NONE;
-            if !is_f11 && !is_escape {
+            let ctrl = args.key_modifiers.contains(rustolonia::KeyModifiers::CONTROL);
+            let alt = args.key_modifiers.contains(rustolonia::KeyModifiers::ALT);
+            let shift = args.key_modifiers.contains(rustolonia::KeyModifiers::SHIFT);
+            let meta = args.key_modifiers.contains(rustolonia::KeyModifiers::META);
+            let is_f11 = (args.key == rustolonia::Key::F11 || args.physical_key == rustolonia::PhysicalKey::F11)
+                && !ctrl
+                && !alt;
+            let is_escape = (args.key == rustolonia::Key::Escape
+                || args.physical_key == rustolonia::PhysicalKey::Escape)
+                && args.key_modifiers == rustolonia::KeyModifiers::NONE;
+            let global_shortcut = if ctrl && !alt && !meta {
+                match chrome_key_from_input(Some(args.key), Some(args.physical_key), args.key_symbol.as_deref()) {
+                    Some(key @ devolutions_browser_chrome::Key::Character('+' | '-' | '0' | ',')) => Some(key),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if !is_f11 && !is_escape && global_shortcut.is_none() {
                 return;
             }
             let mut state = state.lock().expect("window state lock poisoned");
@@ -2660,13 +2739,43 @@ pub fn build(
                     state.toggle_browser_fullscreen(&surface, window)?;
                     return Ok(true);
                 }
-                if let Some((tab, _)) = window.fullscreen {
-                    state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::EXIT_FULLSCREEN)]);
-                    return Ok(true);
+                if is_escape {
+                    if window.overlays.close_panel()? {
+                        state.sync_new_tab(window)?;
+                        return Ok(true);
+                    }
+                    if window.downloads_panel.is_open() {
+                        window.downloads_panel.close()?;
+                        return Ok(true);
+                    }
+                    if let Some((tab, _)) = window.fullscreen {
+                        state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::EXIT_FULLSCREEN)]);
+                        return Ok(true);
+                    }
+                    if window.browser_fullscreen.is_some()
+                        || matches!(
+                            window.window.as_ref().and_then(|f| f.window_state().ok()),
+                            Some(WindowState::FullScreen)
+                        )
+                    {
+                        state.toggle_browser_fullscreen(&surface, window)?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
                 }
-                if window.browser_fullscreen.is_some() {
-                    state.toggle_browser_fullscreen(&surface, window)?;
-                    return Ok(true);
+                if let Some(key) = global_shortcut
+                    && window.chrome.shown()
+                {
+                    let outcome = window
+                        .chrome
+                        .key(key, devolutions_browser_chrome::Modifiers { ctrl, shift, alt, meta });
+                    if let KeyOutcome::Chrome { commands, actions } = outcome {
+                        clear_pending_auto_zoom(&mut window.tab_zoom, &commands);
+                        state.send_commands(commands);
+                        state.handle_chrome_actions(&surface, window, actions)?;
+                        state.draw(&surface, window)?;
+                        return Ok(true);
+                    }
                 }
                 Ok(false)
             })
@@ -2677,7 +2786,6 @@ pub fn build(
             }
         })?;
     }
-    let window = Window::new()?;
     #[cfg(windows)]
     {
         // Keep Avalonia's Window.Title empty so WindowDrawnDecorations does not draw
@@ -2700,22 +2808,11 @@ pub fn build(
     }
     window.set_content(&layers)?;
     // Track live OS light/dark theme changes when ThemeMode::System is active.
+    // Route through the channel so `set_requested_theme_variant` inside `apply_theme` never re-enters locks.
     {
-        let state = Arc::clone(&state);
+        let messages = messages.clone();
         window.on_actual_theme_variant_changed(scope, move |()| {
-            let state = state.lock().expect("window state lock poisoned");
-            let Some(surface) = state.surface.clone() else {
-                return;
-            };
-            if let Some(Err(error)) = with_chrome(|wc| {
-                if wc.settings.theme == ThemeMode::System {
-                    state.apply_theme(&surface, wc)
-                } else {
-                    Ok(())
-                }
-            }) {
-                tracing::warn!(%error, "Failed to update theme on OS theme change");
-            }
+            let _ = messages.send(Message::SystemThemeChanged);
         })?;
     }
     // Persist window size/maximized state and flush open tabs on close.
@@ -2949,7 +3046,7 @@ fn chrome_pointer(
     state.send_commands(result.commands);
     state.handle_chrome_actions(surface, window, result.actions)?;
     if let Some(summary) = window.chrome.take_site_info() {
-        window.site_info.open(surface.control(), &[(summary, 0)])?;
+        window.site_info.open_wrapped(surface.control(), &summary, 420.0)?;
     }
     state.draw(surface, window)?;
     Ok(ChromePointer::Handled)
@@ -2992,6 +3089,10 @@ enum ChromeKeyInput {
 }
 
 /// Routes the address field's editing keys and browser shortcuts separately from page input.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "forwards all fields of a SurfaceInput::Key event"
+)]
 fn chrome_key_input(
     state: &mut State,
     surface: &PixelSurface,
@@ -2999,6 +3100,7 @@ fn chrome_key_input(
     down: bool,
     key: Option<rustolonia::Key>,
     physical_key: Option<rustolonia::PhysicalKey>,
+    key_symbol: Option<&str>,
     modifiers: rustolonia::pixel_surface::Modifiers,
 ) -> rustolonia::Result<ChromeKeyInput> {
     if !window.chrome.shown() {
@@ -3017,7 +3119,7 @@ fn chrome_key_input(
         });
     }
     let typing = window.chrome.takes_keys();
-    let outcome = match key.and_then(chrome_key) {
+    let outcome = match chrome_key_from_input(key, physical_key, key_symbol) {
         Some(key) => window.chrome.key(
             key,
             devolutions_browser_chrome::Modifiers {
@@ -3118,6 +3220,18 @@ fn pointer_input(state: &mut State, surface: &PixelSurface, pointer: &PointerInp
     let events = state.keyboard.apply(operations);
     state.send(events);
     state.place_pointer(surface)
+}
+
+/// Converts non-control characters from a text-input event into RDP Unicode key press/release operations.
+fn unicode_text_operations(text: &str) -> Vec<Operation> {
+    let mut operations = Vec::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if !ch.is_control() {
+            operations.push(Operation::UnicodeKeyPressed(ch));
+            operations.push(Operation::UnicodeKeyReleased(ch));
+        }
+    }
+    operations
 }
 
 /// Returns whether a settled resize changes the remote desktop size or scale.
@@ -3570,5 +3684,19 @@ mod tests {
             ZoomAction::None
         );
         assert_eq!(prefs.zoom_for_url("https://app.example.com/"), Some(150));
+    }
+
+    #[test]
+    fn unicode_text_operations_skips_control_chars_and_pairs_press_release() {
+        let ops: Vec<(bool, char)> = unicode_text_operations("A\r\né\x00")
+            .into_iter()
+            .map(|op| match op {
+                Operation::UnicodeKeyPressed(ch) => (true, ch),
+                Operation::UnicodeKeyReleased(ch) => (false, ch),
+                other => panic!("unexpected operation: {other:?}"),
+            })
+            .collect();
+        assert_eq!(ops, vec![(true, 'A'), (false, 'A'), (true, 'é'), (false, 'é')]);
+        assert!(unicode_text_operations("\n\t\x1b").is_empty());
     }
 }

@@ -292,6 +292,7 @@ fn spawn_server(
         command.arg(format!("--allow-location={origin}"));
     }
     if cfg!(windows) {
+        command.arg("--do-not-de-elevate");
         command.arg(format!("--local-pipe=devolutions-browser-{suffix}"));
     } else {
         // The client crates have no Unix socket transport yet, so a local server listens on a loopback port that

@@ -1244,6 +1244,91 @@ pub fn chrome_key(key: rustolonia::Key) -> Option<Key> {
     })
 }
 
+/// Resolves a chrome key from the logical key, falling back to physical key and reported key symbol
+/// when synthetic or non-US keyboard input leaves `key` as `Key::None`.
+pub fn chrome_key_from_input(
+    key: Option<rustolonia::Key>,
+    physical_key: Option<rustolonia::PhysicalKey>,
+    key_symbol: Option<&str>,
+) -> Option<Key> {
+    if let Some(mapped) = key.and_then(chrome_key) {
+        return Some(mapped);
+    }
+    if let Some(mapped) = physical_key.and_then(chrome_physical_key) {
+        return Some(mapped);
+    }
+    key_symbol.and_then(chrome_symbol_key)
+}
+
+fn chrome_physical_key(physical: rustolonia::PhysicalKey) -> Option<Key> {
+    use rustolonia::PhysicalKey as P;
+
+    Some(match physical {
+        P::Enter | P::NumPadEnter => Key::Enter,
+        P::Escape => Key::Escape,
+        P::Backspace => Key::Backspace,
+        P::Delete => Key::Delete,
+        P::ArrowLeft => Key::Left,
+        P::ArrowRight => Key::Right,
+        P::ArrowUp => Key::Up,
+        P::ArrowDown => Key::Down,
+        P::PageUp => Key::PageUp,
+        P::PageDown => Key::PageDown,
+        P::Home => Key::Home,
+        P::End => Key::End,
+        P::Tab => Key::Tab,
+        P::F4 => Key::F4,
+        P::F5 => Key::F5,
+        P::F11 => Key::F11,
+        P::Digit0 | P::NumPad0 => Key::Character('0'),
+        P::Digit1 | P::NumPad1 => Key::Character('1'),
+        P::Digit2 | P::NumPad2 => Key::Character('2'),
+        P::Digit3 | P::NumPad3 => Key::Character('3'),
+        P::Digit4 | P::NumPad4 => Key::Character('4'),
+        P::Digit5 | P::NumPad5 => Key::Character('5'),
+        P::Digit6 | P::NumPad6 => Key::Character('6'),
+        P::Digit7 | P::NumPad7 => Key::Character('7'),
+        P::Digit8 | P::NumPad8 => Key::Character('8'),
+        P::Digit9 | P::NumPad9 => Key::Character('9'),
+        P::Equal | P::NumPadAdd => Key::Character('+'),
+        P::Minus | P::NumPadSubtract => Key::Character('-'),
+        P::Comma => Key::Character(','),
+        P::A => Key::Character('a'),
+        P::B => Key::Character('b'),
+        P::C => Key::Character('c'),
+        P::D => Key::Character('d'),
+        P::H => Key::Character('h'),
+        P::J => Key::Character('j'),
+        P::L => Key::Character('l'),
+        P::N => Key::Character('n'),
+        P::O => Key::Character('o'),
+        P::P => Key::Character('p'),
+        P::R => Key::Character('r'),
+        P::T => Key::Character('t'),
+        P::V => Key::Character('v'),
+        P::W => Key::Character('w'),
+        P::X => Key::Character('x'),
+        _ => return None,
+    })
+}
+
+fn chrome_symbol_key(symbol: &str) -> Option<Key> {
+    match symbol {
+        "+" | "=" => Some(Key::Character('+')),
+        "-" => Some(Key::Character('-')),
+        "," => Some(Key::Character(',')),
+        _ => {
+            let mut chars = symbol.chars();
+            let ch = chars.next()?;
+            if chars.next().is_none() && ch.is_ascii_alphanumeric() {
+                Some(Key::Character(ch.to_ascii_lowercase()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use now_browser_pdu::NowBrowserContext;
@@ -1408,6 +1493,38 @@ mod tests {
             Some("Your connection to this site is not secure")
         );
         assert_eq!(chrome.take_site_info(), None, "once per click");
+    }
+
+    #[test]
+    fn chrome_key_from_input_falls_back_to_physical_key_and_key_symbol() {
+        assert_eq!(
+            chrome_key_from_input(Some(rustolonia::Key::None), None, Some("=")),
+            Some(Key::Character('+'))
+        );
+        assert_eq!(
+            chrome_key_from_input(Some(rustolonia::Key::None), None, Some("+")),
+            Some(Key::Character('+'))
+        );
+        assert_eq!(
+            chrome_key_from_input(Some(rustolonia::Key::None), None, Some("-")),
+            Some(Key::Character('-'))
+        );
+        assert_eq!(
+            chrome_key_from_input(Some(rustolonia::Key::None), None, Some(",")),
+            Some(Key::Character(','))
+        );
+        assert_eq!(
+            chrome_key_from_input(None, Some(rustolonia::PhysicalKey::Equal), None),
+            Some(Key::Character('+'))
+        );
+        assert_eq!(
+            chrome_key_from_input(None, Some(rustolonia::PhysicalKey::Comma), None),
+            Some(Key::Character(','))
+        );
+        assert_eq!(
+            chrome_key_from_input(None, Some(rustolonia::PhysicalKey::F11), None),
+            Some(Key::F11)
+        );
     }
 
     // oracle: NOW_BROWSER_TAB_COMMAND_MSG: Navigate carries the typed text for the active tab; Back, Reload, Close and

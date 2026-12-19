@@ -44,17 +44,18 @@ pub fn resolve_input(input: &str, settings: &Settings) -> Option<String> {
 /// Returns whether `trimmed` already starts with a recognized URL scheme.
 fn has_explicit_scheme(trimmed: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("about:") || lower.starts_with("data:") || lower.starts_with("file:") {
-        return true;
-    }
-    if let Some((scheme, _)) = trimmed.split_once("://") {
-        return !scheme.is_empty()
-            && scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
-    }
-    false
+    const PREFIXES: &[&str] = &[
+        "http://",
+        "https://",
+        "ftp://",
+        "file:",
+        "about:",
+        "data:",
+        "view-source:",
+        "chrome://",
+        "devtools://",
+    ];
+    PREFIXES.iter().any(|prefix| lower.starts_with(prefix))
 }
 
 /// Returns `"http"` or `"https"` when `trimmed` looks like a host/URL without a scheme, else `None`.
@@ -295,6 +296,15 @@ mod tests {
         assert_eq!(
             resolve_input("weather", &settings).as_deref(),
             Some("https://duckduckgo.com/?q=weather")
+        );
+        assert_eq!(
+            resolve_input("examlhttps://example.com", &settings).as_deref(),
+            Some("https://duckduckgo.com/?q=examlhttps%3A%2F%2Fexample.com"),
+            "typo before scheme should search rather than pass an unknown scheme"
+        );
+        assert_eq!(
+            resolve_input("foo://bar", &settings).as_deref(),
+            Some("https://duckduckgo.com/?q=foo%3A%2F%2Fbar")
         );
     }
 
