@@ -53,6 +53,7 @@ jobs:
             client -> ../target/client
             server -> ../target/server
           shared-key: package-${{ matrix.platform }}-${{ matrix.arch }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
 
       - uses: actions/cache@v4
         with:
@@ -101,6 +102,26 @@ jobs:
       - name: Build client and bundle patched CEF server
         run: ./package/stage.ps1 -Payload $env:PAYLOAD -HostCache "$env:RUNNER_TEMP/rustolonia-host"
         shell: pwsh
+
+      # Avoid storing duplicated CEF runtime files (already cached under CEF_PATH)
+      # and CMake wrapper object files in rust-cache, keeping total repo caches
+      # safely under GitHub Actions' 10 GB eviction limit.
+      - name: Prune redundant cache artifacts
+        if: ${{ github.ref == 'refs/heads/master' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-ChildItem -Path 'target/server/release/build/cef-dll-sys-*/out/build/libcef_dll_wrapper/CMakeFiles' -Directory -ErrorAction SilentlyContinue |
+            Remove-Item -Recurse -Force
+          $reserved = @('build', 'deps', 'examples', 'incremental', '.fingerprint', '.cargo-lock')
+          if ($env:CEF_PATH -and (Test-Path -LiteralPath $env:CEF_PATH)) {
+            Get-ChildItem -LiteralPath $env:CEF_PATH -ErrorAction SilentlyContinue | ForEach-Object {
+              if ($_.Name -notin $reserved) {
+                $copied = Join-Path 'target/server/release' $_.Name
+                if (Test-Path -LiteralPath $copied) { Remove-Item -LiteralPath $copied -Recurse -Force }
+              }
+            }
+          }
 
       - name: Azure OIDC login
         if: ${{ inputs.sign && runner.os == 'Windows' }}
