@@ -59,6 +59,7 @@ struct State {
     root: PathBuf,
     nonce: u128,
     next_print_id: u32,
+    response_timeout: Duration,
     budget: Budget,
     entries: BTreeMap<u32, Entry>,
     latest: String,
@@ -72,6 +73,15 @@ pub struct Downloads(Arc<Mutex<State>>);
 
 impl Downloads {
     pub fn new(profile: &Path, enabled: bool, limits: Limits) -> anyhow::Result<(Self, JoinHandle<()>)> {
+        Self::with_response_timeout(profile, enabled, limits, RESPONSE_TIMEOUT)
+    }
+
+    pub fn with_response_timeout(
+        profile: &Path,
+        enabled: bool,
+        limits: Limits,
+        response_timeout: Duration,
+    ) -> anyhow::Result<(Self, JoinHandle<()>)> {
         let budget = Budget::new(limits)?;
         let root = profile.join("downloads");
         std::fs::create_dir(&root)?;
@@ -81,6 +91,7 @@ impl Downloads {
             root,
             nonce: SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
             next_print_id: FIRST_PRINT_ID,
+            response_timeout,
             budget,
             entries: BTreeMap::new(),
             latest: String::new(),
@@ -531,7 +542,7 @@ impl Downloads {
             RdpdrServerMessage::SetInformation { set_buffer, .. } => Some(set_buffer.size() as u32),
             _ => None,
         };
-        let (epoch, device) = {
+        let (epoch, device, response_timeout) = {
             let mut state = self.0.lock().unwrap();
             let entry = &state.entries[&id];
             let received = entry.received;
@@ -543,6 +554,7 @@ impl Downloads {
             let device = state.connection.device.context("approved download drive removed")?;
             anyhow::ensure!(state.connection.pending.is_none(), "download request slot is occupied");
             let epoch = state.connection.epoch;
+            let response_timeout = state.response_timeout;
             state.budget.observe(id, received)?;
             state.connection.pending = Some(Pending { device, kind });
             let sender = state
@@ -553,9 +565,9 @@ impl Downloads {
             sender
                 .send(ServerEvent::Rdpdr(message))
                 .map_err(|_| anyhow::anyhow!("RDPDR event sender closed"))?;
-            (epoch, device)
+            (epoch, device, response_timeout)
         };
-        let deadline = Instant::now() + RESPONSE_TIMEOUT;
+        let deadline = Instant::now() + response_timeout;
         let mut received = None;
         loop {
             let state = self.0.lock().unwrap();

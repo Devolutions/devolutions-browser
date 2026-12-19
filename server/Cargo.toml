@@ -176,3 +176,28 @@ debug = 0
 
 [profile.ci-test.package."*"]
 opt-level = 0
+debug = 0
+
+# Named package overrides on [profile.dev] are inherited by `test` and take
+# precedence over `package."*"`, so reset every hot-path override back to 0.
+[profile.ci-test.package.ironrdp-browser]
+opt-level = 0
+
+[profile.ci-test.package.ironrdp-bulk]
+opt-level = 0
+
+[profile.ci-test.package.ironrdp-egfx]
+opt-level = 0
+
+[profile.ci-test.package.ironrdp-graphics]
+opt-level = 0
+
+[profile.ci-test.package.ironrdp-pdu]
+opt-level = 0
+
+[profile.ci-test.package.openh264-sys2]
+opt-level = 0
+debug = false
+
+[profile.ci-test.package.yuv]
+opt-level = 0

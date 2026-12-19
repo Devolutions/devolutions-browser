@@ -29,6 +29,14 @@ impl Fixture {
     }
 
     fn with_enabled(limits: Limits, enabled: bool) -> Self {
+        Self::with_options(limits, enabled, None)
+    }
+
+    fn with_response_timeout(limits: Limits, response_timeout: Duration) -> Self {
+        Self::with_options(limits, true, Some(response_timeout))
+    }
+
+    fn with_options(limits: Limits, enabled: bool, response_timeout: Option<Duration>) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = PathBuf::from("target").join(format!(
             "download-check-{}-{}",
@@ -36,7 +44,10 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let (downloads, worker) = Downloads::new(&root, enabled, limits).unwrap();
+        let (downloads, worker) = match response_timeout {
+            Some(timeout) => Downloads::with_response_timeout(&root, enabled, limits, timeout).unwrap(),
+            None => Downloads::new(&root, enabled, limits).unwrap(),
+        };
         let mut factory = downloads.factory();
         let (sender, events) = unbounded_channel();
         factory.set_sender(sender);
@@ -754,12 +765,12 @@ fn staging_monitor_keeps_running_while_delivery_is_waiting_for_an_ack() {
 // oracle: mutant reusing a request slot after an acknowledgment timeout.
 #[test]
 fn missing_acknowledgment_times_out_without_reusing_the_slot() {
-    let mut fixture = Fixture::new(Limits::default());
+    let mut fixture = Fixture::with_response_timeout(Limits::default(), Duration::from_millis(200));
     fixture.announce();
     let stage = fixture.stage(1, b"payload");
     assert!(matches!(fixture.request(), RdpdrServerMessage::Create { .. }));
     assert!(matches!(
-        fixture.event_with_timeout(Duration::from_secs(33)),
+        fixture.event_with_timeout(Duration::from_secs(3)),
         ServerEvent::Disconnect(_)
     ));
     wait_until(|| fixture.downloads.status().contains("acknowledgment timed out"));
