@@ -1157,6 +1157,8 @@ pub struct SettingsPanel {
     homepage: TextBox,
     new_tab_url: TextBox,
     search_engine: ComboBox,
+    combo_items: Vec<ComboBoxItem>,
+    combo_labels: Vec<TextBlock>,
     custom_search_url: TextBox,
     show_home: CheckBox,
     show_bookmarks_bar: CheckBox,
@@ -1172,20 +1174,29 @@ impl SettingsPanel {
     pub fn new(scope: &AppScope, events: Rc<dyn Fn(OverlayEvent)>) -> rustolonia::Result<Self> {
         let hydrating = Rc::new(Cell::new(false));
 
+        let mut combo_items = Vec::new();
+        let mut combo_labels = Vec::new();
+        let mut add_combo_item = |combo: &ComboBox, text: &str| -> rustolonia::Result<()> {
+            let tb = TextBlock::new()?;
+            tb.set_text(text)?;
+            let item = ComboBoxItem::new()?;
+            item.set_content(&tb)?;
+            combo.items()?.add(item.clone())?;
+            combo_items.push(item);
+            combo_labels.push(tb);
+            Ok(())
+        };
+
         let theme_mode = ComboBox::new()?;
         theme_mode.set_width(420.0)?;
         for mode in ThemeMode::ALL {
-            let item = ComboBoxItem::new()?;
-            item.set_content_text(mode.label())?;
-            theme_mode.items()?.add(item)?;
+            add_combo_item(&theme_mode, mode.label())?;
         }
 
         let startup = ComboBox::new()?;
         startup.set_width(420.0)?;
         for behavior in StartupBehavior::ALL {
-            let item = ComboBoxItem::new()?;
-            item.set_content_text(behavior.label())?;
-            startup.items()?.add(item)?;
+            add_combo_item(&startup, behavior.label())?;
         }
 
         let homepage = TextBox::new()?;
@@ -1197,9 +1208,7 @@ impl SettingsPanel {
         let search_engine = ComboBox::new()?;
         search_engine.set_width(420.0)?;
         for engine in SearchEngine::ALL {
-            let item = ComboBoxItem::new()?;
-            item.set_content_text(engine.label())?;
-            search_engine.items()?.add(item)?;
+            add_combo_item(&search_engine, engine.label())?;
         }
 
         let custom_search_url = TextBox::new()?;
@@ -1381,6 +1390,8 @@ impl SettingsPanel {
             homepage,
             new_tab_url,
             search_engine,
+            combo_items,
+            combo_labels,
             custom_search_url,
             show_home,
             show_bookmarks_bar,
@@ -1394,13 +1405,48 @@ impl SettingsPanel {
     }
 
     pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        apply_page_theme(&self.root, &self.theme_scope, theme)?;
         let p = palette(theme);
         self.title.set_foreground(Some(Paint::from(p.ink)))?;
         self.status.set_foreground(Some(Paint::from(p.muted)))?;
         for lbl in &self.labels {
             lbl.set_foreground(Some(Paint::from(p.muted)))?;
         }
-        apply_page_theme(&self.root, &self.theme_scope, theme)
+        for item in &self.combo_items {
+            item.set_foreground(Some(Paint::from(p.ink)))?;
+        }
+        for tb in &self.combo_labels {
+            tb.set_foreground(Some(Paint::from(p.ink)))?;
+        }
+        // Re-select each ComboBox while hydrating so Avalonia refreshes its cached
+        // `SelectionBoxItem` `VisualBrush` for unfocused boxes after a runtime theme switch.
+        let prev_hydrating = self.hydrating.replace(true);
+        for combo in [&self.theme_mode, &self.startup, &self.search_engine] {
+            combo.set_foreground(Some(Paint::from(p.ink)))?;
+            let count = i32::try_from(combo.items()?.len()?).unwrap_or(0);
+            let idx = combo.selected_index()?;
+            if count > 1 && (0..count).contains(&idx) {
+                let _ = combo.set_selected_index((idx + 1) % count);
+                let _ = combo.set_selected_index(idx);
+            }
+        }
+        self.hydrating.set(prev_hydrating);
+        for check in [&self.show_home, &self.show_bookmarks_bar] {
+            check.set_foreground(Some(Paint::from(p.ink)))?;
+        }
+        for field in [
+            &self.homepage,
+            &self.new_tab_url,
+            &self.custom_search_url,
+            &self.proxy_server,
+            &self.proxy_bypass,
+            &self.allow_media,
+            &self.allow_location,
+            &self.idle_timeout,
+        ] {
+            field.set_foreground(Some(Paint::from(p.ink)))?;
+        }
+        Ok(())
     }
 
     pub fn open(&self, settings: &Settings, top: f64, note: &str) -> rustolonia::Result<()> {
@@ -2026,7 +2072,7 @@ impl UrlListPanel {
                     };
                     row.title.set_text(title)?;
                     row.subtitle
-                        .set_text(format!("{}  \u{00B7}  {} visits", entry.url, entry.visit_count))?;
+                        .set_text(format_history_subtitle(&entry.url, entry.visit_count))?;
                     *row.url.borrow_mut() = entry.url.clone();
                     row.root.set_visible(true)?;
                 }
@@ -2168,6 +2214,15 @@ impl ClearDataPanel {
         self.title.set_foreground(Some(Paint::from(p.ink)))?;
         self.warning.set_foreground(Some(Paint::from(p.warning)))?;
         self.status.set_foreground(Some(Paint::from(p.muted)))?;
+        for check in [
+            &self.history,
+            &self.downloads,
+            &self.session,
+            &self.site_prefs,
+            &self.cache_and_cookies,
+        ] {
+            check.set_foreground(Some(Paint::from(p.ink)))?;
+        }
         apply_card_theme(&self.root, &self.theme_scope, theme)
     }
 
@@ -2332,5 +2387,31 @@ impl Overlays {
         self.close_panel()?;
         self.active_panel.set(Some(kind));
         Ok(())
+    }
+}
+
+fn format_history_subtitle(url: &str, visit_count: u64) -> String {
+    let unit = if visit_count == 1 { "visit" } else { "visits" };
+    format!("{url}  \u{00B7}  {visit_count} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_history_subtitle;
+
+    #[test]
+    fn history_subtitle_uses_singular_for_one_visit() {
+        assert_eq!(
+            format_history_subtitle("https://example.com/", 1),
+            "https://example.com/  \u{00B7}  1 visit"
+        );
+        assert_eq!(
+            format_history_subtitle("https://example.com/", 2),
+            "https://example.com/  \u{00B7}  2 visits"
+        );
+        assert_eq!(
+            format_history_subtitle("https://example.com/", 0),
+            "https://example.com/  \u{00B7}  0 visits"
+        );
     }
 }

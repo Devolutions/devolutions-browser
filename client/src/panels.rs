@@ -14,7 +14,7 @@ use now_browser_pdu::{
 use rustolonia::{
     AppScope, AsControl, Border, Button, Color, CornerRadius, FontWeight, HorizontalAlignment, Key, KeyModifiers,
     MenuFlyout, MenuItem, NavigationMethod, Orientation, Paint, PlacementMode, ProgressBar, ScrollViewer, StackPanel,
-    TextBlock, TextBox, ThemeVariantScope, Thickness, VerticalAlignment,
+    TextBlock, TextBox, TextWrapping, ThemeVariantScope, Thickness, VerticalAlignment,
 };
 
 use crate::storage::DownloadRecord;
@@ -875,13 +875,19 @@ pub fn history_entries(response: &NowBrowserTabHistoryRspMsg, button: HistoryBut
         let offset = i32::try_from(index).unwrap_or(i32::MAX) - i32::try_from(current).unwrap_or(i32::MAX);
         (label.clone(), offset)
     };
+    let is_visible_entry = |index: &usize| !entries[*index].url.eq_ignore_ascii_case("about:blank");
     match button {
         HistoryButton::Back => (0..current.min(entries.len()))
             .rev()
+            .filter(is_visible_entry)
             .take(HISTORY_ENTRIES)
             .map(label)
             .collect(),
-        HistoryButton::Forward => (current + 1..entries.len()).take(HISTORY_ENTRIES).map(label).collect(),
+        HistoryButton::Forward => (current + 1..entries.len())
+            .filter(is_visible_entry)
+            .take(HISTORY_ENTRIES)
+            .map(label)
+            .collect(),
     }
 }
 
@@ -951,6 +957,27 @@ impl HistoryMenu {
                     item.set_visible(true)?;
                 }
                 None => item.set_visible(false)?,
+            }
+        }
+        self.flyout.show_at_with_control(anchor)
+    }
+
+    /// Opens a read-only single-entry menu whose text wraps within `max_width` DIPs.
+    pub fn open_wrapped(&self, anchor: &impl AsControl, text: &str, max_width: f64) -> rustolonia::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        for (index, (item, offset)) in self.items.iter().enumerate() {
+            if index == 0 {
+                let block = TextBlock::new()?;
+                block.set_text(text)?;
+                block.set_max_width(max_width)?;
+                block.set_text_wrapping(TextWrapping::Wrap)?;
+                item.set_header(&block)?;
+                offset.set(0);
+                item.set_visible(true)?;
+            } else {
+                item.set_visible(false)?;
             }
         }
         self.flyout.show_at_with_control(anchor)
@@ -1083,6 +1110,28 @@ mod tests {
         assert_eq!(
             history_entries(&response, HistoryButton::Forward),
             [("Four".to_owned(), 1)]
+        );
+        let with_blank = NowBrowserTabHistoryRspMsg::new(
+            1,
+            2,
+            vec![
+                entry("", "about:blank"),
+                entry("Example", "https://example.com/"),
+                entry("Current", "https://current.test/"),
+                entry("", "about:blank"),
+                entry("Next", "https://next.test/"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            history_entries(&with_blank, HistoryButton::Back),
+            [("Example".to_owned(), -1)],
+            "about:blank should be omitted from back history"
+        );
+        assert_eq!(
+            history_entries(&with_blank, HistoryButton::Forward),
+            [("Next".to_owned(), 2)],
+            "skipping about:blank should preserve the exact forward navigation offset"
         );
         assert_eq!(match_count(0, 0), "No results");
         assert_eq!(match_count(7, 3), "3/7");
