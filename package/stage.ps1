@@ -61,6 +61,10 @@ if ($IsWindows) {
     if ($crt.Count -ne 1) { throw 'Could not locate the matching Visual C++ redistributable files' }
     Copy-Item -Path (Join-Path $crt[0].DirectoryName '*.dll') -Destination $Payload
     Get-ChildItem -LiteralPath $Payload -Recurse -File -Filter '*.pdb' | Remove-Item
+    foreach ($name in 'CMakeLists.txt', 'archive.json', 'libcef.lib') {
+        $path = Join-Path $Payload $name
+        if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path }
+    }
 } elseif ($IsLinux) {
     test -x "$Payload/devolutions-browser-server-helper"
     test -f "$Payload/libcef.so"
