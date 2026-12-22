@@ -4,7 +4,8 @@ Release: 1
 Summary: Devolutions Browser
 License: MIT OR Apache-2.0
 URL: https://github.com/Devolutions/devolutions-browser
-Requires: gtk3, nss, mesa-libgbm, alsa-lib, dejavu-sans-fonts
+AutoReqProv: no
+Requires: gtk3, nss, mesa-libgbm, alsa-lib, atk, at-spi2-atk, cups-libs, libdrm, libX11, libX11-xcb, libxcb, libXcomposite, libXdamage, libXext, libXfixes, libXrandr, libXrender, libxkbcommon, libXScrnSaver, libXtst, libxshmfence, dejavu-sans-fonts
 # Keep the built CEF bundle intact and do not generate a separate debug package.
 %global debug_package %{nil}
 %global __os_install_post %{nil}

@@ -59,9 +59,42 @@ jobs:
       version: ${{ inputs.version }}
       sign: ${{ !inputs.dry_run }}
 
+  verify:
+    needs: package
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: browser-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify release assets and generate checksums
+        run: |
+          packages=()
+          for arch in x64 arm64; do
+            prefix="devolutions-browser-$VERSION"
+            packages+=("$prefix-windows-$arch.zip" "$prefix-windows-$arch.msi" "$prefix-macos-$arch.dmg"
+              "$prefix-linux-$arch.tar.gz" "$prefix-linux-$arch.deb" "$prefix-linux-$arch.rpm")
+          done
+          for asset in "${packages[@]}"; do
+            test -s "$asset" || { echo "Missing release asset: $asset" >&2; exit 1; }
+          done
+          sha256sum -- "${packages[@]}" > SHA256SUMS
+        working-directory: release
+        env:
+          VERSION: ${{ inputs.version }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-checksums
+          path: release/SHA256SUMS
+          if-no-files-found: error
+
   publish:
     if: ${{ github.ref == 'refs/heads/master' && !inputs.dry_run }}
-    needs: package
+    needs: verify
     environment: release-prod
     runs-on: ubuntu-latest
     permissions:
@@ -74,18 +107,20 @@ jobs:
           path: release
           merge-multiple: true
 
-      - name: Verify and publish release assets
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-checksums
+          path: release
+
+      - name: Verify checksums and publish release
         run: |
+          sha256sum -c SHA256SUMS
           packages=()
           for arch in x64 arm64; do
             prefix="devolutions-browser-$VERSION"
             packages+=("$prefix-windows-$arch.zip" "$prefix-windows-$arch.msi" "$prefix-macos-$arch.dmg"
               "$prefix-linux-$arch.tar.gz" "$prefix-linux-$arch.deb" "$prefix-linux-$arch.rpm")
           done
-          for asset in "${packages[@]}"; do
-            test -s "$asset" || { echo "Missing release asset: $asset" >&2; exit 1; }
-          done
-          sha256sum -- "${packages[@]}" > SHA256SUMS
           gh release create "v$VERSION" "${packages[@]}" SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Devolutions Browser $VERSION" --generate-notes
         working-directory: release

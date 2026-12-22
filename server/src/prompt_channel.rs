@@ -551,10 +551,11 @@ impl Processor {
                 } else {
                     TAB_EXTRAS
                 };
-                let server = NowBrowserCapsetMsg::new(concat!("ironrdp-browser ", env!("CARGO_PKG_VERSION")))
-                    .with_prompt_caps(caps)
-                    .with_tab_caps(tab_caps)
-                    .with_download_caps(NowBrowserDownloadCaps::STATE);
+                let server =
+                    NowBrowserCapsetMsg::new(concat!("ironrdp-browser ", env!("DEVOLUTIONS_BROWSER_BUILD_VERSION")))
+                        .with_prompt_caps(caps)
+                        .with_tab_caps(tab_caps)
+                        .with_download_caps(NowBrowserDownloadCaps::STATE);
                 let reply = match client.negotiate(&server) {
                     Ok(reply) => reply,
                     Err(error) => {
