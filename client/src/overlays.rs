@@ -1145,12 +1145,20 @@ impl BrowserMenu {
     }
 }
 
+/// Whether the Settings panel is editing a local-server profile or a remote `--connect` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsScope {
+    LocalServer,
+    RemoteServer,
+}
+
 /// Full-width Settings page (`Ctrl+,`) with immediate auto-save.
 pub struct SettingsPanel {
     root: Border,
     theme_scope: ThemeVariantScope,
     title: TextBlock,
     labels: Vec<TextBlock>,
+    local_server_groups: Vec<StackPanel>,
     hydrating: Rc<Cell<bool>>,
     theme_mode: ComboBox,
     startup: ComboBox,
@@ -1348,6 +1356,7 @@ impl SettingsPanel {
         form.children()?.add(show_home.clone())?;
         form.children()?.add(show_bookmarks_bar.clone())?;
 
+        let mut local_server_groups = Vec::with_capacity(5);
         for res in [
             field_group("Proxy server (applies on next profile start)", &proxy_server),
             field_group("Proxy bypass list", &proxy_bypass),
@@ -1360,6 +1369,7 @@ impl SettingsPanel {
         ] {
             let (group, lbl) = res?;
             labels.push(lbl);
+            local_server_groups.push(group.clone());
             form.children()?.add(group)?;
         }
 
@@ -1384,6 +1394,7 @@ impl SettingsPanel {
             theme_scope,
             title,
             labels,
+            local_server_groups,
             hydrating,
             theme_mode,
             startup,
@@ -1449,9 +1460,13 @@ impl SettingsPanel {
         Ok(())
     }
 
-    pub fn open(&self, settings: &Settings, top: f64, note: &str) -> rustolonia::Result<()> {
+    pub fn open(&self, settings: &Settings, scope: SettingsScope, top: f64, note: &str) -> rustolonia::Result<()> {
         self.hydrating.set(true);
         self.root.set_margin(Thickness::new(0.0, top, 0.0, 0.0))?;
+        let show_local = scope == SettingsScope::LocalServer;
+        for group in &self.local_server_groups {
+            group.set_visible(show_local)?;
+        }
         self.theme_mode
             .set_selected_index(i32::try_from(settings.theme.index()).unwrap_or(0))?;
         self.startup

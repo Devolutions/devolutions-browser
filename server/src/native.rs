@@ -263,6 +263,24 @@ fn origin_of(url: &str) -> String {
     }
 }
 
+/// Canonical `http://` or `https://` origin of `url` (lowercased, without userinfo), or `None` for non-HTTP(S) URLs.
+fn http_origin_of(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
+}
+
 /// Downloads saved on the client's drives through the file panel, while the client offers no download drive.
 #[derive(Clone)]
 pub struct SaveDownloads {
@@ -333,10 +351,10 @@ impl Bridge {
         }
     }
 
-    /// Stages download `id` of a file named `name` for the client's drives, and asks the user where it goes there.
-    fn save_download(&self, id: u32, name: &str, callback: &mut BeforeDownloadCallback) {
+    /// Stages download `id` of a file named `name` from `origin` for the client's drives, and asks the user where it goes.
+    fn save_download(&self, id: u32, name: &str, origin: &str, callback: &mut BeforeDownloadCallback) {
         let saves = &self.save_downloads;
-        let staged = saves.saves.borrow_mut().download(id, name);
+        let staged = saves.saves.borrow_mut().download_with_origin(id, name, origin);
         match staged {
             Ok((save, path)) => {
                 let request = self.file_choosers.next.get().wrapping_add(1);
@@ -688,11 +706,20 @@ wrap_download_handler! {
                 return 1;
             }
             if let (Some(item), Some(name), Some(callback)) = (item, name, callback) {
+                let raw_url = {
+                    let original = CefString::from(&item.original_url()).to_string();
+                    if original.is_empty() {
+                        CefString::from(&item.url()).to_string()
+                    } else {
+                        original
+                    }
+                };
+                let origin = http_origin_of(&raw_url).unwrap_or_default();
                 if self.bridge.downloads.available().is_err() && self.bridge.save_downloads.enabled.get() {
-                    self.bridge.save_download(item.id(), &name.to_string(), callback);
+                    self.bridge.save_download(item.id(), &name.to_string(), &origin, callback);
                     return 1;
                 }
-                match self.bridge.downloads.begin(item.id(), &name.to_string()) {
+                match self.bridge.downloads.begin_with_origin(item.id(), &name.to_string(), &origin) {
                     Ok(path) => {
                         self.bridge.browser_downloads.borrow_mut().insert(item.id());
                         callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
@@ -936,7 +963,13 @@ wrap_request_handler! {
         }
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, status: TerminationStatus,
                                         code: i32, _text: Option<&CefString>) {
-            *self.bridge.fatal.borrow_mut() = Some(format!("CEF renderer terminated: {status:?} ({code})"));
+            // Isolate renderer crashes to the affected tab instead of terminating the entire browser server and
+            // wiping every other tab's volatile cookies/session state in a disposable container.
+            tracing::error!(tab = self.tab, ?status, code, "CEF renderer terminated");
+            self.bridge.emit(Event::Error(
+                self.bridge.tab,
+                format!("Tab crashed ({status:?}, code {code}); reload to recover"),
+            ));
         }
         // CEF calls this on its IO thread, where the bridge must not be touched: the UI thread asks the question.
         fn auth_credentials(&self, _browser: Option<&mut Browser>, origin_url: Option<&CefString>, is_proxy: i32,
@@ -1561,6 +1594,8 @@ struct Tab {
     geolocation_ready: Rc<Cell<bool>>,
     pdf_printing: Rc<Cell<bool>>,
     user_zoom: Cell<f64>,
+    /// Canonical HTTP(S) origin currently loaded in this tab, used to reset per-tab zoom on cross-origin navigation.
+    last_origin: RefCell<String>,
     /// The user muted the tab.
     muted: Cell<bool>,
     /// The connection security of the page last loaded.
@@ -1782,6 +1817,7 @@ impl Engine {
                 geolocation_ready,
                 pdf_printing: Rc::new(Cell::new(false)),
                 user_zoom: Cell::new(0.0),
+                last_origin: RefCell::new(String::new()),
                 muted: Cell::new(false),
                 ssl: RefCell::new(None),
                 audio_channels,
@@ -2251,6 +2287,25 @@ impl Engine {
 
     pub fn refresh_tab_zoom(&self, tab: i32) {
         self.apply_tab_zoom(tab);
+    }
+
+    /// Updates the tab's tracked origin when its main-frame URL changes, resetting `user_zoom` to `0.0` on
+    /// cross-origin navigation so one site's zoom level does not bleed into another.
+    pub fn note_url(&self, tab: i32, url: &str) {
+        let Some(entry) = self.tabs.get(&tab) else {
+            return;
+        };
+        let next = http_origin_of(url).unwrap_or_default();
+        let mut last = entry.last_origin.borrow_mut();
+        let crossed_origin = !last.is_empty() && !next.is_empty() && *last != next;
+        if !next.is_empty() {
+            *last = next;
+        }
+        drop(last);
+        if crossed_origin && entry.user_zoom.get().abs() > 1e-4 {
+            entry.user_zoom.set(0.0);
+            self.apply_tab_zoom(tab);
+        }
     }
 
     /// Sets tab `tab`'s zoom to `percent`, or back to 100% when 0.

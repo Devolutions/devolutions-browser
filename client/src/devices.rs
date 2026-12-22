@@ -88,16 +88,36 @@ const DOWNLOAD_SINK_DRIVE: &str = "DL";
 /// is disjoint from every device managed by [`WindowsRdpdrBackendFactory`].
 const DOWNLOAD_SINK_DEVICE_ID: u32 = FIRST_NAMED_DRIVE_DEVICE_ID + 1;
 
-/// Every local drive, including drives connected during the session, the user's Downloads folder (as both a regular
-/// drive for save choosers and IronRDP's restricted `DL` download sink), and every printer.
+/// Controls which local filesystem devices are redirected to the browser server on Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriveAccess {
+    /// Redirect all local drives, dynamic hotplug drives, the Downloads folder, printers, and the restricted `DL` sink.
+    AllDrives,
+    /// Redirect only the restricted write-only `DL` download sink so a remote/disposable server cannot browse local files.
+    DownloadSinkOnly,
+}
+
+/// Backend factory and optional hotplug watcher returned by [`drives_and_printers`].
+pub struct DrivesAndPrinters {
+    pub factory: Option<Box<dyn RdpdrBackendFactory + Send>>,
+    pub watcher: Option<LogicalDriveWatcher>,
+}
+
+/// Redirects local drives/printers or only the restricted `DL` download sink according to `access`.
 ///
-/// The browser server routes browser downloads automatically to `DL` without prompting for a save location, lists the
-/// remaining drives in its file panel for page uploads and saves, and prints on the printers through Easy Print.
-/// The returned watcher announces drives connected later until it is dropped.
-pub fn drives_and_printers(
-    input: &RdpInputSender,
-) -> anyhow::Result<(Box<dyn RdpdrBackendFactory + Send>, Option<LogicalDriveWatcher>)> {
+/// The browser server routes browser downloads automatically to `DL` without prompting for a save location. When
+/// `access` is [`DriveAccess::AllDrives`], remaining drives are listed in the server's file panel for uploads and
+/// saves and printers are redirected through Easy Print; when [`DriveAccess::DownloadSinkOnly`], only `DL` is
+/// announced so an untrusted remote container cannot access local files.
+pub fn drives_and_printers(input: &RdpInputSender, access: DriveAccess) -> anyhow::Result<DrivesAndPrinters> {
     let download_dir = crate::session::download_dir();
+    if access == DriveAccess::DownloadSinkOnly {
+        let factory = download_dir
+            .as_deref()
+            .and_then(download_sink)
+            .map(|downloads| Box::new(downloads) as Box<dyn RdpdrBackendFactory + Send>);
+        return Ok(DrivesAndPrinters { factory, watcher: None });
+    }
     let selection = LogicalDriveSelection::from_letters(true, []);
     let drives_factory = WindowsRdpdrBackendFactory::from_drives(
         download_dir.as_deref().and_then(downloads_drive).into_iter().collect(),
@@ -130,7 +150,10 @@ pub fn drives_and_printers(
     })
     .inspect_err(|error| tracing::warn!(%error, "Drives connected during the session will not be redirected"))
     .ok();
-    Ok((factory, watcher))
+    Ok(DrivesAndPrinters {
+        factory: Some(factory),
+        watcher,
+    })
 }
 
 /// The user's Downloads folder as a drive, if it has one.

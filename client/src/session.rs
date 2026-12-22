@@ -79,6 +79,16 @@ pub enum Event {
     Ended(String),
 }
 
+/// Local filesystem redirection policy for an RDP session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DriveAccess {
+    /// Redirect local drives, printers, and the restricted `DL` download sink (local profiles).
+    #[default]
+    AllDrives,
+    /// Redirect only the restricted write-only `DL` download sink (default for `--connect` remote servers).
+    DownloadSinkOnly,
+}
+
 /// Local devices and settings prepared on the UI thread for the session.
 #[derive(Default)]
 pub struct Devices {
@@ -91,6 +101,8 @@ pub struct Devices {
     pub keyboard_layout: Option<u32>,
     /// Share the device's location with the session.
     pub location: bool,
+    /// Whether to expose full local drives/printers or only the restricted `DL` download sink.
+    pub drive_access: DriveAccess,
     /// The NOW-BROWSER channel, and where what the server says on it goes; `None` leaves the chrome to the server.
     pub chrome: Option<(crate::now::Link, crate::now::Deliver)>,
 }
@@ -141,21 +153,31 @@ pub fn start(
             certificate == pinned.as_slice()
         }));
     #[cfg(windows)]
+    let win_drive_access = match devices.drive_access {
+        DriveAccess::AllDrives => crate::devices::DriveAccess::AllDrives,
+        DriveAccess::DownloadSinkOnly => crate::devices::DriveAccess::DownloadSinkOnly,
+    };
+    #[cfg(windows)]
     let builder = {
         use ironrdp_client::camera::CameraConfig;
         use ironrdp_client::config::DriveRedirection;
 
         let builder = builder
             .with_rdpdr(true)
-            .with_drive_redirection(DriveRedirection::all())
-            .with_printers(true)
-            .with_easy_print(true)
             .with_cameras(CameraConfig {
                 redirect_all: true,
                 ..CameraConfig::default()
             })
             .with_webauthn(true)
             .with_location_redirection(devices.location);
+        let builder = if win_drive_access == crate::devices::DriveAccess::AllDrives {
+            builder
+                .with_drive_redirection(DriveRedirection::all())
+                .with_printers(true)
+                .with_easy_print(true)
+        } else {
+            builder
+        };
         if devices.window == 0 {
             builder
         } else {
@@ -205,8 +227,12 @@ pub fn start(
     };
     #[cfg(windows)]
     let (client, drive_watcher) = {
-        let (factory, watcher) = crate::devices::drives_and_printers(&input)?;
-        (client.with_rdpdr_backend_factory(factory), watcher)
+        let redirected = crate::devices::drives_and_printers(&input, win_drive_access)?;
+        let client = match redirected.factory {
+            Some(factory) => client.with_rdpdr_backend_factory(factory),
+            None => client,
+        };
+        (client, redirected.watcher)
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let client = match nix_downloads {

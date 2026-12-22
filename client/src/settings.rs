@@ -3,6 +3,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use serde_json::{Value, json};
@@ -230,10 +231,7 @@ impl Settings {
 
     /// Loads settings from `path`, falling back to defaults if missing or unreadable.
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(value) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         Self::from_json(&value)
@@ -399,10 +397,7 @@ impl WindowBounds {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(value) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let Some(obj) = value.as_object() else {
@@ -443,6 +438,71 @@ pub fn parse_origin_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Reads and parses JSON from `path`.
+///
+/// If the file exists on disk but contains corrupt JSON, renames it to a sibling `*.corrupt.<ts>` backup so user
+/// data is not silently wiped by the next save, then returns `None`.
+pub fn read_json_or_quarantine(path: &Path) -> Option<Value> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            tracing::warn!(%err, path = %path.display(), "Failed to read profile JSON file");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let mut backup_name = path.file_name().map_or_else(|| "corrupt".into(), ToOwned::to_owned);
+            backup_name.push(format!(".corrupt.{stamp}"));
+            let backup = path.with_file_name(backup_name);
+            match fs::rename(path, &backup) {
+                Ok(()) => tracing::warn!(
+                    %err,
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    "Quarantined corrupt profile JSON file"
+                ),
+                Err(rename_err) => tracing::warn!(
+                    %err,
+                    %rename_err,
+                    path = %path.display(),
+                    "Corrupt profile JSON file could not be quarantined"
+                ),
+            }
+            None
+        }
+    }
+}
+
+/// Atomically replaces `dst` with `src`, using `MoveFileExW` on Windows so there is never a delete-then-rename gap.
+fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt as _;
+        use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        use windows::core::PCWSTR;
+
+        let wide_src: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let wide_dst: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: Both paths are NUL-terminated UTF-16 buffers valid for the synchronous Win32 call.
+        unsafe {
+            MoveFileExW(
+                PCWSTR(wide_src.as_ptr()),
+                PCWSTR(wide_dst.as_ptr()),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        }
+        .map_err(|err| std::io::Error::from_raw_os_error(err.code().0))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
+}
+
 /// Writes `value` as pretty JSON to `path` via a unique sibling temporary file so partial or concurrent writes
 /// never corrupt storage.
 pub fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
@@ -469,13 +529,9 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
         let _ = fs::remove_file(&temp);
         return Err(err);
     }
-    // Windows fs::rename fails if destination exists on some filesystems; remove first if needed.
-    if let Err(err) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(path);
-        if let Err(retry_err) = fs::rename(&temp, path) {
-            let _ = fs::remove_file(&temp);
-            return Err(retry_err).with_context(|| format!("replace {} ({err})", path.display()));
-        }
+    if let Err(err) = replace_file_atomic(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(err).with_context(|| format!("replace {}", path.display()));
     }
     Ok(())
 }
@@ -525,12 +581,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_or_corrupt_settings_fall_back_to_defaults() {
+    fn missing_or_corrupt_settings_fall_back_to_defaults_and_quarantine_corrupt_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = Settings::path(dir.path());
         assert_eq!(Settings::load(&path), Settings::default());
         fs::write(&path, b"{not valid json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+        assert!(!path.exists(), "corrupt file should be moved aside");
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.corrupt.")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "corrupt settings should be quarantined");
     }
 
     #[test]

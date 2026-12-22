@@ -11,11 +11,12 @@ use now_browser_pdu::{NowBrowserPermission, NowBrowserPermissionRequest};
 use serde_json::{Value, json};
 
 use crate::launch;
-use crate::settings::write_json_atomic;
+use crate::settings::{read_json_or_quarantine, write_json_atomic};
 
 const MAX_BOOKMARKS: usize = 2_000;
 const MAX_HISTORY_ENTRIES: usize = 5_000;
 const MAX_DOWNLOAD_RECORDS: usize = 500;
+const MAX_CLOSED_TABS: usize = 20;
 const MAX_SITE_PREF_ORIGINS: usize = 1_000;
 const MIN_ZOOM_PERCENT: u16 = 25;
 const MAX_ZOOM_PERCENT: u16 = 500;
@@ -55,10 +56,7 @@ impl BookmarksStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(Value::Array(array)) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(Value::Array(array)) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let mut items = Vec::with_capacity(array.len().min(MAX_BOOKMARKS));
@@ -203,10 +201,7 @@ impl HistoryStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(Value::Array(array)) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(Value::Array(array)) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let mut items = Vec::with_capacity(array.len().min(MAX_HISTORY_ENTRIES));
@@ -315,6 +310,8 @@ impl HistoryStore {
 pub struct SavedTab {
     pub url: String,
     pub title: String,
+    pub pinned: bool,
+    pub muted: bool,
 }
 
 /// Per-profile saved tab session stored in `session.json`.
@@ -322,6 +319,8 @@ pub struct SavedTab {
 pub struct SessionStore {
     pub tabs: Vec<SavedTab>,
     pub active_index: usize,
+    /// Recently closed tab URLs (oldest first, most recently closed last) for `Ctrl+Shift+T`.
+    pub closed_tabs: Vec<String>,
 }
 
 impl SessionStore {
@@ -330,10 +329,7 @@ impl SessionStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(value) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let Some(obj) = value.as_object() else {
@@ -351,9 +347,13 @@ impl SessionStore {
                             return None;
                         }
                         let title = obj.get("title").and_then(Value::as_str).unwrap_or("").to_owned();
+                        let pinned = obj.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                        let muted = obj.get("muted").and_then(Value::as_bool).unwrap_or(false);
                         Some(SavedTab {
                             url: url.to_owned(),
                             title,
+                            pinned,
+                            muted,
                         })
                     })
                     .collect()
@@ -365,7 +365,27 @@ impl SessionStore {
             .and_then(|v| usize::try_from(v).ok())
             .unwrap_or(0)
             .min(tabs.len().saturating_sub(1));
-        Self { tabs, active_index }
+        let mut closed_tabs: Vec<String> = obj
+            .get("closed_tabs")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| is_recordable_url(url))
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if closed_tabs.len() > MAX_CLOSED_TABS {
+            let overflow = closed_tabs.len() - MAX_CLOSED_TABS;
+            closed_tabs.drain(..overflow);
+        }
+        Self {
+            tabs,
+            active_index,
+            closed_tabs,
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -373,7 +393,25 @@ impl SessionStore {
             .tabs
             .iter()
             .filter(|t| is_recordable_url(&t.url))
-            .map(|t| json!({ "url": t.url, "title": t.title }))
+            .map(|t| {
+                json!({
+                    "url": t.url,
+                    "title": t.title,
+                    "pinned": t.pinned,
+                    "muted": t.muted,
+                })
+            })
+            .collect();
+        let closed: Vec<&str> = self
+            .closed_tabs
+            .iter()
+            .map(String::as_str)
+            .filter(|url| is_recordable_url(url))
+            .rev()
+            .take(MAX_CLOSED_TABS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
             .collect();
         let active = self.active_index.min(tabs.len().saturating_sub(1));
         write_json_atomic(
@@ -381,6 +419,7 @@ impl SessionStore {
             &json!({
                 "active_index": active,
                 "tabs": tabs,
+                "closed_tabs": closed,
             }),
         )
     }
@@ -418,10 +457,7 @@ impl DownloadsStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(Value::Array(array)) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(Value::Array(array)) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let mut items = Vec::with_capacity(array.len().min(MAX_DOWNLOAD_RECORDS));
@@ -470,6 +506,18 @@ impl DownloadsStore {
 
     pub fn items(&self) -> &[DownloadRecord] {
         &self.items
+    }
+
+    /// Returns `true` if a recent history entry already matches the terminal download snapshot (avoiding duplicate
+    /// records when reconnecting to a live server that still lists previously completed downloads).
+    pub fn matches_recent(&self, file_name: &str, outcome: &str, received_bytes: u64, total_bytes: u64) -> bool {
+        let file_name = file_name.trim();
+        self.items.iter().take(16).any(|d| {
+            d.file_name == file_name
+                && d.outcome == outcome
+                && d.received_bytes == received_bytes
+                && d.total_bytes == total_bytes
+        })
     }
 
     pub fn record(&mut self, file_name: &str, origin: &str, outcome: &str, received_bytes: u64, total_bytes: u64) {
@@ -597,7 +645,9 @@ pub fn permission_key(permission: NowBrowserPermission) -> Option<&'static str> 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SitePrefsStore {
     zoom: BTreeMap<String, u16>,
+    zoom_last_used: BTreeMap<String, u64>,
     permissions: BTreeMap<String, BTreeMap<String, SitePermissionDecision>>,
+    permissions_last_used: BTreeMap<String, u64>,
 }
 
 impl SitePrefsStore {
@@ -606,10 +656,7 @@ impl SitePrefsStore {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(root) = serde_json::from_slice::<Value>(&bytes) else {
+        let Some(root) = read_json_or_quarantine(path) else {
             return Self::default();
         };
         let mut store = Self::default();
@@ -624,6 +671,16 @@ impl SitePrefsStore {
                 let clamped = percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
                 if clamped != DEFAULT_ZOOM_PERCENT {
                     store.zoom.insert(origin, clamped);
+                }
+            }
+        }
+        if let Some(map) = root.get("zoom_last_used").and_then(Value::as_object) {
+            for (raw_origin, val) in map {
+                if let Some(origin) = canonical_origin(raw_origin)
+                    && store.zoom.contains_key(&origin)
+                    && let Some(ts) = val.as_u64()
+                {
+                    store.zoom_last_used.insert(origin, ts);
                 }
             }
         }
@@ -646,6 +703,16 @@ impl SitePrefsStore {
                 }
             }
         }
+        if let Some(map) = root.get("permissions_last_used").and_then(Value::as_object) {
+            for (raw_origin, val) in map {
+                if let Some(origin) = canonical_origin(raw_origin)
+                    && store.permissions.contains_key(&origin)
+                    && let Some(ts) = val.as_u64()
+                {
+                    store.permissions_last_used.insert(origin, ts);
+                }
+            }
+        }
         store
     }
 
@@ -653,6 +720,12 @@ impl SitePrefsStore {
         let mut zoom_obj = serde_json::Map::new();
         for (origin, &percent) in &self.zoom {
             zoom_obj.insert(origin.clone(), json!(percent));
+        }
+        let mut zoom_used_obj = serde_json::Map::new();
+        for (origin, &ts) in &self.zoom_last_used {
+            if self.zoom.contains_key(origin) {
+                zoom_used_obj.insert(origin.clone(), json!(ts));
+            }
         }
         let mut perms_obj = serde_json::Map::new();
         for (origin, perms) in &self.permissions {
@@ -662,14 +735,29 @@ impl SitePrefsStore {
             }
             perms_obj.insert(origin.clone(), Value::Object(inner));
         }
+        let mut perms_used_obj = serde_json::Map::new();
+        for (origin, &ts) in &self.permissions_last_used {
+            if self.permissions.contains_key(origin) {
+                perms_used_obj.insert(origin.clone(), json!(ts));
+            }
+        }
         write_json_atomic(
             path,
             &json!({
                 "version": 1,
                 "zoom": Value::Object(zoom_obj),
+                "zoom_last_used": Value::Object(zoom_used_obj),
                 "permissions": Value::Object(perms_obj),
+                "permissions_last_used": Value::Object(perms_used_obj),
             }),
         )
+    }
+
+    /// Returns whether any saved origin has explicitly allowed `permission_name` (e.g. `"location"`).
+    pub fn has_allowed_permission(&self, permission_name: &str) -> bool {
+        self.permissions
+            .values()
+            .any(|perms| perms.get(permission_name) == Some(&SitePermissionDecision::Allow))
     }
 
     /// Returns the remembered non-100% zoom percentage for `url`'s origin, if any.
@@ -680,20 +768,27 @@ impl SitePrefsStore {
 
     /// Records `percent` for `url`'s origin (`0` or `100` removes the override). Returns `true` if stored state changed.
     pub fn set_zoom_for_url(&mut self, url: &str, percent: u16) -> bool {
+        self.set_zoom_for_url_at(url, percent, now_unix_secs())
+    }
+
+    fn set_zoom_for_url_at(&mut self, url: &str, percent: u16, timestamp: u64) -> bool {
         let Some(origin) = canonical_origin(url) else {
             return false;
         };
         if percent == 0 || percent == DEFAULT_ZOOM_PERCENT {
+            self.zoom_last_used.remove(&origin);
             return self.zoom.remove(&origin).is_some();
         }
         let clamped = percent.clamp(MIN_ZOOM_PERCENT, MAX_ZOOM_PERCENT);
         if self.zoom.get(&origin) == Some(&clamped) {
+            self.zoom_last_used.insert(origin, timestamp);
             return false;
         }
         if !self.zoom.contains_key(&origin) && self.zoom.len() >= MAX_SITE_PREF_ORIGINS {
-            let _ = self.zoom.pop_first();
+            evict_lru(&mut self.zoom, &mut self.zoom_last_used);
         }
-        self.zoom.insert(origin, clamped);
+        self.zoom.insert(origin.clone(), clamped);
+        self.zoom_last_used.insert(origin, timestamp);
         true
     }
 
@@ -730,6 +825,16 @@ impl SitePrefsStore {
         permissions: &[NowBrowserPermissionRequest],
         decision: SitePermissionDecision,
     ) -> bool {
+        self.record_permissions_at(origin, permissions, decision, now_unix_secs())
+    }
+
+    fn record_permissions_at(
+        &mut self,
+        origin: &str,
+        permissions: &[NowBrowserPermissionRequest],
+        decision: SitePermissionDecision,
+        timestamp: u64,
+    ) -> bool {
         let Some(origin) = canonical_origin(origin) else {
             return false;
         };
@@ -741,8 +846,9 @@ impl SitePrefsStore {
             return false;
         }
         if !self.permissions.contains_key(&origin) && self.permissions.len() >= MAX_SITE_PREF_ORIGINS {
-            let _ = self.permissions.pop_first();
+            evict_lru(&mut self.permissions, &mut self.permissions_last_used);
         }
+        self.permissions_last_used.insert(origin.clone(), timestamp);
         let entry = self.permissions.entry(origin).or_default();
         let mut changed = false;
         for key in keys {
@@ -755,12 +861,25 @@ impl SitePrefsStore {
 
     pub fn clear(&mut self) {
         self.zoom.clear();
+        self.zoom_last_used.clear();
         self.permissions.clear();
+        self.permissions_last_used.clear();
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.zoom.is_empty() && self.permissions.is_empty()
+    }
+}
+
+fn evict_lru<V>(map: &mut BTreeMap<String, V>, last_used: &mut BTreeMap<String, u64>) {
+    let victim = map
+        .keys()
+        .min_by_key(|origin| (last_used.get(*origin).copied().unwrap_or(0), (*origin).as_str()))
+        .cloned();
+    if let Some(origin) = victim {
+        map.remove(&origin);
+        last_used.remove(&origin);
     }
 }
 
@@ -976,22 +1095,50 @@ mod tests {
                 SavedTab {
                     url: "https://one.example/".to_owned(),
                     title: "One".to_owned(),
+                    pinned: true,
+                    muted: false,
                 },
                 SavedTab {
                     url: "about:blank".to_owned(),
                     title: String::new(),
+                    pinned: false,
+                    muted: false,
                 },
                 SavedTab {
                     url: "https://two.example/".to_owned(),
                     title: "Two".to_owned(),
+                    pinned: false,
+                    muted: true,
                 },
             ],
             active_index: 5,
+            closed_tabs: vec!["https://closed.example/".to_owned(), "about:blank".to_owned()],
         };
         session.save(&path).unwrap();
         let loaded = SessionStore::load(&path);
         assert_eq!(loaded.tabs.len(), 2);
+        assert!(loaded.tabs[0].pinned);
+        assert!(!loaded.tabs[0].muted);
+        assert!(!loaded.tabs[1].pinned);
+        assert!(loaded.tabs[1].muted);
         assert_eq!(loaded.active_index, 1);
+        assert_eq!(loaded.closed_tabs, vec!["https://closed.example/"]);
+    }
+
+    #[test]
+    fn site_prefs_evicts_least_recently_used_origin() {
+        let mut store = SitePrefsStore::default();
+        // Insert an alphabetically-early origin with a NEWER timestamp than the others.
+        assert!(store.set_zoom_for_url_at("https://aaa.example/", 125, 10_000));
+        for idx in 1..MAX_SITE_PREF_ORIGINS {
+            let url = format!("https://z-{idx:04}.example/");
+            assert!(store.set_zoom_for_url_at(&url, 110, idx as u64));
+        }
+        // Adding one more origin must evict `z-0001` (timestamp 1), NOT `aaa.example` (timestamp 10_000).
+        assert!(store.set_zoom_for_url_at("https://newest.example/", 150, 20_000));
+        assert_eq!(store.zoom_for_url("https://aaa.example/"), Some(125));
+        assert_eq!(store.zoom_for_url("https://z-0001.example/"), None);
+        assert_eq!(store.zoom_for_url("https://newest.example/"), Some(150));
     }
 
     #[test]
@@ -1106,8 +1253,11 @@ mod tests {
             tabs: vec![SavedTab {
                 url: "https://example.com/".to_owned(),
                 title: "Example".to_owned(),
+                pinned: false,
+                muted: false,
             }],
             active_index: 0,
+            closed_tabs: Vec::new(),
         }
         .save(&SessionStore::path(dir.path()))
         .unwrap();
