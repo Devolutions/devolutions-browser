@@ -81,7 +81,7 @@ fn bundle_mac(output: &std::path::Path, target: &std::path::Path) -> anyhow::Res
         "com.devolutions.browser.server",
         "Devolutions Browser Server",
         "English",
-        env!("CARGO_PKG_VERSION").parse()?,
+        env!("DEVOLUTIONS_BROWSER_BUILD_VERSION").parse()?,
     );
     let path = cef::build_util::mac::bundle(output, target, SERVER, HELPER, None, info)?;
     let status = Command::new("plutil")

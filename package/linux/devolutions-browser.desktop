@@ -1,7 +1,18 @@
 [Desktop Entry]
+Version=1.0
 Type=Application
 Name=Devolutions Browser
+GenericName=Web Browser
+Comment=Isolated desktop browser powered by Chromium over RDP
 Exec=devolutions-browser
 Icon=devolutions-browser
 Categories=Network;WebBrowser;
+Keywords=browser;web;internet;rdp;isolated;devolutions;
 Terminal=false
+StartupNotify=true
+StartupWMClass=devolutions-browser
+Actions=new-guest-window;
+
+[Desktop Action new-guest-window]
+Name=New Guest Window
+Exec=devolutions-browser --guest

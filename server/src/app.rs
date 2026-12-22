@@ -63,6 +63,7 @@ pub(crate) unsafe fn take_env_password() {
 #[derive(Parser)]
 #[command(
     about = "A native CEF browser served over RDP",
+    version = env!("DEVOLUTIONS_BROWSER_BUILD_VERSION"),
     after_help = "Each option can also come from the environment variable shown with it; a command-line option takes                   precedence. Flags read 1/0, true/false, yes/no or on/off, and lists are comma-separated.                   IRONRDP_BROWSER_PASSWORD sets the logon password in place of --password-file."
 )]
 struct Args {

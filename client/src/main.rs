@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 //! Devolutions Browser: a desktop browser window whose pages run in an IronRDP browser server.
 //!
 //! By default the window opens a profile on this machine: it joins the server already using the profile, or starts
@@ -28,8 +30,13 @@ use anyhow::Context as _;
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser};
 
+const VERSION: &str = env!("DEVOLUTIONS_BROWSER_BUILD_VERSION");
+
 #[derive(Parser)]
-#[command(about = "Devolutions Browser: a browser window for pages that run in an IronRDP browser server")]
+#[command(
+    about = "Devolutions Browser: a browser window for pages that run in an IronRDP browser server",
+    version = VERSION
+)]
 struct Args {
     /// The local profile to open: its bookmarks, history, settings, saved tabs, site permissions and zoom persist
     /// across runs, including when connected to a remote `--connect` server (unless `--guest` is set).
@@ -336,5 +343,14 @@ mod tests {
         .expect("--connect with default profile should parse");
         assert_eq!(default_remote.profile, "Default");
         assert!(!default_remote.guest);
+    }
+
+    #[test]
+    fn version_flag_reports_build_version() {
+        let error = Args::try_parse_from(["devolutions-browser", "--version"])
+            .err()
+            .expect("--version should exit with DisplayVersion");
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert!(error.to_string().contains(VERSION));
     }
 }

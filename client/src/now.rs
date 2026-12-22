@@ -327,10 +327,13 @@ impl DvcProcessor for Processor {
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         *self.channel.lock().expect("channel lock poisoned") = Some(channel_id);
         self.buffer.clear();
-        let capset = NowBrowserCapsetMsg::new(concat!("Devolutions Browser ", env!("CARGO_PKG_VERSION")))
-            .with_tab_caps(self.tab_caps)
-            .with_prompt_caps(self.prompt_caps)
-            .with_download_caps(self.download_caps);
+        let capset = NowBrowserCapsetMsg::new(concat!(
+            "Devolutions Browser ",
+            env!("DEVOLUTIONS_BROWSER_BUILD_VERSION")
+        ))
+        .with_tab_caps(self.tab_caps)
+        .with_prompt_caps(self.prompt_caps)
+        .with_download_caps(self.download_caps);
         self.asked = Some(capset.clone());
         tracing::debug!(channel_id, "Browser channel opened");
         encode(&NowBrowserMessage::Capset(capset))

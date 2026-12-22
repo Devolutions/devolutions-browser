@@ -1,0 +1,12 @@
+# Allow Chromium/CEF's unprivileged user-namespace sandbox under Ubuntu 24.04+
+# AppArmor restrictions (kernel.apparmor_restrict_unprivileged_userns=1).
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile devolutions-browser /opt/devolutions-browser/devolutions-browser-server{,-helper} flags=(unconfined) {
+  userns,
+
+  # Site-specific additions and overrides. See local/README for details.
+  include if exists <local/devolutions-browser>
+}

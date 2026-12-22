@@ -3,12 +3,19 @@
            UpgradeCode="A8FFFBC4-1431-4B86-AE2C-9C3BD829D18A" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer version of Devolutions Browser is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon.ico" SourceFile="$(sys.SOURCEFILEDIR)..\client\assets\icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Devolutions/devolutions-browser" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Devolutions/devolutions-browser/issues" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Devolutions Browser">
         <Files Directory="INSTALLFOLDER" Include="$(var.Payload)\**" />
         <Component Id="StartMenuShortcut">
           <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="Devolutions Browser"
-                    Target="[INSTALLFOLDER]devolutions-browser.exe" WorkingDirectory="INSTALLFOLDER" />
+                    Description="Isolated desktop browser"
+                    Target="[INSTALLFOLDER]devolutions-browser.exe" WorkingDirectory="INSTALLFOLDER">
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="com.devolutions.browser" />
+          </Shortcut>
           <RegistryValue Root="HKLM" Key="Software\Devolutions\Browser" Name="Installed"
                          Value="1" Type="integer" KeyPath="yes" />
         </Component>

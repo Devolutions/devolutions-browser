@@ -6,43 +6,66 @@ image=$2
 version=$3
 arch=$4
 sign=$5
+repo=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 app="$payload/Devolutions Browser.app"
 server="$app/Contents/Helpers/devolutions-browser-server.app"
 cef_name='Chromium Embedded Framework'
 framework="$server/Contents/Frameworks/$cef_name.framework"
 
+if [[ ! -f "$app/Contents/Resources/AppIcon.icns" ]]; then
+    cp "$repo/client/assets/icon.icns" "$app/Contents/Resources/AppIcon.icns"
+fi
+
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleDisplayName</key><string>Devolutions Browser</string>
   <key>CFBundleExecutable</key><string>devolutions-browser</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleIdentifier</key><string>com.devolutions.browser</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Devolutions Browser</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$version</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
+  <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSHumanReadableCopyright</key><string>Copyright © Devolutions Inc.</string>
+  <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$version" "$server/Contents/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$server/Contents/Info.plist"
+for helper in "$server"/Contents/Frameworks/*.app; do
+    plutil -replace CFBundleShortVersionString -string "$version" "$helper/Contents/Info.plist"
+    plutil -replace CFBundleVersion -string "$version" "$helper/Contents/Info.plist"
+done
 mach_arch=$arch
 [[ $arch != x64 ]] || mach_arch=x86_64
 lipo "$app/Contents/MacOS/devolutions-browser" -verify_arch "$mach_arch"
+lipo "$app/Contents/Frameworks/librustolonia_host.dylib" -verify_arch "$mach_arch"
 lipo "$server/Contents/MacOS/devolutions-browser-server" -verify_arch "$mach_arch"
+for helper_bin in "$server"/Contents/Frameworks/*.app/Contents/MacOS/*; do
+    lipo "$helper_bin" -verify_arch "$mach_arch"
+done
 
 # cef-distro supplies a flat framework. Developer ID signing needs the standard versioned layout.
 if [[ ! -d "$framework/Versions" ]]; then
+    rm -rf "$framework/_CodeSignature"
     mkdir -p "$framework/Versions/A"
     ln -s A "$framework/Versions/Current"
     for entry in "$framework"/*; do
         name=${entry##*/}
-        [[ $name != Versions && $name != _CodeSignature ]] || continue
+        [[ $name != Versions ]] || continue
         mv "$entry" "$framework/Versions/A/"
         ln -s "Versions/Current/$name" "$entry"
     done
 fi
+lipo "$framework/Versions/A/$cef_name" -verify_arch "$mach_arch"
 
 identity=-
 sign_options=()
@@ -80,8 +103,8 @@ sign_code --entitlements "$entitlements" "$server"
 sign_code "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
-ln -s /Applications "$payload/Applications"
-hdiutil create -volname 'Devolutions Browser' -srcfolder "$payload" -format UDZO "$image"
+ln -sfn /Applications "$payload/Applications"
+hdiutil create -ov -volname 'Devolutions Browser' -srcfolder "$payload" -format ULFO "$image"
 hdiutil verify "$image"
 if [[ $sign == true ]]; then
     codesign --force --keychain "$keychain" --timestamp --sign "$identity" "$image"

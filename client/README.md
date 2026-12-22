@@ -119,5 +119,5 @@ cargo run --manifest-path client/Cargo.toml -- --server-bin server/artifacts/bun
 
 `assets/icon.svg` is the circular Devolutions Browser spiral application icon. `assets/logo.svg` includes the
 outlined wordmark, and `assets/logo-dark.svg` is the variant for dark backgrounds. `assets/icon.ico` holds 16 to
-256 pixel renderings of `icon.svg`; the build embeds it in the Windows executable, and the window loads it from
-the data directory.
+256 pixel renderings of `icon.svg` (embedded in the Windows executable and loaded by the window from the data
+directory), and `assets/icon.icns` holds the 16 to 1024 pixel icon set for the macOS application bundle.

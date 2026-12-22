@@ -299,6 +299,14 @@ fn spawn_server(
         // the system picks; NLA with the generated password still keeps other local users out.
         command.arg("--bind-addr=127.0.0.1:0");
     }
+    // The bundled Windows server uses CEF's console bootstrap (`bootstrapc.exe`); hide its console window when the
+    // desktop client spawns it in the background.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let child = command
         .spawn()
         .with_context(|| format!("failed to start {}", server_bin.display()))?;
