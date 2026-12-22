@@ -476,12 +476,12 @@ impl PromptChannel {
 
 /// The state message of `download`.
 fn download_message(download: &Listed) -> NowBrowserDownloadStateMsg {
-    let mut message = NowBrowserDownloadStateMsg::new(
-        download.id,
-        download.name.as_str(),
-        // UNTESTED: the browser does not keep where a download comes from, so the client cannot name the site.
-        NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, ""),
-    );
+    let origin = if download.origin.is_empty() {
+        NowBrowserOrigin::new(NowBrowserOrigin::OPAQUE, "")
+    } else {
+        NowBrowserOrigin::new(download.origin.as_str(), display_origin(&download.origin))
+    };
+    let mut message = NowBrowserDownloadStateMsg::new(download.id, download.name.as_str(), origin);
     message.state = match download.progress {
         Progress::Waiting => NowBrowserDownloadState::WAITING,
         Progress::Running => NowBrowserDownloadState::IN_PROGRESS,
@@ -1349,10 +1349,24 @@ mod tests {
         Listed {
             id,
             name: format!("file-{id}.bin"),
+            origin: String::new(),
             progress,
             received,
             total: Some(100),
         }
+    }
+
+    #[test]
+    fn download_message_carries_origin_when_known() {
+        let mut item = listed(9, Progress::Complete, 100);
+        item.origin = "https://downloads.example.com".to_owned();
+        let message = download_message(&item);
+        assert_eq!(message.origin.serialized, "https://downloads.example.com");
+        assert_eq!(message.origin.display, "downloads.example.com");
+
+        let opaque = download_message(&listed(10, Progress::Running, 50));
+        assert_eq!(opaque.origin.serialized, NowBrowserOrigin::OPAQUE);
+        assert_eq!(opaque.origin.display, "");
     }
 
     // oracle: NOW-BROWSER capability negotiation: the reply holds the intersection, so status text, find, history and

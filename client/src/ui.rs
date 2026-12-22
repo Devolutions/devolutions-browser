@@ -29,23 +29,25 @@ use rustolonia::{
 use smallvec::SmallVec;
 
 use crate::chrome::{
-    Chrome, ChromeAction, KeyOutcome, Mode, PointerResult, ShellState, TabMenu, chrome_key_from_input,
+    Chrome, ChromeAction, KeyOutcome, Mode, PointerResult, ShellState, TabMenu, TabSnapshot, chrome_key_from_input,
 };
 use crate::keymap;
 use crate::launch::{Host, Layout};
 use crate::now;
 use crate::omnibox;
-use crate::overlays::{BOOKMARKS_BAR_HEIGHT, MenuCommand, OverlayEvent, Overlays, PanelKind, ProfileRowInfo};
+use crate::overlays::{
+    BOOKMARKS_BAR_HEIGHT, MenuCommand, OverlayEvent, Overlays, PanelKind, ProfileRowInfo, SettingsScope,
+};
 use crate::panels::{
     BROWSER_FULLSCREEN_HINT, Corner, DownloadPanelAction, DownloadsPanel, FindBar, FindEvent, FullscreenHint,
     HistoryMenu, StatusBubble, history_entries,
 };
 use crate::prompts::{self, Card, Choice, PermissionPersistence, Pick, Prompts, Typed};
-use crate::session::{self, Event, Pointer};
+use crate::session::{self, DriveAccess, Event, Pointer};
 use crate::settings::{Settings, StartupBehavior, ThemeMode, WindowBounds};
 use crate::storage::{
-    BookmarksStore, ClearScope, DownloadsStore, HistoryStore, SessionStore, SitePermissionDecision, SitePrefsStore,
-    canonical_origin, clear_profile_data,
+    BookmarksStore, ClearScope, DownloadsStore, HistoryStore, SavedTab, SessionStore, SitePermissionDecision,
+    SitePrefsStore, canonical_origin, clear_profile_data,
 };
 use devolutions_browser_chrome::Theme;
 
@@ -62,9 +64,9 @@ const CHROME_FRAME: Duration = Duration::from_millis(33);
 /// How long the note that a page went fullscreen shows, as Chrome shows it.
 const FULLSCREEN_HINT: Duration = Duration::from_secs(4);
 /// Maximum time to pause overwriting `session.json` while startup/restored tabs are opening on the server.
-const STARTUP_SETTLE: Duration = Duration::from_secs(3);
-/// Window during which a stale `100%` zoom echo after an automatic per-origin `SET_ZOOM` is ignored.
-const AUTO_ZOOM_SETTLE: Duration = Duration::from_secs(2);
+const STARTUP_SETTLE: Duration = Duration::from_secs(15);
+/// Window during which a stale zoom echo after an automatic per-origin `SET_ZOOM` is ignored.
+const AUTO_ZOOM_SETTLE: Duration = Duration::from_secs(5);
 
 /// Space reserved at the top-right of the tab strip on Windows for the 4 drawn caption buttons
 /// (Fullscreen, Minimize, Maximize, Close) in DIPs.
@@ -103,6 +105,8 @@ enum Message {
 pub struct Options {
     /// Share the device's location with the session.
     pub share_location: bool,
+    /// Which local drives to redirect (all drives for local profiles, restricted `DL` sink only for `--connect`).
+    pub drive_access: DriveAccess,
     /// Offer to draw the chrome in the window.
     pub client_chrome: bool,
     /// Offer to show the questions pages ask in the window.
@@ -135,22 +139,48 @@ enum StartupMode {
     Remote,
 }
 
+/// One tab to restore on startup, including its pinned and muted flags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RestoredTab {
+    url: String,
+    pinned: bool,
+    muted: bool,
+}
+
+impl RestoredTab {
+    fn plain(url: String) -> Self {
+        Self {
+            url,
+            pinned: false,
+            muted: false,
+        }
+    }
+}
+
 /// Startup tab restoration/homepage plan and settling guard to avoid clobbering `session.json` before tabs open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupPlan {
     None,
-    /// Local newly spawned server already opened tab 0 via `--url`; open remaining tabs once chrome attaches.
-    LocalAdditionalTabs(Vec<String>),
+    /// Local newly spawned server already opened tab 0 via `--url`; open remaining tabs and apply tab metadata.
+    LocalRestore {
+        tabs: Vec<RestoredTab>,
+        active_index: usize,
+    },
     /// External/ephemeral server (`--connect`): if it starts on a single blank tab, navigate it and open the rest.
     RemoteInitialTabs {
-        first: String,
-        rest: Vec<String>,
+        tabs: Vec<RestoredTab>,
+        active_index: usize,
     },
-    /// Waiting for requested startup tabs to appear so `session.json` is not truncated to an intermediate state.
+    /// Waiting for requested startup tabs to appear so `session.json` is not truncated to an intermediate state,
+    /// then restoring pinned/muted flags and the previously active tab.
     Settling {
-        expected_tabs: usize,
+        tabs: Vec<RestoredTab>,
+        active_index: usize,
         until: Instant,
     },
+    /// Pauses overwriting `session.json` (e.g. when a remote container booted with a non-blank landing page or
+    /// timed out while restoring) until the user explicitly navigates or changes tabs.
+    AwaitingUserActivity,
 }
 
 impl StartupPlan {
@@ -163,7 +193,8 @@ impl StartupPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TabZoomState {
     origin: String,
-    pending_auto: Option<(u16, Instant)>,
+    /// `(target_zoom, previous_zoom, deadline)` while an automatic per-origin `SET_ZOOM` is in flight.
+    pending_auto: Option<(u16, u16, Instant)>,
     last_zoom: u16,
 }
 
@@ -200,6 +231,8 @@ struct WindowChrome {
     last_recorded: BTreeMap<u32, (String, String)>,
     /// Last seen origin and zoom percentage per tab, for per-origin zoom restore and saving.
     tab_zoom: BTreeMap<u32, TabZoomState>,
+    /// Last seen wire state per download ID in the current session, preventing duplicate history records on reconnect.
+    seen_downloads: BTreeMap<u32, now_browser_pdu::NowBrowserDownloadState>,
     /// Original typed address text saved before cycling omnibox suggestions with Up/Down.
     omnibox_typed: Option<String>,
     overlays: Overlays,
@@ -450,6 +483,7 @@ impl State {
     fn build_devices(&self) -> session::Devices {
         let options = self.options.unwrap_or(Options {
             share_location: false,
+            drive_access: DriveAccess::AllDrives,
             client_chrome: true,
             client_prompts: true,
         });
@@ -473,6 +507,7 @@ impl State {
             #[cfg(not(windows))]
             keyboard_layout: None,
             location: options.share_location,
+            drive_access: options.drive_access,
             chrome,
             window: self.window_handle,
         }
@@ -702,46 +737,55 @@ impl State {
         };
         let ordered = window.chrome.ordered_tabs();
         let mut history_dirty = false;
-        for (id, url, title, _) in &ordered {
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+        for tab in &ordered {
+            if !(tab.url.starts_with("http://") || tab.url.starts_with("https://")) {
                 continue;
             }
-            let changed = match window.last_recorded.get(id) {
-                Some((prev_url, prev_title)) if prev_url == url => {
-                    !title.is_empty() && title != url && prev_title != title
+            let changed = match window.last_recorded.get(&tab.id) {
+                Some((prev_url, prev_title)) if prev_url == &tab.url => {
+                    !tab.title.is_empty() && tab.title != tab.url && prev_title != &tab.title
                 }
                 _ => true,
             };
             if changed {
-                if window.history_store.record(url, title) {
+                if window.history_store.record(&tab.url, &tab.title) {
                     history_dirty = true;
                 }
-                window.last_recorded.insert(*id, (url.clone(), title.clone()));
+                window
+                    .last_recorded
+                    .insert(tab.id, (tab.url.clone(), tab.title.clone()));
             }
         }
         if history_dirty && let Err(error) = window.history_store.save(&HistoryStore::path(dir)) {
             tracing::warn!(%error, "Failed to save browsing history");
         }
-        // Do not overwrite `session.json` until initial startup/restored tabs have had a chance to open.
+        // Do not overwrite `session.json` until initial startup/restored tabs settle or the user interacts.
         if window.startup_plan.is_active() {
             return;
         }
-        let tabs: Vec<crate::storage::SavedTab> = ordered
+        let tabs: Vec<SavedTab> = ordered
             .iter()
-            .filter(|(_, url, _, _)| !is_blank_url(url))
-            .map(|(_, url, title, _)| crate::storage::SavedTab {
-                url: url.clone(),
-                title: title.clone(),
+            .filter(|tab| !is_blank_url(&tab.url))
+            .map(|tab| SavedTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                muted: tab.muted,
             })
             .collect();
         let active_index = ordered
             .iter()
-            .filter(|(_, url, _, _)| !is_blank_url(url))
-            .position(|(_, _, _, active)| *active)
+            .filter(|tab| !is_blank_url(&tab.url))
+            .position(|tab| tab.active)
             .unwrap_or(0);
-        if window.session_store.tabs != tabs || window.session_store.active_index != active_index {
+        let closed_tabs = window.chrome.closed_tabs().to_vec();
+        if window.session_store.tabs != tabs
+            || window.session_store.active_index != active_index
+            || window.session_store.closed_tabs != closed_tabs
+        {
             window.session_store.tabs = tabs;
             window.session_store.active_index = active_index;
+            window.session_store.closed_tabs = closed_tabs;
             if let Err(error) = window.session_store.save(&SessionStore::path(dir)) {
                 tracing::warn!(%error, "Failed to save session");
             }
@@ -765,6 +809,13 @@ impl State {
                     Some(NowBrowserTabCommandMsg::new(tab_id, Command::NAVIGATE).with_text(url))
                 }
                 StartupAction::NewTab(url) => window.chrome.new_tab_command(Some(url)),
+                StartupAction::SetPinned { tab_id, pinned } => {
+                    Some(NowBrowserTabCommandMsg::new(tab_id, Command::SET_PINNED).with_value(u32::from(pinned)))
+                }
+                StartupAction::SetMuted { tab_id, muted } => {
+                    Some(NowBrowserTabCommandMsg::new(tab_id, Command::SET_MUTED).with_value(u32::from(muted)))
+                }
+                StartupAction::Activate { tab_id } => Some(NowBrowserTabCommandMsg::new(tab_id, Command::ACTIVATE)),
             })
             .collect();
         self.send_commands(commands);
@@ -897,13 +948,17 @@ impl State {
                         } else {
                             window.chrome.open_url_command(resolved)
                         };
-                        self.send_commands(cmd.into_iter().collect());
+                        let commands: Vec<_> = cmd.into_iter().collect();
+                        note_user_tab_activity(&mut window.startup_plan, &commands);
+                        self.send_commands(commands);
                     }
                 }
                 ChromeAction::GoHome => {
                     let home = window.settings.effective_homepage().to_owned();
                     if let Some(url) = omnibox::resolve_input(&home, &window.settings) {
-                        self.send_commands(window.chrome.open_url_command(url).into_iter().collect());
+                        let commands: Vec<_> = window.chrome.open_url_command(url).into_iter().collect();
+                        note_user_tab_activity(&mut window.startup_plan, &commands);
+                        self.send_commands(commands);
                     }
                 }
                 ChromeAction::ToggleBookmark => {
@@ -955,14 +1010,22 @@ impl State {
                         window.overlays.omnibox.hide()?;
                         window.chrome.blur();
                         window.overlays.set_active_panel(PanelKind::Settings)?;
+                        let scope = if window.profile.is_remote() {
+                            SettingsScope::RemoteServer
+                        } else {
+                            SettingsScope::LocalServer
+                        };
                         let note = if window.profile.guest {
                             "Guest session settings are temporary and not written to disk."
                         } else if window.profile.is_remote() {
-                            "Saved locally in this profile. Proxy, device and idle timeout only apply to local servers."
+                            "Saved locally in this profile. Server-side proxy, device, and timeout options are managed by the remote container."
                         } else {
                             ""
                         };
-                        window.overlays.settings.open(&window.settings, self.page_top(), note)?;
+                        window
+                            .overlays
+                            .settings
+                            .open(&window.settings, scope, self.page_top(), note)?;
                     }
                     self.sync_new_tab(window)?;
                 }
@@ -1033,8 +1096,11 @@ impl State {
                     self.toggle_browser_fullscreen(surface, window)?;
                 }
                 ChromeAction::NewWindow => {
-                    let target = (!window.profile.guest && !window.profile.is_remote())
-                        .then_some(window.profile.profile_name.as_str());
+                    if window.profile.is_remote() {
+                        tracing::info!("New local window is disabled during --connect remote sessions");
+                        continue;
+                    }
+                    let target = (!window.profile.guest).then_some(window.profile.profile_name.as_str());
                     if let Err(error) = window.profile.layout.spawn_window(
                         target,
                         window.profile.guest,
@@ -1044,6 +1110,10 @@ impl State {
                     }
                 }
                 ChromeAction::NewGuestWindow => {
+                    if window.profile.is_remote() {
+                        tracing::info!("New local guest window is disabled during --connect remote sessions");
+                        continue;
+                    }
                     if let Err(error) =
                         window
                             .profile
@@ -1151,7 +1221,9 @@ impl State {
                 } else {
                     window.chrome.open_url_command(url)
                 };
-                self.send_commands(cmd.into_iter().collect());
+                let commands: Vec<_> = cmd.into_iter().collect();
+                note_user_tab_activity(&mut window.startup_plan, &commands);
+                self.send_commands(commands);
                 self.sync_new_tab(window)?;
                 surface.focus()?;
             }
@@ -1161,7 +1233,9 @@ impl State {
                     window.omnibox_typed = None;
                     window.overlays.close_panel()?;
                     window.chrome.blur();
-                    self.send_commands(window.chrome.open_url_command(resolved).into_iter().collect());
+                    let commands: Vec<_> = window.chrome.open_url_command(resolved).into_iter().collect();
+                    note_user_tab_activity(&mut window.startup_plan, &commands);
+                    self.send_commands(commands);
                     self.sync_new_tab(window)?;
                     surface.focus()?;
                 }
@@ -1313,6 +1387,8 @@ impl State {
                             if options.session {
                                 window.session_store.tabs.clear();
                                 window.session_store.active_index = 0;
+                                window.session_store.closed_tabs.clear();
+                                window.chrome.set_closed_tabs(Vec::new());
                                 window.startup_plan = StartupPlan::None;
                             }
                             if options.site_prefs {
@@ -1333,6 +1409,8 @@ impl State {
                     if options.session {
                         window.session_store.tabs.clear();
                         window.session_store.active_index = 0;
+                        window.session_store.closed_tabs.clear();
+                        window.chrome.set_closed_tabs(Vec::new());
                         window.startup_plan = StartupPlan::None;
                     }
                     if options.site_prefs {
@@ -1351,30 +1429,46 @@ impl State {
                 window.overlays.clear_data.set_status(&report_text)?;
             }
             OverlayEvent::OpenProfile(name) => {
-                match window
-                    .profile
-                    .layout
-                    .spawn_window(Some(&name), false, window.profile.server_bin.as_deref())
-                {
-                    Ok(()) => {
-                        window.overlays.close_panel()?;
-                        surface.focus()?;
-                    }
-                    Err(error) => window
-                        .overlays
-                        .profiles
-                        .refresh(&self.profile_rows(window), &format!("{error}"))?,
-                }
-            }
-            OverlayEvent::CreateProfile(name) => {
-                let note = match window.profile.layout.create_profile(&name).and_then(|_| {
-                    window
+                if window.profile.is_remote() {
+                    window.overlays.profiles.refresh(
+                        &self.profile_rows(window),
+                        "Start Devolutions Browser with --connect and --profile to open another profile remotely.",
+                    )?;
+                } else {
+                    match window
                         .profile
                         .layout
                         .spawn_window(Some(&name), false, window.profile.server_bin.as_deref())
-                }) {
-                    Ok(()) => format!("Created and opened profile \"{name}\"."),
-                    Err(error) => format!("{error}"),
+                    {
+                        Ok(()) => {
+                            window.overlays.close_panel()?;
+                            surface.focus()?;
+                        }
+                        Err(error) => window
+                            .overlays
+                            .profiles
+                            .refresh(&self.profile_rows(window), &format!("{error}"))?,
+                    }
+                }
+            }
+            OverlayEvent::CreateProfile(name) => {
+                let note = if window.profile.is_remote() {
+                    match window.profile.layout.create_profile(&name) {
+                        Ok(_) => format!(
+                            "Created profile \"{name}\". Relaunch with --connect and --profile \"{name}\" to use it."
+                        ),
+                        Err(error) => format!("{error}"),
+                    }
+                } else {
+                    match window.profile.layout.create_profile(&name).and_then(|_| {
+                        window
+                            .profile
+                            .layout
+                            .spawn_window(Some(&name), false, window.profile.server_bin.as_deref())
+                    }) {
+                        Ok(()) => format!("Created and opened profile \"{name}\"."),
+                        Err(error) => format!("{error}"),
+                    }
                 };
                 let rows = self.profile_rows(window);
                 window.overlays.profiles.refresh(&rows, &note)?;
@@ -1401,7 +1495,9 @@ impl State {
             OverlayEvent::MenuAction(cmd) => match cmd {
                 MenuCommand::NewTab => {
                     let url = window.settings.effective_new_tab_url().map(str::to_owned);
-                    self.send_commands(window.chrome.new_tab_command(url).into_iter().collect());
+                    let commands: Vec<_> = window.chrome.new_tab_command(url).into_iter().collect();
+                    note_user_tab_activity(&mut window.startup_plan, &commands);
+                    self.send_commands(commands);
                 }
                 MenuCommand::NewWindow => {
                     self.handle_chrome_actions(surface, window, vec![ChromeAction::NewWindow])?;
@@ -1855,6 +1951,7 @@ pub fn build(
     if !options.client_chrome {
         chrome.set_mode(Mode::Server);
     }
+    chrome.set_closed_tabs(session_store.closed_tabs.clone());
     chrome.set_caption_inset(caption_inset_for_fullscreen(false));
     chrome.set_shell(ShellState {
         show_home: settings.show_home_button,
@@ -1959,6 +2056,7 @@ pub fn build(
                     if let Some(&chosen) = usize::try_from(entry).ok().and_then(|idx| entries.get(idx)) {
                         tracing::info!(tab = menu.tab, ?chosen, "Picked from a tab's menu");
                         let result = window.chrome.execute_tab_menu(&menu, chosen);
+                        note_user_tab_activity(&mut window.startup_plan, &result.commands);
                         state.send_commands(result.commands);
                         if let Some(surface) = &surface
                             && let Err(error) = state.handle_chrome_actions(surface, window, result.actions)
@@ -2025,7 +2123,9 @@ pub fn build(
                             window.overlays.omnibox.hide()?;
                             window.omnibox_typed = None;
                             window.chrome.blur();
-                            state.send_commands(window.chrome.open_url_command(resolved).into_iter().collect());
+                            let commands: Vec<_> = window.chrome.open_url_command(resolved).into_iter().collect();
+                            note_user_tab_activity(&mut window.startup_plan, &commands);
+                            state.send_commands(commands);
                         }
                     }
                     // Select all
@@ -2069,6 +2169,7 @@ pub fn build(
         joined_existing: false,
         last_recorded: BTreeMap::new(),
         tab_zoom: BTreeMap::new(),
+        seen_downloads: BTreeMap::new(),
         omnibox_typed: None,
         overlays,
         prompts: Prompts::default(),
@@ -2113,6 +2214,7 @@ pub fn build(
             let _ = reconnect_btn.set_visible(false);
             with_chrome(|window| {
                 window.tab_zoom.clear();
+                window.seen_downloads.clear();
                 window.joined_existing = false;
                 if window.profile.profile_dir.is_some() {
                     let mode = if window.profile.is_remote() {
@@ -2233,6 +2335,7 @@ pub fn build(
                                 window.granted = now::Granted::default();
                                 window.status.clear();
                                 window.tab_zoom.clear();
+                                window.seen_downloads.clear();
                                 window.find.close()?;
                                 window.downloads.clear();
                                 window.downloads_panel.close()?;
@@ -2276,6 +2379,7 @@ pub fn build(
                                 }
                             }
                             now::Update::Download(download) => {
+                                let previous_state = window.seen_downloads.insert(download.download_id, download.state);
                                 let outcome = match download.state {
                                     now_browser_pdu::NowBrowserDownloadState::COMPLETE => Some("completed"),
                                     now_browser_pdu::NowBrowserDownloadState::CANCELLED => Some("cancelled"),
@@ -2283,19 +2387,37 @@ pub fn build(
                                     _ => None,
                                 };
                                 if let Some(outcome) = outcome {
-                                    window.downloads_store.record(
-                                        &download.file_name,
-                                        &download.origin.display,
-                                        outcome,
-                                        download.received,
-                                        download.known_total().unwrap_or(download.received),
-                                    );
-                                    if !window.profile.guest
-                                        && let Some(dir) = window.profile.profile_dir.as_deref()
-                                        && let Err(error) =
-                                            window.downloads_store.save(&DownloadsStore::path(dir))
-                                    {
-                                        tracing::warn!(%error, "Failed to save downloads history");
+                                    let total = download.known_total().unwrap_or(download.received);
+                                    let transitioned_to_terminal = previous_state.is_some_and(|prev| {
+                                        !matches!(
+                                            prev,
+                                            now_browser_pdu::NowBrowserDownloadState::COMPLETE
+                                                | now_browser_pdu::NowBrowserDownloadState::CANCELLED
+                                                | now_browser_pdu::NowBrowserDownloadState::FAILED
+                                        )
+                                    });
+                                    let first_seen_and_new = previous_state.is_none()
+                                        && !window.downloads_store.matches_recent(
+                                            &download.file_name,
+                                            outcome,
+                                            download.received,
+                                            total,
+                                        );
+                                    if transitioned_to_terminal || first_seen_and_new {
+                                        window.downloads_store.record(
+                                            &download.file_name,
+                                            &download.origin.display,
+                                            outcome,
+                                            download.received,
+                                            total,
+                                        );
+                                        if !window.profile.guest
+                                            && let Some(dir) = window.profile.profile_dir.as_deref()
+                                            && let Err(error) =
+                                                window.downloads_store.save(&DownloadsStore::path(dir))
+                                        {
+                                            tracing::warn!(%error, "Failed to save downloads history");
+                                        }
                                     }
                                 }
                                 window.downloads.update(*download);
@@ -2305,6 +2427,7 @@ pub fn build(
                                 state.sync_shell(window);
                             }
                             now::Update::DownloadGone(id) => {
+                                window.seen_downloads.remove(&id);
                                 window.downloads.remove(id);
                                 window
                                     .downloads_panel
@@ -2931,7 +3054,9 @@ fn chrome_pointer(
             if window.chrome.tab_count() <= 1 {
                 state.handle_chrome_actions(surface, window, vec![ChromeAction::CloseWindow])?;
             } else {
-                state.send_commands(vec![NowBrowserTabCommandMsg::new(tab_id, Command::CLOSE)]);
+                let commands = vec![NowBrowserTabCommandMsg::new(tab_id, Command::CLOSE)];
+                note_user_tab_activity(&mut window.startup_plan, &commands);
+                state.send_commands(commands);
             }
         }
         return Ok(ChromePointer::Handled);
@@ -3043,6 +3168,7 @@ fn chrome_pointer(
         state.place_pointer(surface)?;
     }
     clear_pending_auto_zoom(&mut window.tab_zoom, &result.commands);
+    note_user_tab_activity(&mut window.startup_plan, &result.commands);
     state.send_commands(result.commands);
     state.handle_chrome_actions(surface, window, result.actions)?;
     if let Some(summary) = window.chrome.take_site_info() {
@@ -3139,6 +3265,7 @@ fn chrome_key_input(
         KeyOutcome::TextInput => {}
         KeyOutcome::Chrome { commands, actions } => {
             clear_pending_auto_zoom(&mut window.tab_zoom, &commands);
+            note_user_tab_activity(&mut window.startup_plan, &commands);
             state.send_commands(commands);
             state.handle_chrome_actions(surface, window, actions)?;
         }
@@ -3263,110 +3390,189 @@ fn is_blank_url(url: &str) -> bool {
 /// Computes the startup/session-restore plan for a newly opened window or reconnection.
 fn plan_startup(settings: &Settings, session: &SessionStore, mode: StartupMode) -> StartupPlan {
     let max_tabs = devolutions_browser_chrome::TAB_SLOTS;
+    let saved_tabs = || -> (Vec<RestoredTab>, usize) {
+        let mut tabs = Vec::new();
+        let mut active_index = 0;
+        for (idx, tab) in session.tabs.iter().enumerate() {
+            if is_blank_url(&tab.url) {
+                continue;
+            }
+            if idx == session.active_index {
+                active_index = tabs.len();
+            }
+            tabs.push(RestoredTab {
+                url: tab.url.clone(),
+                pinned: tab.pinned,
+                muted: tab.muted,
+            });
+            if tabs.len() >= max_tabs {
+                break;
+            }
+        }
+        let active_index = active_index.min(tabs.len().saturating_sub(1));
+        (tabs, active_index)
+    };
     match mode {
         StartupMode::Local => {
             if settings.startup != StartupBehavior::RestoreTabs {
                 return StartupPlan::None;
             }
-            let rest: Vec<String> = session
-                .tabs
-                .iter()
-                .filter(|t| !is_blank_url(&t.url))
-                .skip(1)
-                .take(max_tabs.saturating_sub(1))
-                .map(|t| t.url.clone())
-                .collect();
-            if rest.is_empty() {
+            let (tabs, active_index) = saved_tabs();
+            let needs_restore = tabs.len() > 1 || tabs.first().is_some_and(|t| t.pinned || t.muted);
+            if !needs_restore {
                 StartupPlan::None
             } else {
-                StartupPlan::LocalAdditionalTabs(rest)
+                StartupPlan::LocalRestore { tabs, active_index }
             }
         }
         StartupMode::Remote => {
-            let mut urls: Vec<String> = match settings.startup {
-                StartupBehavior::RestoreTabs => session
-                    .tabs
-                    .iter()
-                    .filter(|t| !is_blank_url(&t.url))
-                    .take(max_tabs)
-                    .map(|t| t.url.clone())
-                    .collect(),
-                StartupBehavior::Homepage => vec![settings.effective_homepage().to_owned()],
-                StartupBehavior::NewTab => Vec::new(),
+            let (mut tabs, active_index) = match settings.startup {
+                StartupBehavior::RestoreTabs => saved_tabs(),
+                StartupBehavior::Homepage => (vec![RestoredTab::plain(settings.effective_homepage().to_owned())], 0),
+                StartupBehavior::NewTab => (Vec::new(), 0),
             };
-            if urls.is_empty()
+            if tabs.is_empty()
                 && let Some(url) = settings.effective_new_tab_url()
             {
-                urls.push(url.to_owned());
+                tabs.push(RestoredTab::plain(url.to_owned()));
             }
-            let mut iter = urls.into_iter();
-            let Some(first) = iter.next() else {
+            if tabs.is_empty() {
                 return StartupPlan::None;
-            };
-            StartupPlan::RemoteInitialTabs {
-                first,
-                rest: iter.collect(),
             }
+            StartupPlan::RemoteInitialTabs { tabs, active_index }
         }
     }
 }
 
-/// Concrete tab navigation/creation actions emitted by [`advance_startup`].
+/// Concrete tab navigation/creation/metadata actions emitted by [`advance_startup`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StartupAction {
     Navigate { tab_id: u32, url: String },
     NewTab(String),
+    SetPinned { tab_id: u32, pinned: bool },
+    SetMuted { tab_id: u32, muted: bool },
+    Activate { tab_id: u32 },
 }
 
-/// Advances `plan` based on the server's currently reported tab list `(id, url, title, active)`.
-fn advance_startup(
-    plan: &mut StartupPlan,
-    ordered_tabs: &[(u32, String, String, bool)],
-    now: Instant,
-) -> Vec<StartupAction> {
+/// Advances `plan` based on the server's currently reported tab snapshots in strip order.
+fn advance_startup(plan: &mut StartupPlan, ordered_tabs: &[TabSnapshot], now: Instant) -> Vec<StartupAction> {
     if ordered_tabs.is_empty() {
         return Vec::new();
     }
     match plan {
-        StartupPlan::None => Vec::new(),
-        StartupPlan::LocalAdditionalTabs(urls) => {
-            let rest = std::mem::take(urls);
-            let expected_tabs = 1 + rest.len();
+        StartupPlan::None | StartupPlan::AwaitingUserActivity => Vec::new(),
+        StartupPlan::LocalRestore { tabs, active_index } => {
+            let restored = std::mem::take(tabs);
+            let active = *active_index;
+            let actions: Vec<StartupAction> = restored
+                .iter()
+                .skip(1)
+                .map(|tab| StartupAction::NewTab(tab.url.clone()))
+                .collect();
             *plan = StartupPlan::Settling {
-                expected_tabs,
+                tabs: restored,
+                active_index: active,
                 until: now + STARTUP_SETTLE,
             };
-            rest.into_iter().map(StartupAction::NewTab).collect()
+            if actions.is_empty() {
+                return advance_startup(plan, ordered_tabs, now);
+            }
+            actions
         }
-        StartupPlan::RemoteInitialTabs { first, rest } => {
+        StartupPlan::RemoteInitialTabs { tabs, active_index } => {
             // Only populate an external server when it starts on a single blank tab; never overwrite live tabs.
-            if ordered_tabs.len() == 1 && is_blank_url(&ordered_tabs[0].1) {
-                let first = std::mem::take(first);
-                let rest = std::mem::take(rest);
-                let expected_tabs = 1 + rest.len();
+            // If it already holds a non-blank page (e.g. container landing URL), keep `session.json` intact until
+            // the user navigates or edits tabs.
+            if ordered_tabs.len() == 1 && is_blank_url(&ordered_tabs[0].url) {
+                let restored = std::mem::take(tabs);
+                let active = *active_index;
+                let mut actions = Vec::with_capacity(restored.len());
+                if let Some(first) = restored.first() {
+                    actions.push(StartupAction::Navigate {
+                        tab_id: ordered_tabs[0].id,
+                        url: first.url.clone(),
+                    });
+                }
+                actions.extend(
+                    restored
+                        .iter()
+                        .skip(1)
+                        .map(|tab| StartupAction::NewTab(tab.url.clone())),
+                );
                 *plan = StartupPlan::Settling {
-                    expected_tabs,
+                    tabs: restored,
+                    active_index: active,
                     until: now + STARTUP_SETTLE,
                 };
-                let mut actions = Vec::with_capacity(expected_tabs);
-                actions.push(StartupAction::Navigate {
-                    tab_id: ordered_tabs[0].0,
-                    url: first,
-                });
-                actions.extend(rest.into_iter().map(StartupAction::NewTab));
                 actions
             } else {
-                *plan = StartupPlan::None;
+                *plan = StartupPlan::AwaitingUserActivity;
                 Vec::new()
             }
         }
-        StartupPlan::Settling { expected_tabs, until } => {
-            let non_blank = ordered_tabs.iter().filter(|(_, url, _, _)| !is_blank_url(url)).count();
-            if non_blank >= *expected_tabs || now >= *until {
+        StartupPlan::Settling {
+            tabs,
+            active_index,
+            until,
+        } => {
+            let non_blank: Vec<&TabSnapshot> = ordered_tabs.iter().filter(|tab| !is_blank_url(&tab.url)).collect();
+            if non_blank.len() >= tabs.len() {
+                let mut actions = Vec::new();
+                for (expected, actual) in tabs.iter().zip(non_blank.iter()) {
+                    if expected.pinned && !actual.pinned {
+                        actions.push(StartupAction::SetPinned {
+                            tab_id: actual.id,
+                            pinned: true,
+                        });
+                    }
+                    if expected.muted && !actual.muted {
+                        actions.push(StartupAction::SetMuted {
+                            tab_id: actual.id,
+                            muted: true,
+                        });
+                    }
+                }
+                if let Some(target) = non_blank.get(*active_index)
+                    && !target.active
+                {
+                    actions.push(StartupAction::Activate { tab_id: target.id });
+                }
                 *plan = StartupPlan::None;
+                return actions;
+            }
+            if now >= *until {
+                // Slow/incomplete restore: hold off overwriting `session.json` with a truncated tab list until the
+                // user actively changes tabs or navigates.
+                *plan = StartupPlan::AwaitingUserActivity;
             }
             Vec::new()
         }
+    }
+}
+
+/// Resumes normal `session.json` persistence once the user initiates a tab or navigation command.
+fn note_user_tab_activity(plan: &mut StartupPlan, commands: &[NowBrowserTabCommandMsg]) {
+    if !matches!(plan, StartupPlan::AwaitingUserActivity | StartupPlan::Settling { .. }) {
+        return;
+    }
+    let user_tab_change = commands.iter().any(|cmd| {
+        matches!(
+            cmd.command,
+            Command::NAVIGATE
+                | Command::NEW_TAB
+                | Command::CLOSE
+                | Command::BACK
+                | Command::FORWARD
+                | Command::DUPLICATE
+                | Command::MOVE
+                | Command::SET_PINNED
+                | Command::SET_MUTED
+                | Command::ACTIVATE
+                | Command::GO_TO_HISTORY_ENTRY
+        )
+    });
+    if user_tab_change {
+        *plan = StartupPlan::None;
     }
 }
 
@@ -3386,18 +3592,17 @@ fn reconcile_tab_zoom(
     };
     let same_origin = tab_zoom.get(&tab_id).is_some_and(|state| state.origin == origin);
     if !same_origin {
-        if let Some(saved) = site_prefs.zoom_for_url(url)
-            && reported_zoom == 100
-        {
+        let desired = site_prefs.zoom_for_url(url).unwrap_or(100);
+        if reported_zoom != desired {
             tab_zoom.insert(
                 tab_id,
                 TabZoomState {
                     origin,
-                    pending_auto: Some((saved, now + AUTO_ZOOM_SETTLE)),
-                    last_zoom: saved,
+                    pending_auto: Some((desired, reported_zoom, now + AUTO_ZOOM_SETTLE)),
+                    last_zoom: desired,
                 },
             );
-            return ZoomAction::Apply(saved);
+            return ZoomAction::Apply(desired);
         }
         tab_zoom.insert(
             tab_id,
@@ -3415,13 +3620,13 @@ fn reconcile_tab_zoom(
     let Some(entry) = tab_zoom.get_mut(&tab_id) else {
         return ZoomAction::None;
     };
-    if let Some((target, until)) = entry.pending_auto {
+    if let Some((target, prev_zoom, until)) = entry.pending_auto {
         if reported_zoom == target {
             entry.pending_auto = None;
             entry.last_zoom = target;
             return ZoomAction::None;
         }
-        if now < until && reported_zoom == 100 {
+        if now < until && reported_zoom == prev_zoom {
             return ZoomAction::None;
         }
         entry.pending_auto = None;
@@ -3504,8 +3709,19 @@ mod tests {
         assert!(should_send_resize((1920, 952), 100, None, (1920, 1000, 100)));
     }
 
+    fn snap(id: u32, url: &str, title: &str, active: bool) -> TabSnapshot {
+        TabSnapshot {
+            id,
+            url: url.to_owned(),
+            title: title.to_owned(),
+            active,
+            pinned: false,
+            muted: false,
+        }
+    }
+
     #[test]
-    fn remote_startup_restores_into_blank_server_and_protects_session_while_settling() {
+    fn remote_startup_restores_tabs_flags_and_active_index_and_protects_session() {
         let settings = Settings {
             startup: StartupBehavior::RestoreTabs,
             ..Settings::default()
@@ -3515,19 +3731,24 @@ mod tests {
                 SavedTab {
                     url: "https://one.example.com/".to_owned(),
                     title: "One".to_owned(),
+                    pinned: true,
+                    muted: false,
                 },
                 SavedTab {
                     url: "https://two.example.com/".to_owned(),
                     title: "Two".to_owned(),
+                    pinned: false,
+                    muted: true,
                 },
             ],
             active_index: 0,
+            closed_tabs: Vec::new(),
         };
         let t0 = Instant::now();
         let mut plan = plan_startup(&settings, &session, StartupMode::Remote);
         assert!(plan.is_active());
 
-        let blank_tabs = vec![(1, "about:blank".to_owned(), String::new(), true)];
+        let blank_tabs = vec![snap(1, "about:blank", "", true)];
         let actions = advance_startup(&mut plan, &blank_tabs, t0);
         assert_eq!(
             actions,
@@ -3541,40 +3762,51 @@ mod tests {
         );
         // Still settling while only 1 of 2 tabs has reported a non-blank URL.
         assert!(plan.is_active());
-        let partial = vec![(1, "https://one.example.com/".to_owned(), "One".to_owned(), true)];
+        let partial = vec![snap(1, "https://one.example.com/", "One", true)];
         assert!(advance_startup(&mut plan, &partial, t0 + Duration::from_millis(200)).is_empty());
         assert!(plan.is_active());
 
-        // Once both tabs arrive, settling completes and session saving can resume.
+        // Once both tabs arrive (server activates the newest tab 2), settling restores pinned/muted and activates tab 1.
         let both = vec![
-            (1, "https://one.example.com/".to_owned(), "One".to_owned(), false),
-            (2, "https://two.example.com/".to_owned(), "Two".to_owned(), true),
+            snap(1, "https://one.example.com/", "One", false),
+            snap(2, "https://two.example.com/", "Two", true),
         ];
-        assert!(advance_startup(&mut plan, &both, t0 + Duration::from_millis(400)).is_empty());
+        assert_eq!(
+            advance_startup(&mut plan, &both, t0 + Duration::from_millis(400)),
+            vec![
+                StartupAction::SetPinned {
+                    tab_id: 1,
+                    pinned: true,
+                },
+                StartupAction::SetMuted { tab_id: 2, muted: true },
+                StartupAction::Activate { tab_id: 1 },
+            ]
+        );
         assert!(!plan.is_active());
     }
 
     #[test]
-    fn remote_startup_does_not_overwrite_already_populated_server() {
+    fn remote_startup_does_not_overwrite_populated_server_or_clobber_saved_session() {
         let settings = Settings {
             startup: StartupBehavior::Homepage,
             homepage: "https://home.example.com/".to_owned(),
             ..Settings::default()
         };
         let mut plan = plan_startup(&settings, &SessionStore::default(), StartupMode::Remote);
-        let live_tabs = vec![(
-            1,
-            "https://already-open.example.com/".to_owned(),
-            "Live".to_owned(),
-            true,
-        )];
+        let live_tabs = vec![snap(1, "https://already-open.example.com/", "Live", true)];
         let actions = advance_startup(&mut plan, &live_tabs, Instant::now());
         assert!(actions.is_empty());
+        // Remains active in `AwaitingUserActivity` so `session.json` is not overwritten until user interacts.
+        assert_eq!(plan, StartupPlan::AwaitingUserActivity);
+        note_user_tab_activity(
+            &mut plan,
+            &[NowBrowserTabCommandMsg::new(1, Command::NAVIGATE).with_text("https://user.example/")],
+        );
         assert!(!plan.is_active());
     }
 
     #[test]
-    fn local_startup_opens_additional_tabs_and_settles_after_timeout() {
+    fn local_startup_timeout_moves_to_awaiting_user_activity_instead_of_truncating_session() {
         let settings = Settings {
             startup: StartupBehavior::RestoreTabs,
             ..Settings::default()
@@ -3584,36 +3816,42 @@ mod tests {
                 SavedTab {
                     url: "https://first.example.com/".to_owned(),
                     title: "First".to_owned(),
+                    pinned: false,
+                    muted: false,
                 },
                 SavedTab {
                     url: "https://second.example.com/".to_owned(),
                     title: "Second".to_owned(),
+                    pinned: false,
+                    muted: false,
                 },
             ],
             active_index: 0,
+            closed_tabs: Vec::new(),
         };
         let t0 = Instant::now();
         let mut plan = plan_startup(&settings, &session, StartupMode::Local);
-        let first_only = vec![(1, "https://first.example.com/".to_owned(), "First".to_owned(), true)];
+        let first_only = vec![snap(1, "https://first.example.com/", "First", true)];
         let actions = advance_startup(&mut plan, &first_only, t0);
         assert_eq!(
             actions,
             vec![StartupAction::NewTab("https://second.example.com/".to_owned())]
         );
         assert!(plan.is_active());
-        // If the second tab never opens, settling ends after STARTUP_SETTLE.
+        // If the second tab never opens before timeout, stay protected until user interaction.
         assert!(advance_startup(&mut plan, &first_only, t0 + STARTUP_SETTLE).is_empty());
-        assert!(!plan.is_active());
+        assert_eq!(plan, StartupPlan::AwaitingUserActivity);
     }
 
     #[test]
-    fn per_origin_zoom_restores_on_entry_ignores_stale_100_and_persists_user_changes() {
+    fn per_origin_zoom_resets_and_applies_across_origin_changes_without_bleed() {
         let mut prefs = SitePrefsStore::default();
         assert!(prefs.set_zoom_for_url("https://app.example.com/a", 125));
+        assert!(prefs.set_zoom_for_url("https://wide.example.com/", 175));
         let mut tab_zoom = BTreeMap::new();
         let t0 = Instant::now();
 
-        // Entering the origin on a fresh ephemeral server at 100% triggers Apply(125).
+        // Entering `app.example.com` at 100% triggers Apply(125).
         assert_eq!(
             reconcile_tab_zoom(
                 &mut tab_zoom,
@@ -3670,18 +3908,46 @@ mod tests {
         );
         assert_eq!(prefs.zoom_for_url("https://app.example.com/b"), Some(150));
 
-        // Navigating to a different origin at 100% does not overwrite app.example.com.
+        // Navigating to `other.example.com` (no saved zoom) while tab is still at 150% resets zoom to 100%.
         assert_eq!(
             reconcile_tab_zoom(
                 &mut tab_zoom,
                 &mut prefs,
                 1,
                 "https://other.example.com/",
-                100,
-                true,
+                150,
+                false,
                 t0 + Duration::from_millis(400)
             ),
+            ZoomAction::Apply(100)
+        );
+        // Stale 150% echo while reset to 100% is in flight does not save 150% onto `other.example.com`.
+        assert_eq!(
+            reconcile_tab_zoom(
+                &mut tab_zoom,
+                &mut prefs,
+                1,
+                "https://other.example.com/",
+                150,
+                true,
+                t0 + Duration::from_millis(500)
+            ),
             ZoomAction::None
+        );
+        assert_eq!(prefs.zoom_for_url("https://other.example.com/"), None);
+
+        // Navigating from 150% directly to `wide.example.com` (saved 175%) still applies 175%.
+        assert_eq!(
+            reconcile_tab_zoom(
+                &mut tab_zoom,
+                &mut prefs,
+                1,
+                "https://wide.example.com/dash",
+                150,
+                false,
+                t0 + Duration::from_millis(600)
+            ),
+            ZoomAction::Apply(175)
         );
         assert_eq!(prefs.zoom_for_url("https://app.example.com/"), Some(150));
     }

@@ -22,6 +22,8 @@ pub struct Listed {
     /// The browser's identifier of the download.
     pub id: u32,
     pub name: String,
+    /// Origin URL the download came from (e.g. `https://example.com`), or empty when unknown.
+    pub origin: String,
     pub progress: Progress,
     pub received: u64,
     /// Its size, when the site gave one.

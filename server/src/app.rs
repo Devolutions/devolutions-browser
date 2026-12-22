@@ -1256,6 +1256,7 @@ fn run_browser(
                 }
                 native::Event::Url(tab, url) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
+                        engine.note_url(tab, &url);
                         model.update_tab(tab, None, Some(&url), None, None)?;
                         engine.refresh_security(tab);
                         dirty = true;

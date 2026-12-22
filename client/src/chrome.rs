@@ -141,6 +141,17 @@ pub struct Chrome {
     favicons: FaviconCache,
 }
 
+/// Snapshot of a single open tab in strip order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSnapshot {
+    pub id: u32,
+    pub url: String,
+    pub title: String,
+    pub active: bool,
+    pub pinned: bool,
+    pub muted: bool,
+}
+
 /// What a tab's menu offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabMenu {
@@ -464,17 +475,31 @@ impl Chrome {
         self.shown().then(|| self.toolbar.hover_tip(x, y)).flatten()
     }
 
-    /// The open tabs in strip order: `(tab_id, url, title, active)`.
-    pub fn ordered_tabs(&self) -> Vec<(u32, String, String, bool)> {
+    /// Restores persisted recently-closed tab URLs (oldest first) for `Ctrl+Shift+T`.
+    pub fn set_closed_tabs(&mut self, mut urls: Vec<String>) {
+        if urls.len() > MAX_CLOSED_TABS {
+            let overflow = urls.len() - MAX_CLOSED_TABS;
+            urls.drain(..overflow);
+        }
+        self.closed_tabs = urls;
+    }
+
+    /// Recently closed tab URLs in oldest-first order.
+    pub fn closed_tabs(&self) -> &[String] {
+        &self.closed_tabs
+    }
+
+    /// The open tabs in strip order.
+    pub fn ordered_tabs(&self) -> Vec<TabSnapshot> {
         self.ordered()
             .into_iter()
-            .map(|tab| {
-                (
-                    tab.context.tab_id,
-                    tab.url.clone(),
-                    strip_title(&tab.title, &tab.url).to_owned(),
-                    tab.state.contains(NowBrowserTabFlags::ACTIVE),
-                )
+            .map(|tab| TabSnapshot {
+                id: tab.context.tab_id,
+                url: tab.url.clone(),
+                title: strip_title(&tab.title, &tab.url).to_owned(),
+                active: tab.state.contains(NowBrowserTabFlags::ACTIVE),
+                pinned: tab.state.contains(NowBrowserTabFlags::PINNED),
+                muted: tab.state.contains(NowBrowserTabFlags::MUTED),
             })
             .collect()
     }

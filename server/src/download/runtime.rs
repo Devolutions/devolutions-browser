@@ -26,6 +26,7 @@ const FIRST_PRINT_ID: u32 = 0x8000_0000;
 struct Entry {
     epoch: u64,
     name: String,
+    origin: String,
     path: PathBuf,
     received: u64,
     /// The download's size, when the site gave one.
@@ -149,10 +150,14 @@ impl Downloads {
     }
 
     pub fn begin(&self, id: u32, name: &str) -> anyhow::Result<PathBuf> {
+        self.begin_with_origin(id, name, "")
+    }
+
+    pub fn begin_with_origin(&self, id: u32, name: &str, origin: &str) -> anyhow::Result<PathBuf> {
         self.available()?;
         let name = safe_name(name)?;
         let mut state = self.0.lock().unwrap();
-        Self::insert_entry(&mut state, id, name, "Browser download")
+        Self::insert_entry(&mut state, id, name, origin.to_owned(), "Browser download")
     }
 
     pub fn begin_print(&self, title: &str) -> anyhow::Result<(u32, PathBuf)> {
@@ -163,12 +168,12 @@ impl Downloads {
         let next = id
             .checked_add(1)
             .context("synthetic PDF download identifiers exhausted")?;
-        let path = Self::insert_entry(&mut state, id, name, "PDF print")?;
+        let path = Self::insert_entry(&mut state, id, name, String::new(), "PDF print")?;
         state.next_print_id = next;
         Ok((id, path))
     }
 
-    fn insert_entry(state: &mut State, id: u32, name: String, label: &str) -> anyhow::Result<PathBuf> {
+    fn insert_entry(state: &mut State, id: u32, name: String, origin: String, label: &str) -> anyhow::Result<PathBuf> {
         anyhow::ensure!(
             state.connection.device.is_some() && !state.connection.fenced && !state.stopping,
             "approved DL redirected drive is unavailable"
@@ -195,6 +200,7 @@ impl Downloads {
             Entry {
                 epoch,
                 name,
+                origin,
                 path: path.clone(),
                 received: 0,
                 total: None,
@@ -294,6 +300,7 @@ impl Downloads {
             .map(|(&id, entry)| Listed {
                 id,
                 name: entry.name.clone(),
+                origin: entry.origin.clone(),
                 progress: if entry.closed {
                     Progress::Complete
                 } else if entry.status.starts_with("Cancelled") {

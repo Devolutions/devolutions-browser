@@ -39,6 +39,7 @@ struct Save {
     /// The file panel request that asks where it goes, while it shows or waits to.
     request: Option<u64>,
     name: String,
+    origin: String,
     staged: PathBuf,
     source: Source,
     target: Option<Target>,
@@ -101,12 +102,17 @@ impl Saves {
 
     /// Stages the download `id` of a file named `name`, and returns the save and the path CEF writes the download to.
     pub fn download(&mut self, id: u32, name: &str) -> anyhow::Result<(u64, PathBuf)> {
-        self.stage(name, Source::Download { id, ready: false })
+        self.download_with_origin(id, name, "")
+    }
+
+    /// Stages the download `id` of a file named `name` from `origin`, returning the save ID and staging path.
+    pub fn download_with_origin(&mut self, id: u32, name: &str, origin: &str) -> anyhow::Result<(u64, PathBuf)> {
+        self.stage(name, origin, Source::Download { id, ready: false })
     }
 
     /// Stages a PDF named `name`, and returns the save and the path the PDF is written to.
     pub fn pdf(&mut self, name: &str) -> anyhow::Result<(u64, PathBuf)> {
-        self.stage(name, Source::Pdf { ready: false })
+        self.stage(name, "", Source::Pdf { ready: false })
     }
 
     /// Stages the file a page saves through a save chooser at `target`, and returns the path the page writes it to.
@@ -114,6 +120,7 @@ impl Saves {
         let name = target.path.last().cloned().unwrap_or_default();
         let (id, path) = self.stage(
             &name,
+            "",
             Source::Page {
                 written: None,
                 seen: None,
@@ -132,7 +139,7 @@ impl Saves {
         Ok(path)
     }
 
-    fn stage(&mut self, name: &str, source: Source) -> anyhow::Result<(u64, PathBuf)> {
+    fn stage(&mut self, name: &str, origin: &str, source: Source) -> anyhow::Result<(u64, PathBuf)> {
         let id = self.next;
         self.next += 1;
         let directory = self.root.join(id.to_string());
@@ -142,6 +149,7 @@ impl Saves {
             id,
             request: None,
             name: name.to_owned(),
+            origin: origin.to_owned(),
             staged: staged.clone(),
             source,
             target: None,
@@ -393,6 +401,7 @@ impl Saves {
             Some(Listed {
                 id,
                 name: save.name.clone(),
+                origin: save.origin.clone(),
                 progress: if save.target.is_none() {
                     Progress::Waiting
                 } else {
@@ -430,6 +439,7 @@ impl Saves {
         self.ended.push_back(Listed {
             id: download,
             name: save.name.clone(),
+            origin: save.origin.clone(),
             progress,
             received,
             total: if progress == Progress::Complete {
@@ -594,6 +604,7 @@ mod tests {
                 Listed {
                     id: 8,
                     name: "big.iso".to_owned(),
+                    origin: String::new(),
                     progress: Progress::Cancelled,
                     received: 0,
                     total: None,
@@ -601,6 +612,7 @@ mod tests {
                 Listed {
                     id: 7,
                     name: "report.zip".to_owned(),
+                    origin: String::new(),
                     progress: Progress::Complete,
                     received: 60,
                     total: Some(60),
