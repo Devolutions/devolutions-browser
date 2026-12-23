@@ -89,10 +89,24 @@ Full drives, printers, cameras, passkeys and location are redirected from Window
 directory is redirected on Windows, macOS and Linux. Touch and pen reach pages as mouse input, because the window
 toolkit does not tell them apart.
 
-## Remote servers
+## Remote servers and containers
+
+Connect to an externally managed server (such as a standalone Linux container):
 
 ```powershell
 devolutions-browser --connect rbi.example.com:3399 --username browser --password-file password.txt --certificate server.pem
+```
+
+When connecting to a server whose artifact directory is reachable locally (for example a container's mounted artifacts directory), `--artifacts-dir` reads `server.pem` and `server.password` automatically and defaults `--username` to `browser`:
+
+```powershell
+devolutions-browser --connect 127.0.0.1:3399 --artifacts-dir container/data/artifacts
+```
+
+To let Devolutions Browser start and manage the `devolutions-browser` Linux container automatically instead of spawning a local server subprocess (see [`container/README.md`](../container/README.md)):
+
+```powershell
+devolutions-browser --container
 ```
 
 By default, `--connect` uses a local client profile (`Default`, or `--profile <name>`) so settings, bookmarks,

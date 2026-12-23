@@ -1,0 +1,28 @@
+services:
+  devolutions-browser:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: devolutions-browser
+    init: true
+    shm_size: 1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - seccomp:./seccomp.json
+    ports:
+      # Expose on host loopback only; the server requires TLS + NLA (CredSSP).
+      - "127.0.0.1:3399:3399"
+    volumes:
+      # Artifacts are bind-mounted so the host client can read server.pem and server.password.
+      - ./data/artifacts:/var/lib/devolutions-browser/artifacts
+      # Named volume keeps Chromium's profile on native Linux storage (fast startup & POSIX locks).
+      - browser-profile:/var/lib/devolutions-browser/profile
+    environment:
+      IRONRDP_BROWSER_BIND_ADDR: "0.0.0.0:3399"
+      IRONRDP_BROWSER_PROFILE_DIR: "/var/lib/devolutions-browser/profile"
+      IRONRDP_BROWSER_LOG_FORMAT: "text"
+    stop_grace_period: 15s
+
+volumes:
+  browser-profile:

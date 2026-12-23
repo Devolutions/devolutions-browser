@@ -56,6 +56,25 @@ struct Args {
     /// The browser server executable for local profiles. Defaults to the bundled server.
     #[arg(long, value_name = "FILE", env = "DEVOLUTIONS_BROWSER_SERVER")]
     server_bin: Option<PathBuf>,
+    /// Launch the Linux browser server inside an OCI container (Docker/Podman) instead of spawning a local subprocess.
+    /// Defaults to the `devolutions-browser` image when given without a value.
+    #[arg(
+        long,
+        value_name = "IMAGE",
+        num_args = 0..=1,
+        default_missing_value = launch::DEFAULT_CONTAINER_IMAGE,
+        env = "DEVOLUTIONS_BROWSER_CONTAINER",
+        conflicts_with_all = ["server_bin", "connect"]
+    )]
+    container: Option<String>,
+    /// Container runtime executable used with `--container` (for example `docker` or `podman`).
+    #[arg(
+        long,
+        value_name = "PROGRAM",
+        default_value = launch::DEFAULT_CONTAINER_RUNTIME,
+        env = "DEVOLUTIONS_BROWSER_CONTAINER_RUNTIME"
+    )]
+    container_runtime: String,
     /// Let this website use the camera and microphone without asking, or every website with `*`; repeat it for more.
     /// Applies when the profile's browser server starts; with `--connect`, the remote server decides.
     #[arg(long = "allow-media", value_name = "ORIGIN", conflicts_with = "connect")]
@@ -66,15 +85,20 @@ struct Args {
     #[arg(long = "allow-location", value_name = "ORIGIN", conflicts_with = "connect")]
     allow_location: Vec<String>,
     /// Connect to a browser server at this address (HOST:PORT) instead of opening a local profile.
-    #[arg(long, value_name = "HOST:PORT", requires_all = ["username", "password_file", "certificate"])]
+    #[arg(long, value_name = "HOST:PORT")]
     connect: Option<String>,
-    /// The user name to log on to a --connect server with.
+    /// Artifact directory (or `--artifacts-root` directory) of a `--connect` server, used to locate `server.pem` and
+    /// `server.password` automatically.
+    #[arg(long, value_name = "DIR", requires = "connect")]
+    artifacts_dir: Option<PathBuf>,
+    /// The user name to log on to a --connect server with. Defaults to `browser` when `--artifacts-dir` is given.
     #[arg(long, value_name = "NAME", requires = "connect")]
     username: Option<String>,
-    /// A file holding the password for --connect.
+    /// A file holding the password for --connect. Defaults to `server.password` inside `--artifacts-dir`.
     #[arg(long, value_name = "FILE", requires = "connect")]
     password_file: Option<PathBuf>,
-    /// The PEM certificate the --connect server presents (its `server.pem`), pinned instead of trusted.
+    /// The PEM certificate the --connect server presents (its `server.pem`), pinned instead of trusted. Defaults to
+    /// `server.pem` inside `--artifacts-dir`.
     #[arg(long, value_name = "FILE", requires = "connect")]
     certificate: Option<PathBuf>,
     /// Share local device location over MS-RDPEL with a `--connect` remote server. Also enabled automatically when
@@ -110,6 +134,13 @@ fn main() -> anyhow::Result<()> {
     }
 
     let window_bounds = settings::WindowBounds::load(&settings::WindowBounds::path(&layout.root));
+    let server_target = match &args.container {
+        Some(image) => launch::ServerTarget::Container(launch::ContainerConfig {
+            runtime: args.container_runtime.clone(),
+            image: image.clone(),
+        }),
+        None => launch::ServerTarget::Subprocess(args.server_bin.clone()),
+    };
 
     let (title, profile_ctx, share_location, drive_access, connect): (
         String,
@@ -153,17 +184,14 @@ fn main() -> anyhow::Result<()> {
                 profile_dir,
                 guest: args.guest,
                 remote_addr: Some(addr.clone()),
-                server_bin: args.server_bin.clone(),
+                server_target,
                 window_bounds,
             };
             (title, ctx, share_location, drive_access, Arc::new(move |_| spec.load()))
         }
         None if args.guest => {
-            let server_bin = match &args.server_bin {
-                Some(path) => path.clone(),
-                None => default_server_bin()?,
-            };
             let runs = layout.runs.clone();
+            let root = layout.root.clone();
             let cli_media = args.allow_media.clone();
             let cli_location = args.allow_location.clone();
             let share_location = args.share_location || !cli_location.is_empty();
@@ -178,20 +206,39 @@ fn main() -> anyhow::Result<()> {
                 profile_dir: None,
                 guest: true,
                 remote_addr: None,
-                server_bin: args.server_bin.clone(),
+                server_target: server_target.clone(),
                 window_bounds,
             };
-            let connect: ui::Connect = Arc::new(move |size| {
-                let options = launch::LaunchOptions {
-                    policy: launch::DevicePolicy {
-                        media: cli_media.clone(),
-                        location: cli_location.clone(),
-                    },
-                    initial_url: None,
-                    ..launch::LaunchOptions::default()
-                };
-                launch::guest_host(&server_bin, &runs, size, &options)
-            });
+            let connect: ui::Connect = match server_target {
+                launch::ServerTarget::Container(config) => Arc::new(move |size| {
+                    let options = launch::LaunchOptions {
+                        policy: launch::DevicePolicy {
+                            media: cli_media.clone(),
+                            location: cli_location.clone(),
+                        },
+                        initial_url: None,
+                        ..launch::LaunchOptions::default()
+                    };
+                    launch::container_guest_host(&config, &runs, &root, size, &options)
+                }),
+                launch::ServerTarget::Subprocess(custom_bin) => {
+                    let server_bin = match custom_bin {
+                        Some(path) => path,
+                        None => default_server_bin()?,
+                    };
+                    Arc::new(move |size| {
+                        let options = launch::LaunchOptions {
+                            policy: launch::DevicePolicy {
+                                media: cli_media.clone(),
+                                location: cli_location.clone(),
+                            },
+                            initial_url: None,
+                            ..launch::LaunchOptions::default()
+                        };
+                        launch::guest_host(&server_bin, &runs, size, &options)
+                    })
+                }
+            };
             (
                 "Guest - Devolutions Browser".to_owned(),
                 ctx,
@@ -203,11 +250,8 @@ fn main() -> anyhow::Result<()> {
         None => {
             let profile = layout.profile(&args.profile)?;
             let initial_settings = settings::Settings::load(&settings::Settings::path(&profile));
-            let server_bin = match &args.server_bin {
-                Some(path) => path.clone(),
-                None => default_server_bin()?,
-            };
             let runs = layout.runs.clone();
+            let root = layout.root.clone();
             let cli_media = args.allow_media.clone();
             let cli_location = args.allow_location.clone();
             let share_location =
@@ -224,8 +268,13 @@ fn main() -> anyhow::Result<()> {
                 profile_dir: Some(profile),
                 guest: false,
                 remote_addr: None,
-                server_bin: args.server_bin.clone(),
+                server_target: server_target.clone(),
                 window_bounds,
+            };
+            let resolved_bin = match &server_target {
+                launch::ServerTarget::Subprocess(Some(path)) => Some(path.clone()),
+                launch::ServerTarget::Subprocess(None) => Some(default_server_bin()?),
+                launch::ServerTarget::Container(_) => None,
             };
             let connect: ui::Connect = Arc::new(move |size| {
                 let current = settings::Settings::load(&settings::Settings::path(&profile_for_connect));
@@ -251,7 +300,15 @@ fn main() -> anyhow::Result<()> {
                     idle_timeout_seconds: current.idle_timeout_seconds,
                     initial_url,
                 };
-                launch::local_host(&server_bin, &profile_for_connect, &runs, size, &options)
+                match &server_target {
+                    launch::ServerTarget::Container(config) => {
+                        launch::container_local_host(config, &profile_for_connect, &runs, &root, size, &options)
+                    }
+                    launch::ServerTarget::Subprocess(_) => {
+                        let server_bin = resolved_bin.as_deref().expect("resolved local server binary");
+                        launch::local_host(server_bin, &profile_for_connect, &runs, size, &options)
+                    }
+                }
             });
             let window_title = if args.profile.eq_ignore_ascii_case("Default") {
                 "Devolutions Browser".to_owned()
@@ -299,25 +356,53 @@ fn window_icon(root: &std::path::Path) -> Option<PathBuf> {
 struct RemoteHostSpec {
     addr: String,
     username: String,
-    password_file: PathBuf,
-    certificate: PathBuf,
+    artifacts_dir: Option<PathBuf>,
+    password_file: Option<PathBuf>,
+    certificate: Option<PathBuf>,
 }
 
 impl RemoteHostSpec {
     fn from_args(args: &Args, addr: &str) -> anyhow::Result<Self> {
+        let has_artifacts = args.artifacts_dir.is_some();
+        let username = match (&args.username, has_artifacts) {
+            (Some(name), _) => name.clone(),
+            (None, true) => launch::USERNAME.to_owned(),
+            (None, false) => anyhow::bail!("--username or --artifacts-dir is required with --connect"),
+        };
+        if args.password_file.is_none() && !has_artifacts {
+            anyhow::bail!("--password-file or --artifacts-dir is required with --connect");
+        }
+        if args.certificate.is_none() && !has_artifacts {
+            anyhow::bail!("--certificate or --artifacts-dir is required with --connect");
+        }
         Ok(Self {
             addr: addr.to_owned(),
-            username: args.username.clone().context("--username is required")?,
-            password_file: args.password_file.clone().context("--password-file is required")?,
-            certificate: args.certificate.clone().context("--certificate is required")?,
+            username,
+            artifacts_dir: args.artifacts_dir.clone(),
+            password_file: args.password_file.clone(),
+            certificate: args.certificate.clone(),
         })
     }
 
     fn load(&self) -> anyhow::Result<launch::Host> {
-        let pem = std::fs::read_to_string(&self.certificate)
-            .with_context(|| format!("failed to read {}", self.certificate.display()))?;
-        let password = std::fs::read_to_string(&self.password_file)
-            .with_context(|| format!("failed to read {}", self.password_file.display()))?
+        let resolved_artifacts = match &self.artifacts_dir {
+            Some(dir) => Some(launch::resolve_artifacts_dir(dir)?),
+            None => None,
+        };
+        let password_file = match (&self.password_file, &resolved_artifacts) {
+            (Some(path), _) => path.clone(),
+            (None, Some(dir)) => dir.join("server.password"),
+            (None, None) => anyhow::bail!("--password-file or --artifacts-dir is required with --connect"),
+        };
+        let certificate = match (&self.certificate, &resolved_artifacts) {
+            (Some(path), _) => path.clone(),
+            (None, Some(dir)) => dir.join("server.pem"),
+            (None, None) => anyhow::bail!("--certificate or --artifacts-dir is required with --connect"),
+        };
+        let pem = std::fs::read_to_string(&certificate)
+            .with_context(|| format!("failed to read {}", certificate.display()))?;
+        let password = std::fs::read_to_string(&password_file)
+            .with_context(|| format!("failed to read {}", password_file.display()))?
             .trim()
             .to_owned();
         Ok(launch::Host {
@@ -325,7 +410,7 @@ impl RemoteHostSpec {
             username: self.username.clone(),
             password,
             certificate: launch::leaf_certificate(&pem)?,
-            artifacts: PathBuf::new(),
+            artifacts: resolved_artifacts.unwrap_or_default(),
             joined_existing: false,
         })
     }
@@ -431,8 +516,9 @@ mod tests {
         let spec = RemoteHostSpec {
             addr: "127.0.0.1:3399".to_owned(),
             username: "browser".to_owned(),
-            password_file: pass.clone(),
-            certificate: cert.clone(),
+            artifacts_dir: None,
+            password_file: Some(pass.clone()),
+            certificate: Some(cert.clone()),
         };
         let first = spec.load().unwrap();
         assert_eq!(first.password, "first-secret");
@@ -452,5 +538,69 @@ mod tests {
             .expect("--version should exit with DisplayVersion");
         assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
         assert!(error.to_string().contains(VERSION));
+    }
+
+    #[test]
+    fn container_flag_parses_default_and_custom_images_and_rejects_conflicts() {
+        let default_img = Args::try_parse_from(["devolutions-browser", "--container", "--guest"])
+            .expect("--container with default image should parse");
+        assert_eq!(default_img.container.as_deref(), Some(launch::DEFAULT_CONTAINER_IMAGE));
+        assert_eq!(default_img.container_runtime, launch::DEFAULT_CONTAINER_RUNTIME);
+        assert!(default_img.guest);
+
+        let custom_img = Args::try_parse_from([
+            "devolutions-browser",
+            "--container=ghcr.io/devolutions/browser:1.0",
+            "--container-runtime",
+            "podman",
+            "--profile",
+            "Work",
+        ])
+        .expect("--container with custom image and runtime should parse");
+        assert_eq!(custom_img.container.as_deref(), Some("ghcr.io/devolutions/browser:1.0"));
+        assert_eq!(custom_img.container_runtime, "podman");
+        assert_eq!(custom_img.profile, "Work");
+
+        assert!(
+            Args::try_parse_from([
+                "devolutions-browser",
+                "--container",
+                "--server-bin",
+                "devolutions-browser-server",
+            ])
+            .is_err(),
+            "--container must conflict with --server-bin"
+        );
+        assert!(
+            Args::try_parse_from(["devolutions-browser", "--container", "--connect", "127.0.0.1:3399",]).is_err(),
+            "--container must conflict with --connect"
+        );
+    }
+
+    #[test]
+    fn connect_supports_artifacts_dir() {
+        let dir = tempfile::tempdir().expect("artifacts dir");
+        std::fs::write(dir.path().join("server.password"), "secret-pass\n").unwrap();
+        std::fs::write(
+            dir.path().join("server.pem"),
+            "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+
+        let args = Args::try_parse_from([
+            "devolutions-browser",
+            "--connect",
+            "127.0.0.1:3399",
+            "--artifacts-dir",
+            dir.path().to_str().expect("utf8 path"),
+        ])
+        .expect("--connect --artifacts-dir should parse");
+        let spec = RemoteHostSpec::from_args(&args, "127.0.0.1:3399").expect("RemoteHostSpec from artifacts-dir");
+        let host = spec.load().expect("load host from artifacts-dir");
+        assert_eq!(host.endpoint, launch::Endpoint::Tcp("127.0.0.1:3399".to_owned()));
+        assert_eq!(host.username, launch::USERNAME);
+        assert_eq!(host.password, "secret-pass");
+        assert_eq!(host.certificate, vec![1, 2, 3]);
+        assert_eq!(host.artifacts, dir.path());
     }
 }

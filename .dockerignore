@@ -1,0 +1,14 @@
+# Exclude VCS metadata, build outputs, local artifacts, and client-only files
+# from the Docker build context.
+.git
+.github
+target
+**/target
+client
+package
+server/artifacts
+server/dependencies
+server/testing
+**/*.log
+**/*.pem
+**/*.key
