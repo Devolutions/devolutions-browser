@@ -665,7 +665,10 @@ fn spawn_container(
             || lower.contains("no such image")
             || lower.contains("pull access denied")
         {
-            format!(" (build the image with `docker build -t {} .`)", config.image)
+            format!(
+                " (package the `{}` image first with `./container/build.sh` or `./container/build.ps1`; see container/README.md)",
+                config.image
+            )
         } else {
             String::new()
         };

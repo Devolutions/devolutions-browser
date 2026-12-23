@@ -1,8 +1,7 @@
 services:
   devolutions-browser:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    # Package this image first with `./container/build.sh` or `./container/build.ps1`
+    # from a prebuilt Linux server bundle or release archive.
     image: devolutions-browser
     init: true
     shm_size: 1g

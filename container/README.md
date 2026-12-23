@@ -1,16 +1,43 @@
 # Devolutions Browser Linux Container
 
-Runs `devolutions-browser-server` (Chromium/CEF over IronRDP) inside an unprivileged Linux container with Chromium's full user-namespace + seccomp-bpf renderer sandbox enabled.
+Packages a prebuilt Linux `devolutions-browser-server` bundle (Chromium/CEF over IronRDP) into an unprivileged Ubuntu 24.04 container image with Chromium's full user-namespace + seccomp-bpf renderer sandbox enabled. Nothing is compiled inside Docker.
 
-## 1. Build the image
+## 1. Package a Linux build into the container
 
-From the repository root:
+[Dockerfile](Dockerfile) packages an already-built Linux server bundle — either a local Linux build (`package-cef --release` or `package/stage.ps1`) or a Linux release archive (`devolutions-browser-<version>-linux-<arch>.tar.gz` from CI/Releases).
 
-```sh
-docker build -t devolutions-browser .
+### Option A: Package a Linux release `.tar.gz` archive (works from Windows, macOS, or Linux)
+
+On PowerShell:
+
+```powershell
+./container/build.ps1 devolutions-browser-0.1.0-linux-x64.tar.gz
 ```
 
-The multi-stage [Dockerfile](../Dockerfile) builds on `ubuntu:24.04` for the host architecture (`linux/amd64` or `linux/arm64`), downloads and SHA-256 verifies the pinned patched CEF release from [`server/cef-distro.json`](../server/cef-distro.json), bundles `devolutions-browser-server` and `devolutions-browser-server-helper`, and verifies all runtime shared libraries with `ldd`.
+On bash:
+
+```sh
+./container/build.sh devolutions-browser-0.1.0-linux-x64.tar.gz
+```
+
+### Option B: Build the Linux server locally (Linux or WSL Ubuntu 24.04), then package it
+
+```sh
+export CEF_PATH="$(pwsh server/fetch-cef.ps1)"
+CARGO_PROFILE_RELEASE_STRIP=symbols \
+  cargo run --locked --release --manifest-path server/Cargo.toml \
+  --features bundle --bin package-cef -- --release server/artifacts/bundle
+
+./container/build.sh server/artifacts/bundle
+```
+
+You can also invoke `docker build` directly with any server bundle directory as the build context:
+
+```sh
+docker build -f container/Dockerfile -t devolutions-browser server/artifacts/bundle
+```
+
+The packaging step strips any client-only binaries/libraries (`devolutions-browser`, `librustolonia_host.so`, etc.) and build-only CEF files, sets executable permissions, and verifies runtime shared libraries with `ldd`, `--help`, and `--version`.
 
 ## 2. Quick start with test credentials (any RDP client)
 
@@ -42,7 +69,7 @@ docker run --rm --init --name devolutions-browser `
   devolutions-browser
 ```
 
-Wait for `Browser RDP server ready addr=0.0.0.0:3399` in the logs, then connect with any RDP client that supports NLA (CredSSP):
+Wait for `Browser RDP server ready addr=0.0.0.0:3399` in the logs, then connect with an NLA-capable RDP client:
 
 - **Windows (`mstsc`)**:
   ```powershell
