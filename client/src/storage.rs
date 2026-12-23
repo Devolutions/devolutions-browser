@@ -1005,6 +1005,7 @@ pub fn clear_profile_data(
                     "server.json",
                     launch::LOCK_FILE,
                     launch::HOST_FILE,
+                    launch::CONTAINER_HOST_FILE,
                 ];
                 if let Ok(entries) = fs::read_dir(profile_dir) {
                     for entry in entries.flatten() {

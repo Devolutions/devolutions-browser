@@ -7,6 +7,7 @@
 //! outlives the window for a while so that reopening it brings back the same pages.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,16 +18,49 @@ use anyhow::Context as _;
 /// The lock and host files the server keeps in a profile it uses.
 pub(crate) const LOCK_FILE: &str = "ironrdp-browser.lock";
 pub(crate) const HOST_FILE: &str = "ironrdp-browser.host.json";
+/// Host-side metadata tracking a running containerized server for a profile.
+pub(crate) const CONTAINER_HOST_FILE: &str = "container.host.json";
+/// Default OCI image name for `--container`.
+pub const DEFAULT_CONTAINER_IMAGE: &str = "devolutions-browser";
+/// Default OCI runtime executable for `--container`.
+pub const DEFAULT_CONTAINER_RUNTIME: &str = "docker";
+/// TCP port the containerized server listens on inside the container.
+const CONTAINER_PORT: u16 = 3399;
+/// Mount point inside the container for the current run's artifacts directory.
+const CONTAINER_RUN_DIR: &str = "/var/lib/devolutions-browser/run";
+/// Mount point inside the container for a persistent browser profile.
+const CONTAINER_PROFILE_DIR: &str = "/var/lib/devolutions-browser/profile";
+/// Container-internal ephemeral profile directory used for Guest sessions (stays on native Linux storage).
+const CONTAINER_GUEST_PROFILE_DIR: &str = "/tmp/devolutions-browser-guest-profile";
+/// Embedded Chromium-compatible Docker seccomp profile allowing unprivileged user namespaces.
+const SECCOMP_PROFILE: &str = include_str!("../../container/seccomp.json");
+const SECCOMP_FILE: &str = "seccomp.json";
 /// How many recent inactive server run directories are kept for log inspection.
 const KEEP_RECENT_RUNS: usize = 5;
 /// Minimum age before an inactive `run-*` directory is pruned, protecting recently spawned guest servers.
 const STALE_RUN_MIN_AGE: Duration = Duration::from_secs(120);
 /// The user name the server accepts with its generated password.
-const USERNAME: &str = "browser";
+pub const USERNAME: &str = "browser";
 /// How long a server started for a window keeps its pages after the last window closes.
 const IDLE_SECONDS: u32 = 120;
 /// How long CEF gets to start before the client gives up.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Configuration for launching `devolutions-browser-server` inside a Linux OCI container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerConfig {
+    pub runtime: String,
+    pub image: String,
+}
+
+/// How a local browser window launches or joins its browser server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerTarget {
+    /// Launch a local server binary directly (`None` resolves the bundled binary).
+    Subprocess(Option<PathBuf>),
+    /// Launch `devolutions-browser-server` inside a Linux container.
+    Container(ContainerConfig),
+}
 
 /// Where a client reaches a running server and how it logs on.
 #[derive(Debug, Clone)]
@@ -96,13 +130,11 @@ impl Layout {
         names
     }
 
-    /// Whether a browser server currently holds the lock for `name`.
+    /// Whether a browser server (local subprocess or container) is currently running for `name`.
     pub fn is_profile_running(&self, name: &str) -> bool {
-        self.profile(name)
-            .ok()
-            .and_then(|dir| running_server(&dir).ok())
-            .flatten()
-            .is_some()
+        self.profile(name).ok().is_some_and(|dir| {
+            running_server(&dir).ok().flatten().is_some() || running_container(&dir).ok().flatten().is_some()
+        })
     }
 
     /// Creates a new profile directory named `name`.
@@ -120,7 +152,7 @@ impl Layout {
         anyhow::ensure!(old_dir.exists(), "profile \"{old}\" does not exist");
         anyhow::ensure!(!new_dir.exists(), "profile \"{new}\" already exists");
         anyhow::ensure!(
-            running_server(&old_dir)?.is_none(),
+            running_server(&old_dir)?.is_none() && running_container(&old_dir)?.is_none(),
             "profile \"{old}\" is currently running; close its windows first"
         );
         std::fs::rename(&old_dir, &new_dir).with_context(|| format!("failed to rename profile \"{old}\" to \"{new}\""))
@@ -131,14 +163,14 @@ impl Layout {
         let dir = self.profile(name)?;
         anyhow::ensure!(dir.exists(), "profile \"{name}\" does not exist");
         anyhow::ensure!(
-            running_server(&dir)?.is_none(),
+            running_server(&dir)?.is_none() && running_container(&dir)?.is_none(),
             "profile \"{name}\" is currently running; close its windows first"
         );
         std::fs::remove_dir_all(&dir).with_context(|| format!("failed to delete profile \"{name}\""))
     }
 
     /// Launches a new Devolutions Browser window for `profile` (or an ephemeral Guest window when `guest` is true).
-    pub fn spawn_window(&self, profile: Option<&str>, guest: bool, server_bin: Option<&Path>) -> anyhow::Result<()> {
+    pub fn spawn_window(&self, profile: Option<&str>, guest: bool, server: &ServerTarget) -> anyhow::Result<()> {
         let exe = std::env::current_exe().context("cannot locate this program")?;
         let mut command = Command::new(exe);
         command.arg("--data-dir").arg(&self.root);
@@ -148,8 +180,17 @@ impl Layout {
             anyhow::ensure!(valid_profile_name(name), "invalid profile name");
             command.arg("--profile").arg(name);
         }
-        if let Some(bin) = server_bin {
-            command.arg("--server-bin").arg(bin);
+        match server {
+            ServerTarget::Subprocess(Some(bin)) => {
+                command.arg("--server-bin").arg(bin);
+            }
+            ServerTarget::Subprocess(None) => {}
+            ServerTarget::Container(config) => {
+                command.arg("--container").arg(&config.image);
+                if config.runtime != DEFAULT_CONTAINER_RUNTIME {
+                    command.arg("--container-runtime").arg(&config.runtime);
+                }
+            }
         }
         command
             .stdin(Stdio::null())
@@ -246,6 +287,491 @@ pub fn guest_host(server_bin: &Path, runs: &Path, size: (u16, u16), options: &La
     let mut guest_opts = options.clone();
     guest_opts.idle_timeout_seconds = guest_opts.idle_timeout_seconds.min(5);
     spawn_server(server_bin, None, runs, size, &guest_opts)
+}
+
+/// Finds the containerized server using `profile`, or starts a new container for it, and waits until it accepts
+/// connections. A running container keeps the options it started with.
+pub fn container_local_host(
+    config: &ContainerConfig,
+    profile: &Path,
+    runs: &Path,
+    root: &Path,
+    size: (u16, u16),
+    options: &LaunchOptions,
+) -> anyhow::Result<Host> {
+    if let Some(running) = running_container(profile)? {
+        tracing::info!(
+            container = %running.container,
+            artifacts = %running.artifacts.display(),
+            "Joining the containerized server already using this profile"
+        );
+        let endpoint = container_published_addr(&running.runtime, &running.container).unwrap_or(running.endpoint);
+        let mut host = wait_for_container_host(&running.runtime, &running.container, &running.artifacts, endpoint)?;
+        host.joined_existing = true;
+        return Ok(host);
+    }
+    spawn_container(config, Some(profile), runs, root, size, options)
+}
+
+/// Starts an ephemeral Guest server inside a Linux container (no persistent profile mounted).
+pub fn container_guest_host(
+    config: &ContainerConfig,
+    runs: &Path,
+    root: &Path,
+    size: (u16, u16),
+    options: &LaunchOptions,
+) -> anyhow::Result<Host> {
+    let mut guest_opts = options.clone();
+    guest_opts.idle_timeout_seconds = guest_opts.idle_timeout_seconds.min(5);
+    spawn_container(config, None, runs, root, size, &guest_opts)
+}
+
+/// Resolves an artifacts directory passed to `--connect --artifacts-dir`: accepts either a single run directory
+/// (containing `server.pem`) or an `--artifacts-root` directory containing `run-*` subdirectories, selecting the
+/// newest ready run directory.
+pub fn resolve_artifacts_dir(dir: &Path) -> anyhow::Result<PathBuf> {
+    if dir.join("server.pem").is_file() {
+        return Ok(dir.to_path_buf());
+    }
+    let entries = std::fs::read_dir(dir).with_context(|| format!("failed to read {}", dir.display()))?;
+    let mut runs: Vec<(SystemTime, String, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.starts_with("run-") {
+                return None;
+            }
+            let path = entry.path();
+            if !path.join("server.pem").is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((modified, name, path))
+        })
+        .collect();
+    runs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    runs.into_iter().next().map(|(_, _, path)| path).with_context(|| {
+        format!(
+            "no server.pem found in {} or any run-* subdirectory beneath it",
+            dir.display()
+        )
+    })
+}
+
+#[derive(Debug, Clone)]
+struct RunningContainer {
+    container: String,
+    runtime: String,
+    artifacts: PathBuf,
+    endpoint: String,
+}
+
+fn running_container(profile: &Path) -> anyhow::Result<Option<RunningContainer>> {
+    let host_path = profile.join(CONTAINER_HOST_FILE);
+    let Ok(raw) = std::fs::read_to_string(&host_path) else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        let _ = std::fs::remove_file(&host_path);
+        return Ok(None);
+    };
+    let (Some(container), Some(runtime), Some(artifacts), Some(endpoint)) = (
+        value["container"].as_str(),
+        value["runtime"].as_str(),
+        value["artifacts"].as_str(),
+        value["endpoint"].as_str(),
+    ) else {
+        let _ = std::fs::remove_file(&host_path);
+        return Ok(None);
+    };
+    if container_is_running(runtime, container) {
+        Ok(Some(RunningContainer {
+            container: container.to_owned(),
+            runtime: runtime.to_owned(),
+            artifacts: PathBuf::from(artifacts),
+            endpoint: endpoint.to_owned(),
+        }))
+    } else {
+        let _ = std::fs::remove_file(&host_path);
+        Ok(None)
+    }
+}
+
+fn write_container_host(profile: &Path, info: &RunningContainer) -> anyhow::Result<()> {
+    let record = serde_json::json!({
+        "container": info.container,
+        "runtime": info.runtime,
+        "artifacts": info.artifacts,
+        "endpoint": info.endpoint,
+    });
+    let path = profile.join(CONTAINER_HOST_FILE);
+    std::fs::write(&path, record.to_string()).with_context(|| format!("failed to write {}", path.display()))
+}
+
+fn ensure_seccomp_profile(root: &Path) -> anyhow::Result<PathBuf> {
+    let path = root.join(SECCOMP_FILE);
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(SECCOMP_PROFILE) {
+        std::fs::create_dir_all(root).with_context(|| format!("failed to create {}", root.display()))?;
+        std::fs::write(&path, SECCOMP_PROFILE)
+            .with_context(|| format!("failed to write seccomp profile {}", path.display()))?;
+    }
+    host_mount_path(&path)
+}
+
+/// Converts `path` into an absolute host path suitable for container bind mounts and `--security-opt`, without
+/// Windows `\\?\` verbatim prefixes that Docker rejects.
+fn host_mount_path(path: &Path) -> anyhow::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to read current working directory")?
+            .join(path)
+    };
+    #[cfg(windows)]
+    {
+        if let Some(raw) = absolute.to_str() {
+            if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+                return Ok(PathBuf::from(format!(r"\\{unc}")));
+            }
+            if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+                return Ok(PathBuf::from(stripped));
+            }
+        }
+    }
+    Ok(absolute)
+}
+
+fn profile_slug(profile: &Path) -> String {
+    let raw = profile.file_name().and_then(|name| name.to_str()).unwrap_or("default");
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .take(24)
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Stable Docker/Podman named volume for a persistent profile's Linux CEF data.
+///
+/// Keeping Chromium's profile on a named volume (native Linux filesystem) avoids slow or broken SQLite/Unix-socket
+/// behavior over Windows/macOS host bind mounts.
+fn container_profile_volume(profile: &Path) -> String {
+    let slug = profile_slug(profile);
+    // FNV-1a 64-bit hash of the canonical profile path prevents collisions between distinct `--data-dir` roots
+    // or profiles whose sanitized slugs match (for example `Work 1` vs `Work-1`).
+    let normalized = normalized_path(profile);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in normalized.to_string_lossy().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("devolutions-browser-profile-{slug}-{hash:016x}")
+}
+
+fn container_name(profile: Option<&Path>, suffix: &str) -> String {
+    match profile {
+        Some(dir) => format!("devolutions-browser-{}-{suffix}", profile_slug(dir)),
+        None => format!("devolutions-browser-guest-{suffix}"),
+    }
+}
+
+fn runtime_command(runtime: &str) -> Command {
+    let mut command = Command::new(runtime);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+fn container_is_running(runtime: &str, name: &str) -> bool {
+    runtime_command(runtime)
+        .args(["inspect", "--format", "{{.State.Running}}", name])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|output| output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == "true")
+}
+
+fn container_published_addr(runtime: &str, name: &str) -> anyhow::Result<String> {
+    let output = runtime_command(runtime)
+        .args(["port", name, &format!("{CONTAINER_PORT}/tcp")])
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("failed to query published port via `{runtime} port`"))?;
+    anyhow::ensure!(
+        output.status.success(),
+        "`{runtime} port {name} {CONTAINER_PORT}/tcp` failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_published_port(&stdout).with_context(|| {
+        format!(
+            "unexpected `{runtime} port` output for container {name}: {}",
+            stdout.trim()
+        )
+    })
+}
+
+fn parse_published_port(output: &str) -> Option<String> {
+    let mut fallback = None;
+    for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if let Some(port) = line.strip_prefix("127.0.0.1:")
+            && port.parse::<u16>().is_ok()
+        {
+            return Some(format!("127.0.0.1:{port}"));
+        }
+        if fallback.is_none()
+            && let Some((_, port)) = line.rsplit_once(':')
+            && port.parse::<u16>().is_ok()
+        {
+            fallback = Some(format!("127.0.0.1:{port}"));
+        }
+    }
+    fallback
+}
+
+fn build_container_run_args(
+    name: &str,
+    image: &str,
+    seccomp: &Path,
+    artifacts: &Path,
+    profile_volume: Option<&str>,
+    size: (u16, u16),
+    options: &LaunchOptions,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "run".into(),
+        "-d".into(),
+        "--rm".into(),
+        "--init".into(),
+        "--name".into(),
+        name.into(),
+        "--shm-size=1g".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt".into(),
+        {
+            let mut opt = OsString::from("seccomp=");
+            opt.push(seccomp);
+            opt
+        },
+        "-p".into(),
+        format!("127.0.0.1:0:{CONTAINER_PORT}").into(),
+        "-v".into(),
+        {
+            let mut mount = OsString::from(artifacts);
+            mount.push(format!(":{CONTAINER_RUN_DIR}"));
+            mount
+        },
+    ];
+    if let Some(volume) = profile_volume {
+        args.push("-v".into());
+        args.push(format!("{volume}:{CONTAINER_PROFILE_DIR}").into());
+    }
+    args.push(image.into());
+    args.push(format!("--bind-addr=0.0.0.0:{CONTAINER_PORT}").into());
+    args.push(format!("--artifacts={CONTAINER_RUN_DIR}").into());
+    let container_profile_dir = if profile_volume.is_some() {
+        CONTAINER_PROFILE_DIR
+    } else {
+        CONTAINER_GUEST_PROFILE_DIR
+    };
+    args.push(format!("--profile-dir={container_profile_dir}").into());
+    args.push(format!("--idle-timeout-seconds={}", options.idle_timeout_seconds).into());
+    args.push(format!("--width={}", size.0).into());
+    args.push(format!("--height={}", size.1).into());
+    if let Some(url) = options.initial_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        args.push(format!("--url={url}").into());
+    }
+    if !options.proxy_server.trim().is_empty() {
+        args.push(format!("--proxy-server={}", options.proxy_server.trim()).into());
+        if !options.proxy_bypass_list.trim().is_empty() {
+            args.push(format!("--proxy-bypass-list={}", options.proxy_bypass_list.trim()).into());
+        }
+    }
+    for origin in &options.policy.media {
+        args.push(format!("--allow-media={origin}").into());
+    }
+    for origin in &options.policy.location {
+        args.push(format!("--allow-location={origin}").into());
+    }
+    args
+}
+
+fn spawn_container(
+    config: &ContainerConfig,
+    profile: Option<&Path>,
+    runs: &Path,
+    root: &Path,
+    size: (u16, u16),
+    options: &LaunchOptions,
+) -> anyhow::Result<Host> {
+    std::fs::create_dir_all(runs).with_context(|| format!("failed to create {}", runs.display()))?;
+    let profiles_root = runs.parent().map(|parent| parent.join("Profiles"));
+    prune_stale_runs(runs, profiles_root.as_deref());
+    let suffix = random_suffix()?;
+    let artifacts = runs.join(format!("run-{suffix}"));
+    std::fs::create_dir(&artifacts).with_context(|| format!("failed to create {}", artifacts.display()))?;
+    let host_artifacts = host_mount_path(&artifacts)?;
+    let seccomp = ensure_seccomp_profile(root)?;
+    let profile_volume = match profile {
+        Some(dir) => {
+            std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+            Some(container_profile_volume(dir))
+        }
+        None => None,
+    };
+    let name = container_name(profile, &suffix);
+    let args = build_container_run_args(
+        &name,
+        &config.image,
+        &seccomp,
+        &host_artifacts,
+        profile_volume.as_deref(),
+        size,
+        options,
+    );
+    let output = runtime_command(&config.runtime)
+        .args(&args)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to invoke `{}` to start container image `{}`",
+                config.runtime, config.image
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let lower = stderr.to_ascii_lowercase();
+        let hint = if lower.contains("unable to find image")
+            || lower.contains("no such image")
+            || lower.contains("pull access denied")
+        {
+            format!(
+                " (package the `{}` image first with `./container/build.sh` or `./container/build.ps1`; see container/README.md)",
+                config.image
+            )
+        } else {
+            String::new()
+        };
+        anyhow::bail!(
+            "`{} run` failed for image `{}`{hint}: {stderr}",
+            config.runtime,
+            config.image
+        );
+    }
+    if let Ok(log) = File::create(artifacts.join("server.log"))
+        && let Ok(stderr_log) = log.try_clone()
+    {
+        let _ = runtime_command(&config.runtime)
+            .args(["logs", "-f", &name])
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(stderr_log)
+            .spawn();
+    }
+    let endpoint = container_published_addr(&config.runtime, &name)?;
+    tracing::info!(
+        container = %name,
+        image = %config.image,
+        %endpoint,
+        guest = profile.is_none(),
+        artifacts = %artifacts.display(),
+        "Started a containerized browser server"
+    );
+    let host = wait_for_container_host(&config.runtime, &name, &artifacts, endpoint.clone())?;
+    if let Some(profile) = profile {
+        write_container_host(
+            profile,
+            &RunningContainer {
+                container: name,
+                runtime: config.runtime.clone(),
+                artifacts,
+                endpoint,
+            },
+        )?;
+    }
+    Ok(host)
+}
+
+fn wait_for_container_host(runtime: &str, name: &str, artifacts: &Path, endpoint: String) -> anyhow::Result<Host> {
+    let started = Instant::now();
+    let mut last_inspect = Instant::now();
+    loop {
+        if artifacts.join("server.addr").is_file()
+            && artifacts.join("server.password").is_file()
+            && artifacts.join("server.pem").is_file()
+        {
+            break;
+        }
+        if last_inspect.elapsed() >= Duration::from_millis(500) {
+            last_inspect = Instant::now();
+            if !container_is_running(runtime, name) {
+                let log_path = artifacts.join("server.log");
+                let log_tail = std::fs::read_to_string(&log_path)
+                    .ok()
+                    .map(|text| {
+                        text.lines()
+                            .rev()
+                            .take(8)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .filter(|text| !text.trim().is_empty());
+                match log_tail {
+                    Some(tail) => anyhow::bail!(
+                        "container `{name}` exited before accepting connections (see {}):\n{tail}",
+                        log_path.display()
+                    ),
+                    None => anyhow::bail!(
+                        "container `{name}` exited before accepting connections; see {}",
+                        log_path.display()
+                    ),
+                }
+            }
+        }
+        anyhow::ensure!(
+            started.elapsed() < START_TIMEOUT,
+            "container `{name}` did not start within {} seconds; see {}",
+            START_TIMEOUT.as_secs(),
+            artifacts.join("server.log").display()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let password = std::fs::read_to_string(artifacts.join("server.password"))
+        .context("failed to read the server's password")?
+        .trim()
+        .to_owned();
+    let certificate = std::fs::read_to_string(artifacts.join("server.pem")).context("failed to read server.pem")?;
+    Ok(Host {
+        endpoint: Endpoint::Tcp(endpoint),
+        username: USERNAME.to_owned(),
+        password,
+        certificate: leaf_certificate(&certificate)?,
+        artifacts: artifacts.to_owned(),
+        joined_existing: false,
+    })
 }
 
 fn spawn_server(
@@ -389,6 +915,9 @@ pub fn prune_stale_runs(runs: &Path, profiles_root: Option<&Path>) {
             }
             if let Ok(Some(artifacts)) = running_server(&dir) {
                 active.insert(normalized_path(&artifacts));
+            }
+            if let Ok(Some(container)) = running_container(&dir) {
+                active.insert(normalized_path(&container.artifacts));
             }
         }
     }
@@ -547,5 +1076,112 @@ mod tests {
         assert!(unrelated.exists(), "non-run-* directory must never be pruned");
         let remaining_inactive = inactive.iter().filter(|p| p.exists()).count();
         assert_eq!(remaining_inactive, 2);
+    }
+
+    #[test]
+    fn parse_published_port_extracts_loopback_address() {
+        assert_eq!(
+            parse_published_port("127.0.0.1:49152\n"),
+            Some("127.0.0.1:49152".to_owned())
+        );
+        assert_eq!(
+            parse_published_port("[::1]:49153\n127.0.0.1:49152\n"),
+            Some("127.0.0.1:49152".to_owned())
+        );
+        assert_eq!(
+            parse_published_port("0.0.0.0:3399\n"),
+            Some("127.0.0.1:3399".to_owned())
+        );
+        assert_eq!(parse_published_port(""), None);
+        assert_eq!(parse_published_port("not-a-port"), None);
+    }
+
+    #[test]
+    fn container_run_args_configure_sandbox_mounts_and_options() {
+        let options = LaunchOptions {
+            policy: DevicePolicy {
+                media: vec!["https://meet.example.com".to_owned()],
+                location: vec!["https://maps.example.com".to_owned()],
+            },
+            proxy_server: "http://proxy:3128".to_owned(),
+            proxy_bypass_list: "localhost".to_owned(),
+            idle_timeout_seconds: 120,
+            initial_url: Some("https://example.com".to_owned()),
+        };
+        let args: Vec<String> = build_container_run_args(
+            "devolutions-browser-work-0102",
+            "devolutions-browser",
+            Path::new("/data/seccomp.json"),
+            Path::new("/data/Runs/run-0102"),
+            Some("devolutions-browser-profile-work-0123456789abcdef"),
+            (1280, 800),
+            &options,
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+
+        assert!(args.contains(&"--cap-drop=ALL".to_owned()));
+        assert!(args.contains(&"--shm-size=1g".to_owned()));
+        assert!(args.contains(&"--init".to_owned()));
+        assert!(args.contains(&"seccomp=/data/seccomp.json".to_owned()));
+        assert!(args.contains(&"127.0.0.1:0:3399".to_owned()));
+        assert!(args.contains(&"/data/Runs/run-0102:/var/lib/devolutions-browser/run".to_owned()));
+        assert!(args.contains(
+            &"devolutions-browser-profile-work-0123456789abcdef:/var/lib/devolutions-browser/profile".to_owned()
+        ));
+        assert!(args.contains(&"--bind-addr=0.0.0.0:3399".to_owned()));
+        assert!(args.contains(&"--profile-dir=/var/lib/devolutions-browser/profile".to_owned()));
+        assert!(args.contains(&"--url=https://example.com".to_owned()));
+        assert!(args.contains(&"--proxy-server=http://proxy:3128".to_owned()));
+        assert!(args.contains(&"--proxy-bypass-list=localhost".to_owned()));
+        assert!(args.contains(&"--allow-media=https://meet.example.com".to_owned()));
+        assert!(args.contains(&"--allow-location=https://maps.example.com".to_owned()));
+
+        let guest_args: Vec<String> = build_container_run_args(
+            "devolutions-browser-guest-0102",
+            "devolutions-browser",
+            Path::new("/data/seccomp.json"),
+            Path::new("/data/Runs/run-0102"),
+            None,
+            (1280, 800),
+            &LaunchOptions::default(),
+        )
+        .into_iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+        assert!(guest_args.contains(&"--profile-dir=/tmp/devolutions-browser-guest-profile".to_owned()));
+    }
+
+    #[test]
+    fn resolve_artifacts_dir_accepts_direct_run_or_artifacts_root() {
+        let dir = tempfile::tempdir().expect("artifacts");
+        let direct = dir.path().join("direct");
+        std::fs::create_dir(&direct).unwrap();
+        std::fs::write(direct.join("server.pem"), "pem").unwrap();
+        assert_eq!(resolve_artifacts_dir(&direct).expect("direct run"), direct);
+
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let older = root.join("run-1000-aaaa");
+        let newer = root.join("run-2000-bbbb");
+        std::fs::create_dir(&older).unwrap();
+        std::fs::create_dir(&newer).unwrap();
+        std::fs::write(older.join("server.pem"), "old").unwrap();
+        std::fs::write(newer.join("server.pem"), "new").unwrap();
+        assert_eq!(resolve_artifacts_dir(&root).expect("latest run"), newer);
+
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert!(resolve_artifacts_dir(&empty).is_err());
+    }
+
+    #[test]
+    fn container_name_sanitizes_profile_and_guest() {
+        assert_eq!(container_name(None, "abcd"), "devolutions-browser-guest-abcd");
+        assert_eq!(
+            container_name(Some(Path::new("/p/Work 2")), "abcd"),
+            "devolutions-browser-work-2-abcd"
+        );
     }
 }

@@ -32,7 +32,7 @@ use crate::chrome::{
     Chrome, ChromeAction, KeyOutcome, Mode, PointerResult, ShellState, TabMenu, TabSnapshot, chrome_key_from_input,
 };
 use crate::keymap;
-use crate::launch::{Host, Layout};
+use crate::launch::{Host, Layout, ServerTarget};
 use crate::now;
 use crate::omnibox;
 use crate::overlays::{
@@ -122,7 +122,7 @@ pub struct ProfileContext {
     pub guest: bool,
     /// `Some(addr)` when connected to an externally managed server via `--connect`.
     pub remote_addr: Option<String>,
-    pub server_bin: Option<PathBuf>,
+    pub server_target: ServerTarget,
     pub window_bounds: WindowBounds,
 }
 
@@ -1101,11 +1101,12 @@ impl State {
                         continue;
                     }
                     let target = (!window.profile.guest).then_some(window.profile.profile_name.as_str());
-                    if let Err(error) = window.profile.layout.spawn_window(
-                        target,
-                        window.profile.guest,
-                        window.profile.server_bin.as_deref(),
-                    ) {
+                    if let Err(error) =
+                        window
+                            .profile
+                            .layout
+                            .spawn_window(target, window.profile.guest, &window.profile.server_target)
+                    {
                         tracing::warn!(%error, "Failed to open new window");
                     }
                 }
@@ -1114,11 +1115,10 @@ impl State {
                         tracing::info!("New local guest window is disabled during --connect remote sessions");
                         continue;
                     }
-                    if let Err(error) =
-                        window
-                            .profile
-                            .layout
-                            .spawn_window(None, true, window.profile.server_bin.as_deref())
+                    if let Err(error) = window
+                        .profile
+                        .layout
+                        .spawn_window(None, true, &window.profile.server_target)
                     {
                         tracing::warn!(%error, "Failed to open guest window");
                     }
@@ -1438,7 +1438,7 @@ impl State {
                     match window
                         .profile
                         .layout
-                        .spawn_window(Some(&name), false, window.profile.server_bin.as_deref())
+                        .spawn_window(Some(&name), false, &window.profile.server_target)
                     {
                         Ok(()) => {
                             window.overlays.close_panel()?;
@@ -1464,7 +1464,7 @@ impl State {
                         window
                             .profile
                             .layout
-                            .spawn_window(Some(&name), false, window.profile.server_bin.as_deref())
+                            .spawn_window(Some(&name), false, &window.profile.server_target)
                     }) {
                         Ok(()) => format!("Created and opened profile \"{name}\"."),
                         Err(error) => format!("{error}"),
