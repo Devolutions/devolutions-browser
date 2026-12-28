@@ -24,7 +24,10 @@ use rustolonia::{
 
 use crate::omnibox::Suggestion;
 use crate::settings::{SearchEngine, Settings, StartupBehavior, ThemeMode, parse_origin_list};
-use crate::storage::{Bookmark, ClearDataOptions, ClearScope, HistoryEntry};
+use crate::storage::{
+    Bookmark, ClearDataOptions, ClearScope, HistoryEntry, SitePermissionDecision, SitePrefsStore,
+    permission_display_label,
+};
 
 /// Height of the bookmarks bar in device-independent pixels when visible.
 pub const BOOKMARKS_BAR_HEIGHT: f64 = 30.0;
@@ -34,6 +37,7 @@ const OMNIBOX_SLOTS: usize = 8;
 const LIST_SLOTS: usize = 60;
 const PROFILE_SLOTS: usize = 20;
 const FOLDER_CHIP_SLOTS: usize = 7;
+const SITE_PREF_SLOTS: usize = 24;
 
 /// Official Devolutions Browser vector mark and wordmark geometry (from `assets/logo.svg` & `assets/logo-dark.svg`).
 const BRAND_EMBLEM_STROKE: &str = "M53 128A57 57 0 1 1 115 151L70 106L105 71L126 92L110 108";
@@ -164,6 +168,9 @@ pub enum OverlayEvent {
     DeleteProfile(String),
     NewGuestWindow,
     MenuAction(MenuCommand),
+    RevokeSitePermission { origin: String, permission: String },
+    ResetSiteZoom(String),
+    ClearAllSitePrefs,
 }
 
 /// Snapshot of a single profile shown in the Profiles panel.
@@ -1176,6 +1183,24 @@ pub struct SettingsPanel {
     allow_location: TextBox,
     idle_timeout: TextBox,
     status: TextBlock,
+    site_prefs_header: TextBlock,
+    site_prefs_empty: TextBlock,
+    site_prefs_clear_all: Button,
+    site_pref_slots: Vec<SitePrefSlot>,
+}
+
+#[derive(Clone)]
+enum SitePrefAction {
+    RevokePermission { origin: String, permission: String },
+    ResetZoom(String),
+}
+
+struct SitePrefSlot {
+    row: Border,
+    origin: TextBlock,
+    detail: TextBlock,
+    remove: Button,
+    action: Rc<RefCell<Option<SitePrefAction>>>,
 }
 
 impl SettingsPanel {
@@ -1373,6 +1398,86 @@ impl SettingsPanel {
             form.children()?.add(group)?;
         }
 
+        let site_prefs_header = label(14.0, INK, "Saved site permissions & zoom")?;
+        site_prefs_header.set_font_weight(FontWeight::DemiBold)?;
+        site_prefs_header.set_vertical_alignment(VerticalAlignment::Center)?;
+
+        let site_prefs_clear_all = Button::new()?;
+        site_prefs_clear_all.set_content_text("Clear all")?;
+        site_prefs_clear_all.set_visible(false)?;
+        {
+            let events = Rc::clone(&events);
+            site_prefs_clear_all.on_click(scope, move |()| events(OverlayEvent::ClearAllSitePrefs))?;
+        }
+
+        let site_prefs_top = StackPanel::new()?;
+        site_prefs_top.set_orientation(Orientation::Horizontal)?;
+        site_prefs_top.set_spacing(12.0)?;
+        site_prefs_top.children()?.add(site_prefs_header.clone())?;
+        site_prefs_top.children()?.add(site_prefs_clear_all.clone())?;
+
+        let site_prefs_empty = label(12.0, MUTED, "No saved site permissions or custom zoom levels.")?;
+
+        let site_prefs_list = StackPanel::new()?;
+        site_prefs_list.set_orientation(Orientation::Vertical)?;
+        site_prefs_list.set_spacing(6.0)?;
+        let mut site_pref_slots = Vec::with_capacity(SITE_PREF_SLOTS);
+        for _ in 0..SITE_PREF_SLOTS {
+            let origin = label(12.0, INK, "")?;
+            origin.set_font_weight(FontWeight::Medium)?;
+            origin.set_width(300.0)?;
+            origin.set_vertical_alignment(VerticalAlignment::Center)?;
+
+            let detail = label(12.0, MUTED, "")?;
+            detail.set_width(220.0)?;
+            detail.set_vertical_alignment(VerticalAlignment::Center)?;
+
+            let action: Rc<RefCell<Option<SitePrefAction>>> = Rc::new(RefCell::new(None));
+            let remove = Button::new()?;
+            remove.set_content_text("Remove")?;
+            {
+                let events = Rc::clone(&events);
+                let action = Rc::clone(&action);
+                remove.on_click(scope, move |()| {
+                    if let Some(target) = action.borrow().clone() {
+                        match target {
+                            SitePrefAction::RevokePermission { origin, permission } => {
+                                events(OverlayEvent::RevokeSitePermission { origin, permission });
+                            }
+                            SitePrefAction::ResetZoom(origin) => {
+                                events(OverlayEvent::ResetSiteZoom(origin));
+                            }
+                        }
+                    }
+                })?;
+            }
+
+            let inner = StackPanel::new()?;
+            inner.set_orientation(Orientation::Horizontal)?;
+            inner.set_spacing(10.0)?;
+            inner.children()?.add(origin.clone())?;
+            inner.children()?.add(detail.clone())?;
+            inner.children()?.add(remove.clone())?;
+
+            let row = Border::new()?;
+            row.set_padding(Thickness::new(10.0, 6.0, 10.0, 6.0))?;
+            row.set_corner_radius(CornerRadius::uniform(6.0))?;
+            row.set_border_thickness(Thickness::uniform(1.0))?;
+            row.set_border_brush(Some(Paint::from(BORDER_COLOR)))?;
+            row.set_background(Some(Paint::from(ROW_BG)))?;
+            row.set_child(&inner)?;
+            row.set_visible(false)?;
+
+            site_prefs_list.children()?.add(row.clone())?;
+            site_pref_slots.push(SitePrefSlot {
+                row,
+                origin,
+                detail,
+                remove,
+                action,
+            });
+        }
+
         let (header, title) = header_row(scope, "Settings", 640.0, events)?;
 
         let container = StackPanel::new()?;
@@ -1384,6 +1489,9 @@ impl SettingsPanel {
         container.children()?.add(header)?;
         container.children()?.add(status.clone())?;
         container.children()?.add(form)?;
+        container.children()?.add(site_prefs_top)?;
+        container.children()?.add(site_prefs_empty.clone())?;
+        container.children()?.add(site_prefs_list)?;
 
         let scroll = ScrollViewer::new()?;
         scroll.set_content(&container)?;
@@ -1412,6 +1520,10 @@ impl SettingsPanel {
             allow_location,
             idle_timeout,
             status,
+            site_prefs_header,
+            site_prefs_empty,
+            site_prefs_clear_all,
+            site_pref_slots,
         })
     }
 
@@ -1456,6 +1568,58 @@ impl SettingsPanel {
             &self.idle_timeout,
         ] {
             field.set_foreground(Some(Paint::from(p.ink)))?;
+        }
+        self.site_prefs_header.set_foreground(Some(Paint::from(p.ink)))?;
+        self.site_prefs_empty.set_foreground(Some(Paint::from(p.muted)))?;
+        for slot in &self.site_pref_slots {
+            slot.row.set_background(Some(Paint::from(p.row_bg)))?;
+            slot.row.set_border_brush(Some(Paint::from(p.border)))?;
+            slot.origin.set_foreground(Some(Paint::from(p.ink)))?;
+            slot.detail.set_foreground(Some(Paint::from(p.muted)))?;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_site_prefs(&self, store: &SitePrefsStore) -> rustolonia::Result<()> {
+        let mut items: Vec<(String, String, &'static str, SitePrefAction)> = Vec::new();
+        for (origin, key, decision) in store.permission_entries() {
+            let label = permission_display_label(&key);
+            let state = match decision {
+                SitePermissionDecision::Allow => "Allow",
+                SitePermissionDecision::Deny => "Deny",
+            };
+            items.push((
+                origin.clone(),
+                format!("{label}: {state}"),
+                "Remove",
+                SitePrefAction::RevokePermission {
+                    origin,
+                    permission: key,
+                },
+            ));
+        }
+        for (origin, percent) in store.zoom_entries() {
+            items.push((
+                origin.clone(),
+                format!("Zoom: {percent}%"),
+                "Reset",
+                SitePrefAction::ResetZoom(origin),
+            ));
+        }
+        let has_any = !items.is_empty();
+        self.site_prefs_empty.set_visible(!has_any)?;
+        self.site_prefs_clear_all.set_visible(has_any)?;
+        for (index, slot) in self.site_pref_slots.iter().enumerate() {
+            if let Some((origin, detail, btn_label, action)) = items.get(index) {
+                slot.origin.set_text(origin)?;
+                slot.detail.set_text(detail)?;
+                slot.remove.set_content_text(btn_label)?;
+                *slot.action.borrow_mut() = Some(action.clone());
+                slot.row.set_visible(true)?;
+            } else {
+                *slot.action.borrow_mut() = None;
+                slot.row.set_visible(false)?;
+            }
         }
         Ok(())
     }

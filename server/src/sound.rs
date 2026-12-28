@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,6 +12,8 @@ use tokio::sync::mpsc::UnboundedSender;
 pub const CAPTURE_SAMPLE_RATE: u32 = 48_000;
 pub const CAPTURE_FRAMES_PER_BUFFER: i32 = 960;
 const MAX_PACKET_FRAMES: usize = 4_800;
+const MAX_TAB_BUFFER_FRAMES: usize = 9_600;
+const STALE_STREAM_AGE: Duration = Duration::from_millis(150);
 const MAX_IN_FLIGHT_WAVES: usize = 32;
 const MAX_QUEUED_WAVES: usize = 4;
 const CONFIRM_STALL_RECOVERY: Duration = Duration::from_secs(5);
@@ -37,9 +40,48 @@ pub(crate) struct AudioOutput {
 #[derive(Debug, Default)]
 struct Shared {
     events: Option<UnboundedSender<ServerEvent>>,
-    active_tab: i32,
     generation: u64,
     stream: Option<ActiveStream>,
+    streams: BTreeMap<i32, TabAudioBuffer>,
+}
+
+#[derive(Debug)]
+struct TabAudioBuffer {
+    left: VecDeque<f32>,
+    right: VecDeque<f32>,
+    updated_at: Instant,
+}
+
+impl TabAudioBuffer {
+    fn new(now: Instant) -> Self {
+        Self {
+            left: VecDeque::new(),
+            right: VecDeque::new(),
+            updated_at: now,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.left.len()
+    }
+
+    fn push(&mut self, left_plane: &[f32], right_plane: &[f32], frames: usize, now: Instant) {
+        self.updated_at = now;
+        for i in 0..frames {
+            let l = if left_plane[i].is_finite() { left_plane[i] } else { 0.0 };
+            let r = if right_plane[i].is_finite() {
+                right_plane[i]
+            } else {
+                0.0
+            };
+            self.left.push_back(l);
+            self.right.push_back(r);
+        }
+        while self.left.len() > MAX_TAB_BUFFER_FRAMES {
+            self.left.pop_front();
+            self.right.pop_front();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -64,25 +106,25 @@ impl AudioOutput {
         self.enabled
     }
 
-    pub(crate) fn set_active_tab(&self, tab: i32) {
-        if self.enabled {
-            self.shared.lock().expect("audio-output state poisoned").active_tab = tab;
-        }
-    }
-
-    /// The tab whose audio plays, when audio is enabled.
-    pub(crate) fn active_tab(&self) -> i32 {
-        self.shared.lock().expect("audio-output state poisoned").active_tab
-    }
-
     pub(crate) fn disconnected(&self) {
         if !self.enabled {
             return;
         }
         let mut shared = self.shared.lock().expect("audio-output state poisoned");
         shared.generation = shared.generation.wrapping_add(1);
+        shared.streams.clear();
         if let Some(stream) = shared.stream.take() {
             stream.token.store(false, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn remove_tab(&self, tab: i32) {
+        if self.enabled {
+            self.shared
+                .lock()
+                .expect("audio-output state poisoned")
+                .streams
+                .remove(&tab);
         }
     }
 
@@ -99,54 +141,131 @@ impl AudioOutput {
         if channels.iter().any(|plane| plane.len() < bounded_frames) {
             return;
         }
-        let dispatch = {
+        let now = Instant::now();
+        let dispatches = {
             let mut shared = self.shared.lock().expect("audio-output state poisoned");
-            if shared.active_tab != tab {
-                return;
-            }
+            shared
+                .streams
+                .retain(|&id, buf| id == tab || now.duration_since(buf.updated_at) <= STALE_STREAM_AGE);
             let Some(events) = shared.events.clone() else {
                 return;
             };
-            let Some(stream) = shared.stream.as_mut() else {
+            let Some(format) = shared.stream.as_ref().map(|stream| stream.format.clone()) else {
                 return;
             };
-            let queued = MAX_QUEUED_WAVES.saturating_sub(stream.queued_permits.available_permits());
-            if MAX_IN_FLIGHT_WAVES <= stream.unconfirmed.saturating_add(queued) {
-                let now = Instant::now();
-                let since = *stream.blocked_since.get_or_insert(now);
-                if now.duration_since(since) < CONFIRM_STALL_RECOVERY {
-                    tracing::trace!("Dropping browser audio packet while RDPSND blocks are unconfirmed");
-                    return;
-                }
-                // Recover if client confirmations stalled past the 16-bit RDPSND timestamp horizon.
-                stream.unconfirmed = 0;
-                stream.blocked_since = None;
-            } else {
-                stream.blocked_since = None;
-            }
-            let Ok(permit) = Arc::clone(&stream.queued_permits).try_acquire_owned() else {
-                tracing::trace!("Dropping browser audio packet while RDPSND event queue is full");
-                return;
-            };
-            let pcm = encode_planar_f32_to_pcm16(channels, bounded_frames, &stream.format);
-            if pcm.is_empty() {
-                return;
-            }
             let timestamp = u32::try_from(pts_ms.max(0) & i64::from(u32::MAX)).unwrap_or(0);
-            (events, pcm, timestamp, permit, Arc::clone(&stream.token))
+            let single_tab = shared.streams.is_empty()
+                || (shared.streams.len() == 1 && shared.streams.get(&tab).is_some_and(|buf| buf.len() == 0));
+
+            let mut out = Vec::new();
+            if single_tab {
+                shared
+                    .streams
+                    .entry(tab)
+                    .and_modify(|buf| buf.updated_at = now)
+                    .or_insert_with(|| TabAudioBuffer::new(now));
+                if let Some(wave) = prepare_wave(&mut shared, &events, &format, channels, bounded_frames, timestamp) {
+                    out.push(wave);
+                }
+            } else {
+                let left_plane = channels[0];
+                let right_plane = channels.get(1).copied().unwrap_or(left_plane);
+                shared
+                    .streams
+                    .entry(tab)
+                    .or_insert_with(|| TabAudioBuffer::new(now))
+                    .push(left_plane, right_plane, bounded_frames, now);
+
+                let chunk_cap = CAPTURE_FRAMES_PER_BUFFER as usize;
+                loop {
+                    let min_len = shared.streams.values().map(TabAudioBuffer::len).min().unwrap_or(0);
+                    let max_len = shared.streams.values().map(TabAudioBuffer::len).max().unwrap_or(0);
+                    let mix_frames = if min_len > 0 {
+                        min_len.min(chunk_cap)
+                    } else if max_len >= chunk_cap * 2 {
+                        chunk_cap
+                    } else {
+                        break;
+                    };
+                    let mut mixed_left = vec![0.0_f32; mix_frames];
+                    let mut mixed_right = vec![0.0_f32; mix_frames];
+                    for buf in shared.streams.values_mut() {
+                        for i in 0..mix_frames {
+                            mixed_left[i] += buf.left.pop_front().unwrap_or(0.0);
+                            mixed_right[i] += buf.right.pop_front().unwrap_or(0.0);
+                        }
+                    }
+                    for sample in &mut mixed_left {
+                        *sample = sample.clamp(-1.0, 1.0);
+                    }
+                    for sample in &mut mixed_right {
+                        *sample = sample.clamp(-1.0, 1.0);
+                    }
+                    let planes = [mixed_left.as_slice(), mixed_right.as_slice()];
+                    match prepare_wave(&mut shared, &events, &format, &planes, mix_frames, timestamp) {
+                        Some(wave) => out.push(wave),
+                        None => break,
+                    }
+                }
+            }
+            out
         };
-        let (events, pcm, timestamp, permit, token) = dispatch;
-        if events
-            .send(ServerEvent::RdpsndWithValidity {
-                message: RdpsndServerMessage::Wave(pcm, timestamp),
-                permit: Some(permit),
-                is_current: Box::new(move || token.load(Ordering::Acquire)),
-            })
-            .is_err()
-        {
-            self.disconnected();
+        for (events, pcm, timestamp, permit, token) in dispatches {
+            if events
+                .send(ServerEvent::RdpsndWithValidity {
+                    message: RdpsndServerMessage::Wave(pcm, timestamp),
+                    permit: Some(permit),
+                    is_current: Box::new(move || token.load(Ordering::Acquire)),
+                })
+                .is_err()
+            {
+                self.disconnected();
+                break;
+            }
         }
     }
+}
+
+type PreparedWave = (
+    UnboundedSender<ServerEvent>,
+    Vec<u8>,
+    u32,
+    tokio::sync::OwnedSemaphorePermit,
+    Arc<AtomicBool>,
+);
+
+fn prepare_wave(
+    shared: &mut Shared,
+    events: &UnboundedSender<ServerEvent>,
+    format: &AudioFormat,
+    channels: &[&[f32]],
+    frames: usize,
+    timestamp: u32,
+) -> Option<PreparedWave> {
+    let stream = shared.stream.as_mut()?;
+    let queued = MAX_QUEUED_WAVES.saturating_sub(stream.queued_permits.available_permits());
+    if MAX_IN_FLIGHT_WAVES <= stream.unconfirmed.saturating_add(queued) {
+        let now = Instant::now();
+        let since = *stream.blocked_since.get_or_insert(now);
+        if now.duration_since(since) < CONFIRM_STALL_RECOVERY {
+            tracing::trace!("Dropping browser audio packet while RDPSND blocks are unconfirmed");
+            return None;
+        }
+        // Recover if client confirmations stalled past the 16-bit RDPSND timestamp horizon.
+        stream.unconfirmed = 0;
+        stream.blocked_since = None;
+    } else {
+        stream.blocked_since = None;
+    }
+    let Ok(permit) = Arc::clone(&stream.queued_permits).try_acquire_owned() else {
+        tracing::trace!("Dropping browser audio packet while RDPSND event queue is full");
+        return None;
+    };
+    let pcm = encode_planar_f32_to_pcm16(channels, frames, format);
+    if pcm.is_empty() {
+        return None;
+    }
+    Some((events.clone(), pcm, timestamp, permit, Arc::clone(&stream.token)))
 }
 
 impl ServerEventSender for AudioOutput {
@@ -257,13 +376,29 @@ fn encode_planar_f32_to_pcm16(planes: &[&[f32]], in_frames: usize, target: &Audi
     }
     let mut pcm = Vec::with_capacity(out_frames * out_channels * 2);
     for out_idx in 0..out_frames {
-        let src_idx = if out_rate == CAPTURE_SAMPLE_RATE {
-            out_idx
+        let (left, right) = if out_rate == CAPTURE_SAMPLE_RATE || in_frames == 1 || out_frames == 1 {
+            let src_idx = if out_rate == CAPTURE_SAMPLE_RATE {
+                out_idx
+            } else {
+                ((out_idx * in_frames) / out_frames).min(in_frames - 1)
+            };
+            let l = planes[0][src_idx];
+            let r = planes.get(1).map_or(l, |plane| plane[src_idx]);
+            (l, r)
         } else {
-            ((out_idx * in_frames) / out_frames).min(in_frames - 1)
+            let pos = (out_idx as f64) * (CAPTURE_SAMPLE_RATE as f64) / (out_rate as f64);
+            let idx = (pos.floor() as usize).min(in_frames - 1);
+            let next = (idx + 1).min(in_frames - 1);
+            let frac = (pos - idx as f64) as f32;
+            let lerp = |plane: &[f32]| {
+                let a = if plane[idx].is_finite() { plane[idx] } else { 0.0 };
+                let b = if plane[next].is_finite() { plane[next] } else { 0.0 };
+                a + (b - a) * frac
+            };
+            let l = lerp(planes[0]);
+            let r = planes.get(1).map_or(l, |plane| lerp(plane));
+            (l, r)
         };
-        let left = planes[0][src_idx];
-        let right = planes.get(1).map_or(left, |plane| plane[src_idx]);
         if out_channels == 2 {
             pcm.extend_from_slice(&sample_to_i16(left).to_le_bytes());
             pcm.extend_from_slice(&sample_to_i16(right).to_le_bytes());
@@ -313,16 +448,13 @@ mod tests {
 
     // oracle: mutant swapping stereo channels, mis-scaling normalized floats, or propagating NaN.
     #[test]
-    fn planar_float_packets_encode_interleaved_little_endian_pcm16_for_active_tab() {
+    fn planar_float_packets_encode_interleaved_little_endian_pcm16_and_mix_background_tabs() {
         let mut output = AudioOutput::new(true);
         let (sender, mut events) = unbounded_channel();
         output.set_sender(sender);
-        output.set_active_tab(1);
         let _server = negotiate(&mut output, 2);
 
-        output.push_planar_f32(2, &[&[1.0], &[1.0]], 1, 100);
-        assert!(events.try_recv().is_err(), "inactive tab audio was forwarded");
-
+        // First packet from a single tab takes the zero-latency fast path.
         output.push_planar_f32(1, &[&[1.0, f32::NAN], &[-1.0, 0.0]], 2, 250);
         let ServerEvent::RdpsndWithValidity {
             message: RdpsndServerMessage::Wave(bytes, ts),
@@ -333,14 +465,57 @@ mod tests {
             panic!("expected RDPSND wave event");
         };
         assert!(is_current());
-        output.disconnected();
-        assert!(!is_current(), "disconnect must invalidate queued RDPSND waves");
         assert_eq!(ts, 250);
         let samples: Vec<i16> = bytes
             .chunks_exact(2)
             .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
             .collect();
         assert_eq!(samples, [i16::MAX, -i16::MAX, 0, 0]);
+
+        // Second active tab triggers software mixing and additive clamping to [-1.0, 1.0].
+        output.push_planar_f32(2, &[&[0.6, -0.7], &[0.5, -0.6]], 2, 270);
+        assert!(events.try_recv().is_err(), "mixer waits for tab 1 chunk");
+        output.push_planar_f32(1, &[&[0.7, -0.6], &[0.2, 0.1]], 2, 270);
+        let ServerEvent::RdpsndWithValidity {
+            message: RdpsndServerMessage::Wave(mixed_bytes, _),
+            ..
+        } = events.try_recv().expect("mixed wave")
+        else {
+            panic!("expected mixed RDPSND wave event");
+        };
+        let mixed: Vec<i16> = mixed_bytes
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        assert_eq!(mixed[0], i16::MAX, "positive sum should clamp to +1.0");
+        assert_eq!(mixed[2], -i16::MAX, "negative sum should clamp to -1.0");
+        assert_eq!(mixed[1], sample_to_i16(0.7));
+        assert_eq!(mixed[3], sample_to_i16(-0.5));
+
+        // Removing the background tab returns tab 1 to the zero-latency fast path.
+        output.remove_tab(2);
+        output.push_planar_f32(1, &[&[0.25], &[0.25]], 1, 290);
+        assert!(events.try_recv().is_ok(), "single tab should bypass mixer buffer");
+
+        output.disconnected();
+        assert!(!is_current(), "disconnect must invalidate queued RDPSND waves");
+    }
+
+    #[test]
+    fn linear_resampler_interpolates_48khz_to_44100hz() {
+        let ramp: Vec<f32> = (0..480).map(|i| i as f32 / 479.0).collect();
+        let format = pcm_output_format(1, 44_100);
+        let bytes = encode_planar_f32_to_pcm16(&[&ramp], ramp.len(), &format);
+        let samples: Vec<i16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        assert_eq!(samples.len(), 441);
+        assert_eq!(samples[0], 0);
+        // Check mid-sample is linearly interpolated between adjacent 48kHz samples.
+        let expected_pos = 10.0 * 48_000.0 / 44_100.0;
+        let expected_val = (expected_pos / 479.0) as f32;
+        assert!((samples[10] - sample_to_i16(expected_val)).abs() <= 1);
     }
 
     // oracle: mutant queueing unbounded RDPSND waves without client WaveConfirm or double-counting duplicate/forged confirms.
@@ -349,7 +524,6 @@ mod tests {
         let mut output = AudioOutput::new(true);
         let (sender, mut events) = unbounded_channel();
         output.set_sender(sender);
-        output.set_active_tab(1);
         let mut server = negotiate(&mut output, 1);
 
         for i in 0..MAX_IN_FLIGHT_WAVES {

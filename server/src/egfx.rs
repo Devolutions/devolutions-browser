@@ -23,8 +23,18 @@ use crate::damage::{Damage, Rect};
 use crate::frames::{Consumer, FrameStore, extract};
 use crate::stats;
 
-/// Highest quantizer the AVC420 encoder may use, which each region also reports. Above about 20, text visibly blurs.
+/// Highest quantizer the AVC420 encoder may use on calm links, which each region also reports. Above about 20, text
+/// visibly blurs until the lossless refinement replaces it.
 const AVC420_MAX_QP: u8 = 20;
+const AVC420_MIN_MAX_QP: u8 = AVC420_MAX_QP;
+const AVC420_CEIL_MAX_QP: u8 = 34;
+const RATE_MIN_PERMILLE: u32 = 150;
+const RATE_MAX_PERMILLE: u32 = 1000;
+const RATE_MIN_BITRATE_BPS: u32 = 500_000;
+const RATE_HIGH_CYCLE: Duration = Duration::from_millis(60);
+const RATE_LOW_CYCLE: Duration = Duration::from_millis(30);
+const RATE_RECOVER_CALM: Duration = Duration::from_secs(1);
+const RATE_QOE_HIGH_SE_MS: u32 = 80;
 /// Matches the windowless frame rate CEF paints at.
 const AVC420_FRAME_RATE: f32 = 60.0;
 /// Damage up to this many pixels always goes out losslessly: ClearCodec encodes it in microseconds, while H.264 encodes
@@ -103,6 +113,66 @@ impl Default for Shared {
 /// so at least every [`PACING_PROBE`] one frame waits until nothing else is in flight: the window keeps tracking the
 /// link instead of sticking to an old measure.
 /// Locked only under the graphics pipeline's lock, which both the encoder thread and the acknowledgement handler hold.
+#[derive(Debug)]
+struct AdaptiveRateControl {
+    scale_permille: u32,
+    max_qp: u8,
+    last_congestion: Option<Instant>,
+}
+
+impl Default for AdaptiveRateControl {
+    fn default() -> Self {
+        Self {
+            scale_permille: RATE_MAX_PERMILLE,
+            max_qp: AVC420_MIN_MAX_QP,
+            last_congestion: None,
+        }
+    }
+}
+
+impl AdaptiveRateControl {
+    fn on_backpressure(&mut self, now: Instant) {
+        self.scale_permille = (self.scale_permille * 750 / 1000).max(RATE_MIN_PERMILLE);
+        self.max_qp = (self.max_qp + 3).min(AVC420_CEIL_MAX_QP);
+        self.last_congestion = Some(now);
+    }
+
+    fn on_cycle(&mut self, cycle: Duration, now: Instant) {
+        if cycle > RATE_HIGH_CYCLE {
+            self.scale_permille = (self.scale_permille * 800 / 1000).max(RATE_MIN_PERMILLE);
+            self.max_qp = (self.max_qp + 2).min(AVC420_CEIL_MAX_QP);
+            self.last_congestion = Some(now);
+        } else if cycle <= RATE_LOW_CYCLE
+            && self
+                .last_congestion
+                .is_none_or(|at| now.duration_since(at) >= RATE_RECOVER_CALM)
+        {
+            self.scale_permille = (self.scale_permille + 50).min(RATE_MAX_PERMILLE);
+            self.max_qp = self.max_qp.saturating_sub(1).max(AVC420_MIN_MAX_QP);
+        }
+    }
+
+    fn on_qoe(&mut self, metrics: &QoeMetrics, now: Instant) {
+        self.on_qoe_se(metrics.time_diff_se, now);
+    }
+
+    fn on_qoe_se(&mut self, time_diff_se: u16, now: Instant) {
+        if u32::from(time_diff_se) > RATE_QOE_HIGH_SE_MS {
+            self.scale_permille = (self.scale_permille * 850 / 1000).max(RATE_MIN_PERMILLE);
+            self.max_qp = (self.max_qp + 2).min(AVC420_CEIL_MAX_QP);
+            self.last_congestion = Some(now);
+        }
+    }
+
+    fn target(&self, aligned_width: usize, aligned_height: usize) -> (u32, u8) {
+        // 0.15 bits per pixel at 60 frames per second: about 19 Mbit/s at 1080p when unthrottled.
+        let base = (aligned_width as u64) * (aligned_height as u64) * 9;
+        let scaled = base * u64::from(self.scale_permille) / 1000;
+        let bps = u32::try_from(scaled).unwrap_or(u32::MAX).max(RATE_MIN_BITRATE_BPS);
+        (bps, self.max_qp)
+    }
+}
+
 #[derive(Default)]
 struct Pacing {
     /// Lone frames awaiting acknowledgement: when each was sent and how long it took to encode.
@@ -111,6 +181,8 @@ struct Pacing {
     cycles: VecDeque<Duration>,
     /// When a frame last went out alone.
     last_lone: Option<Instant>,
+    /// Adaptive AVC420 bitrate and QP ceiling based on link feedback.
+    rate: AdaptiveRateControl,
 }
 
 impl Pacing {
@@ -136,6 +208,19 @@ impl Pacing {
             self.cycles.pop_front();
         }
         self.cycles.push_back(cycle);
+        self.rate.on_cycle(cycle, Instant::now());
+    }
+
+    fn on_backpressure(&mut self) {
+        self.rate.on_backpressure(Instant::now());
+    }
+
+    fn on_qoe(&mut self, metrics: &QoeMetrics) {
+        self.rate.on_qoe(metrics, Instant::now());
+    }
+
+    fn rate_target(&self, aligned_width: usize, aligned_height: usize) -> (u32, u8) {
+        self.rate.target(aligned_width, aligned_height)
     }
 
     /// How many frames may be in flight: one when a probe is due, [`MAX_IN_FLIGHT`] until a few cycles have been
@@ -269,6 +354,7 @@ impl GraphicsPipelineHandler for Handler {
 
     fn on_qoe_metrics(&mut self, metrics: QoeMetrics) {
         stats::qoe(metrics.time_diff_se, metrics.time_diff_dr);
+        self.pacing.lock().expect("egfx pacing poisoned").on_qoe(&metrics);
     }
 
     fn on_close(&mut self) {
@@ -473,6 +559,7 @@ impl Worker {
                 gfx.set_max_frames_in_flight(window);
             }
             if gfx.should_backpressure() {
+                self.pacing.lock().expect("egfx pacing poisoned").on_backpressure();
                 stats::backpressure();
                 return Step::Wait(IDLE_WAIT);
             }
@@ -638,9 +725,24 @@ impl Worker {
 
     fn send_avc420(&self, codec: &mut Codec, surface_id: u16, rects: &[Rect]) -> Option<oneshot::Receiver<()>> {
         let (_, width, height) = codec.surface?;
+        let aligned_w = usize::from(width).next_multiple_of(16);
+        let aligned_h = usize::from(height).next_multiple_of(16);
+        let (target_bitrate, target_max_qp) = self
+            .pacing
+            .lock()
+            .expect("egfx pacing poisoned")
+            .rate_target(aligned_w, aligned_h);
         let started = Instant::now();
-        let bitstream = match encode_avc420(&mut codec.h264, width, height, &codec.mirror, rects) {
-            Ok(bitstream) if !bitstream.is_empty() => bitstream,
+        let (bitstream, effective_qp) = match encode_avc420(
+            &mut codec.h264,
+            width,
+            height,
+            &codec.mirror,
+            rects,
+            target_bitrate,
+            target_max_qp,
+        ) {
+            Ok((bitstream, qp)) if !bitstream.is_empty() => (bitstream, qp),
             Ok(_) => {
                 tracing::warn!("OpenH264 produced an empty frame");
                 codec.h264 = None;
@@ -656,7 +758,7 @@ impl Worker {
             .iter()
             .map(|rect| {
                 let rect = exclusive(*rect);
-                Avc420Region::new(rect.left, rect.top, rect.right, rect.bottom, AVC420_MAX_QP, 100)
+                Avc420Region::new(rect.left, rect.top, rect.right, rect.bottom, effective_qp, 100)
             })
             .collect();
         let timestamp = codec.timestamp();
@@ -700,6 +802,9 @@ impl Worker {
         let messages = encode_dvc_messages(channel_id, messages, ChannelFlags::SHOW_PROTOCOL).ok()?;
         let batch = DvcMessageBatch::try_new(channel_id, messages).ok()?;
         let permit = loop {
+            if !self.token.load(Ordering::Acquire) || self.stop.load(Ordering::Acquire) {
+                return None;
+            }
             if let Ok(permit) = Arc::clone(&self.permits).try_acquire_owned() {
                 break permit;
             }
@@ -753,6 +858,8 @@ struct H264EncoderState {
     v_plane: Vec<u8>,
     aligned_width: usize,
     aligned_height: usize,
+    current_bitrate: u32,
+    current_max_qp: u8,
 }
 
 /// Encodes `bgra` as the next AVC420 frame, converting only `rects` unless the encoder is new.
@@ -762,7 +869,9 @@ fn encode_avc420(
     height: u16,
     bgra: &[u8],
     rects: &[Rect],
-) -> anyhow::Result<Vec<u8>> {
+    target_bitrate: u32,
+    target_max_qp: u8,
+) -> anyhow::Result<(Vec<u8>, u8)> {
     let w = usize::from(width);
     let h = usize::from(height);
     // MS-RDPEGFX 2.2.4.4: AVC420 streams are coded at 16-pixel macroblock multiples
@@ -771,6 +880,7 @@ fn encode_avc420(
     let aligned_h = h.next_multiple_of(16);
     let state = match slot {
         Some(existing) if (existing.aligned_width, existing.aligned_height) == (aligned_w, aligned_h) => {
+            existing.apply_rate_control(target_bitrate, target_max_qp);
             let converting = Instant::now();
             for rect in rects {
                 existing.fill_bt709_full_i420(bgra, w, h, *rect);
@@ -779,7 +889,7 @@ fn encode_avc420(
             existing
         }
         _ => {
-            let mut state = H264EncoderState::new(aligned_w, aligned_h)?;
+            let mut state = H264EncoderState::new(aligned_w, aligned_h, target_bitrate, target_max_qp)?;
             state.fill_bt709_full_i420(bgra, w, h, Rect::new(0, 0, u32::from(width), u32::from(height)));
             slot.insert(state)
         }
@@ -790,25 +900,23 @@ fn encode_avc420(
         (aligned_w, aligned_w / 2, aligned_w / 2),
     );
     let bitstream = state.encoder.encode(&yuv)?.to_vec();
-    Ok(bitstream)
+    Ok((bitstream, state.current_max_qp))
 }
 
-/// Encoder settings for a browser surface of the given (16-aligned) size.
+/// Encoder settings for a browser surface with the given target bitrate and QP ceiling.
 ///
 /// OpenH264's defaults target 120 kbit/s, which leaves a page's first frame visibly blurred. The bitrate here scales
-/// with the surface, and the QP ceiling keeps text legible even when a frame exceeds it, until the lossless refinement
+/// with the surface and adapts to link feedback, and the QP ceiling keeps text legible until lossless refinement
 /// replaces it. The ceiling also needs a nonzero floor: OpenH264 replaces a range that starts at 0 with its own
 /// defaults.
-fn avc420_encoder_config(aligned_width: usize, aligned_height: usize) -> openh264::encoder::EncoderConfig {
+fn avc420_encoder_config(target_bitrate: u32, max_qp: u8) -> openh264::encoder::EncoderConfig {
     use openh264::encoder::{BitRate, EncoderConfig, FrameRate, QpRange};
 
-    // 0.15 bits per pixel at 60 frames per second: about 19 Mbit/s at 1080p.
-    let bits_per_second = aligned_width * aligned_height * 9;
     EncoderConfig::new()
         .skip_frames(false)
         .max_frame_rate(FrameRate::from_hz(AVC420_FRAME_RATE))
-        .bitrate(BitRate::from_bps(u32::try_from(bits_per_second).unwrap_or(u32::MAX)))
-        .qp(QpRange::new(1, AVC420_MAX_QP))
+        .bitrate(BitRate::from_bps(target_bitrate.max(RATE_MIN_BITRATE_BPS)))
+        .qp(QpRange::new(1, max_qp))
 }
 
 /// How many slices, and threads to encode them, a frame of `aligned_height` rows gets.
@@ -820,8 +928,9 @@ fn avc420_threads(aligned_height: usize) -> u16 {
 }
 
 impl H264EncoderState {
-    fn new(aligned_width: usize, aligned_height: usize) -> anyhow::Result<Self> {
-        let config = avc420_encoder_config(aligned_width, aligned_height);
+    fn new(aligned_width: usize, aligned_height: usize, target_bitrate: u32, max_qp: u8) -> anyhow::Result<Self> {
+        let initial_bitrate = target_bitrate.max(RATE_MIN_BITRATE_BPS);
+        let config = avc420_encoder_config(initial_bitrate, max_qp);
         let encoder = openh264::encoder::Encoder::with_api_config(openh264::OpenH264API::from_source(), config)?;
         let luma_len = aligned_width * aligned_height;
         let chroma_len = (aligned_width / 2) * (aligned_height / 2);
@@ -832,9 +941,86 @@ impl H264EncoderState {
             v_plane: vec![128; chroma_len],
             aligned_width,
             aligned_height,
+            current_bitrate: initial_bitrate,
+            current_max_qp: max_qp,
         };
         state.use_slice_threads()?;
         Ok(state)
+    }
+
+    fn apply_rate_control(&mut self, target_bitrate: u32, max_qp: u8) {
+        use openh264_sys2::{
+            ENCODER_OPTION_BITRATE, ENCODER_OPTION_MAX_BITRATE, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SBitrateInfo,
+            SEncParamExt, SPATIAL_LAYER_0, SPATIAL_LAYER_ALL,
+        };
+
+        let clamped_bps = target_bitrate.max(RATE_MIN_BITRATE_BPS);
+        let target_i32 = i32::try_from(clamped_bps).unwrap_or(i32::MAX);
+        // Keep `iMaxSpatialBitrate > iSpatialBitrate` so OpenH264 neither rejects updates nor throttles below target.
+        let max_i32 = i32::try_from(u64::from(clamped_bps) * 5 / 4).unwrap_or(i32::MAX);
+        let bitrate_changed =
+            u64::from(clamped_bps.abs_diff(self.current_bitrate)) * 10 >= u64::from(self.current_bitrate);
+        let qp_changed = max_qp != self.current_max_qp;
+
+        if qp_changed {
+            let mut params = SEncParamExt::default();
+            // SAFETY: OpenH264 copies and validates `SEncParamExt`; QP and bitrate fields stay consistent.
+            let rc = unsafe {
+                let api = self.encoder.raw_api();
+                if api.get_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast()) == 0 {
+                    params.iMaxQp = i32::from(max_qp);
+                    if bitrate_changed {
+                        params.iTargetBitrate = target_i32;
+                        params.iMaxBitrate = max_i32;
+                        params.sSpatialLayers[0].iSpatialBitrate = target_i32;
+                        params.sSpatialLayers[0].iMaxSpatialBitrate = max_i32;
+                    } else {
+                        params.sSpatialLayers[0].iMaxSpatialBitrate = params.sSpatialLayers[0]
+                            .iMaxSpatialBitrate
+                            .max(params.sSpatialLayers[0].iSpatialBitrate);
+                    }
+                    api.set_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, (&raw mut params).cast())
+                } else {
+                    -1
+                }
+            };
+            if rc == 0 {
+                self.current_max_qp = max_qp;
+                if bitrate_changed {
+                    self.current_bitrate = clamped_bps;
+                }
+            } else {
+                tracing::debug!(rc, clamped_bps, max_qp, "OpenH264 rejected runtime rate-control update");
+            }
+        } else if bitrate_changed {
+            // SAFETY: `self.encoder` is initialized and OpenH264 reads `SBitrateInfo` synchronously.
+            let rc = unsafe {
+                let api = self.encoder.raw_api();
+                let set_rate = |option, layer, bitrate| {
+                    let mut info = SBitrateInfo {
+                        iLayer: layer,
+                        iBitrate: bitrate,
+                    };
+                    api.set_option(option, (&raw mut info).cast())
+                };
+                if clamped_bps > self.current_bitrate {
+                    set_rate(ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_0, max_i32)
+                        | set_rate(ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_ALL, max_i32)
+                        | set_rate(ENCODER_OPTION_BITRATE, SPATIAL_LAYER_0, target_i32)
+                        | set_rate(ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL, target_i32)
+                } else {
+                    set_rate(ENCODER_OPTION_BITRATE, SPATIAL_LAYER_0, target_i32)
+                        | set_rate(ENCODER_OPTION_BITRATE, SPATIAL_LAYER_ALL, target_i32)
+                        | set_rate(ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_0, max_i32)
+                        | set_rate(ENCODER_OPTION_MAX_BITRATE, SPATIAL_LAYER_ALL, max_i32)
+                }
+            };
+            if rc == 0 {
+                self.current_bitrate = clamped_bps;
+            } else {
+                tracing::debug!(rc, clamped_bps, "OpenH264 rejected runtime bitrate update");
+            }
+        }
     }
 
     /// Splits each frame into slices that OpenH264 encodes on as many threads.
@@ -1241,7 +1427,8 @@ mod tests {
     // oracle: mutant converting outside the damage or forgetting the padding at the desktop's edges.
     #[test]
     fn converts_only_the_damage_widened_to_chroma_samples_and_padding() {
-        let mut state = H264EncoderState::new(32, 32).unwrap();
+        let (bps, qp) = AdaptiveRateControl::default().target(32, 32);
+        let mut state = H264EncoderState::new(32, 32, bps, qp).unwrap();
         let (width, height) = (21, 19);
         let bgra = [255u8, 255, 255, 255].repeat(width * height);
         state.fill_bt709_full_i420(&bgra, width, height, Rect::new(3, 3, 2, 2));
@@ -1295,7 +1482,7 @@ mod tests {
         // Non-16-aligned dimensions (21x19) pad to 32x32 without failing.
         let mut slot = None;
         let full = Rect::new(0, 0, 21, 19);
-        let bitstream = encode_avc420(&mut slot, 21, 19, &bgra, &[full]).expect("padded AVC420 encode");
+        let (bitstream, _) = encode_avc420(&mut slot, 21, 19, &bgra, &[full], bps, qp).expect("padded AVC420 encode");
         assert!(!bitstream.is_empty());
         assert_eq!(slot.as_ref().unwrap().aligned_width, 32);
         assert_eq!(slot.as_ref().unwrap().aligned_height, 32);
@@ -1350,7 +1537,8 @@ mod tests {
             let aligned = (width.next_multiple_of(16), height.next_multiple_of(16));
             let bgra: Vec<u8> = (0..width * height * 4).map(|_| next() as u8).collect();
             let expected = reference_i420(&bgra, width, height, aligned);
-            let mut state = H264EncoderState::new(aligned.0, aligned.1).unwrap();
+            let (bps, qp) = AdaptiveRateControl::default().target(aligned.0, aligned.1);
+            let mut state = H264EncoderState::new(aligned.0, aligned.1, bps, qp).unwrap();
             // Damage in pieces of every parity, together covering the desktop.
             let x_split = (next() as usize % width) as u32;
             let y_split = (next() as usize % height) as u32;
@@ -1446,5 +1634,78 @@ mod tests {
         pacing.acknowledged(99);
         assert_eq!(pacing.cycles.len(), 4);
         assert_eq!(pacing.window(), 1);
+    }
+
+    #[test]
+    fn adaptive_rate_control_decreases_under_congestion_and_recovers_after_calm() {
+        let mut rate = AdaptiveRateControl::default();
+        let t0 = Instant::now();
+        let (base_bps, base_qp) = rate.target(1280, 800);
+        assert_eq!(base_qp, AVC420_MIN_MAX_QP);
+
+        rate.on_backpressure(t0);
+        let (after_bp_bps, after_bp_qp) = rate.target(1280, 800);
+        assert!(after_bp_bps < base_bps);
+        assert!(after_bp_qp > base_qp);
+
+        rate.on_cycle(Duration::from_millis(80), t0 + Duration::from_millis(100));
+        let (after_cycle_bps, after_cycle_qp) = rate.target(1280, 800);
+        assert!(after_cycle_bps < after_bp_bps);
+        assert!(after_cycle_qp > after_bp_qp);
+
+        rate.on_qoe_se(120, t0 + Duration::from_millis(200));
+        let (after_qoe_bps, after_qoe_qp) = rate.target(1280, 800);
+        assert!(after_qoe_bps < after_cycle_bps);
+        assert!(after_qoe_qp >= after_cycle_qp);
+
+        // Low cycle before calm period elapses does not raise bitrate yet.
+        rate.on_cycle(Duration::from_millis(15), t0 + Duration::from_millis(500));
+        assert_eq!(rate.target(1280, 800), (after_qoe_bps, after_qoe_qp));
+
+        // Low cycle after calm period raises bitrate and lowers max QP toward baseline.
+        rate.on_cycle(Duration::from_millis(15), t0 + Duration::from_millis(1500));
+        let (recovered_bps, recovered_qp) = rate.target(1280, 800);
+        assert!(recovered_bps > after_qoe_bps);
+        assert!(recovered_qp < after_qoe_qp);
+
+        // Floor prevents dropping below RATE_MIN_BITRATE_BPS.
+        for _ in 0..20 {
+            rate.on_backpressure(t0 + Duration::from_secs(2));
+        }
+        let (floor_bps, ceil_qp) = rate.target(64, 64);
+        assert_eq!(floor_bps, RATE_MIN_BITRATE_BPS);
+        assert_eq!(ceil_qp, AVC420_CEIL_MAX_QP);
+    }
+
+    #[test]
+    fn h264_encoder_applies_runtime_bitrate_and_qp_updates() {
+        let width = 64u16;
+        let height = 48u16;
+        let bgra = vec![128u8; usize::from(width) * usize::from(height) * 4];
+        let full = [Rect::new(0, 0, u32::from(width), u32::from(height))];
+        let mut slot = None;
+
+        let (frame1, qp1) = encode_avc420(&mut slot, width, height, &bgra, &full, 1_200_000, 20).unwrap();
+        assert!(!frame1.is_empty());
+        assert_eq!(qp1, 20);
+        assert_eq!(slot.as_ref().unwrap().current_bitrate, 1_200_000);
+
+        // Congestion: lower bitrate and raise max QP together.
+        let (frame2, qp2) = encode_avc420(&mut slot, width, height, &bgra, &full, 600_000, 26).unwrap();
+        assert!(!frame2.is_empty());
+        assert_eq!(qp2, 26);
+        assert_eq!(slot.as_ref().unwrap().current_bitrate, 600_000);
+
+        // Bitrate-only raise at unchanged QP.
+        let (frame3, qp3) = encode_avc420(&mut slot, width, height, &bgra, &full, 900_000, 26).unwrap();
+        assert!(!frame3.is_empty());
+        assert_eq!(qp3, 26);
+        assert_eq!(slot.as_ref().unwrap().current_bitrate, 900_000);
+
+        // Recovery: raise bitrate and lower max QP back to baseline.
+        let (frame4, qp4) = encode_avc420(&mut slot, width, height, &bgra, &full, 1_200_000, 20).unwrap();
+        assert!(!frame4.is_empty());
+        assert_eq!(qp4, 20);
+        assert_eq!(slot.as_ref().unwrap().current_bitrate, 1_200_000);
     }
 }

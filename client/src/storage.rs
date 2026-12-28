@@ -627,7 +627,11 @@ impl SitePermissionDecision {
 /// Maps a known `NOW-BROWSER` permission to a stable storage key. Unknown permissions return `None` and are never
 /// auto-remembered.
 pub fn permission_key(permission: NowBrowserPermission) -> Option<&'static str> {
-    if permission == NowBrowserPermission::LOCATION {
+    if permission == NowBrowserPermission::CAMERA {
+        Some("camera")
+    } else if permission == NowBrowserPermission::MICROPHONE {
+        Some("microphone")
+    } else if permission == NowBrowserPermission::LOCATION {
         Some("location")
     } else if permission == NowBrowserPermission::NOTIFICATIONS {
         Some("notifications")
@@ -637,6 +641,18 @@ pub fn permission_key(permission: NowBrowserPermission) -> Option<&'static str> 
         Some("storage_access")
     } else {
         None
+    }
+}
+
+pub fn permission_display_label(key: &str) -> &str {
+    match key {
+        "camera" => "Camera",
+        "microphone" => "Microphone",
+        "location" => "Location",
+        "notifications" => "Notifications",
+        "automatic_downloads" => "Automatic downloads",
+        "storage_access" => "Cookies & site data",
+        other => other,
     }
 }
 
@@ -859,6 +875,43 @@ impl SitePrefsStore {
         changed
     }
 
+    pub fn permission_entries(&self) -> Vec<(String, String, SitePermissionDecision)> {
+        let mut entries = Vec::new();
+        for (origin, perms) in &self.permissions {
+            for (key, &decision) in perms {
+                entries.push((origin.clone(), key.clone(), decision));
+            }
+        }
+        entries
+    }
+
+    pub fn remove_permission(&mut self, origin: &str, key: &str) -> bool {
+        let Some(origin) = canonical_origin(origin) else {
+            return false;
+        };
+        let Some(perms) = self.permissions.get_mut(&origin) else {
+            return false;
+        };
+        let removed = perms.remove(key).is_some();
+        if perms.is_empty() {
+            self.permissions.remove(&origin);
+            self.permissions_last_used.remove(&origin);
+        }
+        removed
+    }
+
+    pub fn zoom_entries(&self) -> Vec<(String, u16)> {
+        self.zoom.iter().map(|(origin, &pct)| (origin.clone(), pct)).collect()
+    }
+
+    pub fn remove_zoom(&mut self, origin: &str) -> bool {
+        let Some(origin) = canonical_origin(origin) else {
+            return false;
+        };
+        self.zoom_last_used.remove(&origin);
+        self.zoom.remove(&origin).is_some()
+    }
+
     pub fn clear(&mut self) {
         self.zoom.clear();
         self.zoom_last_used.clear();
@@ -1006,6 +1059,7 @@ pub fn clear_profile_data(
                     launch::LOCK_FILE,
                     launch::HOST_FILE,
                     launch::CONTAINER_HOST_FILE,
+                    launch::CONTAINER_VOLUME_FILE,
                 ];
                 if let Ok(entries) = fs::read_dir(profile_dir) {
                     for entry in entries.flatten() {
@@ -1236,6 +1290,53 @@ mod tests {
     }
 
     #[test]
+    fn site_prefs_manages_camera_microphone_permissions_and_zoom_entries() {
+        assert_eq!(permission_key(NowBrowserPermission::CAMERA), Some("camera"));
+        assert_eq!(permission_key(NowBrowserPermission::MICROPHONE), Some("microphone"));
+        assert_eq!(permission_display_label("camera"), "Camera");
+        assert_eq!(permission_display_label("microphone"), "Microphone");
+        assert_eq!(permission_display_label("custom"), "custom");
+
+        let mut store = SitePrefsStore::default();
+        let cam = NowBrowserPermissionRequest {
+            permission: NowBrowserPermission::CAMERA,
+            optional: false,
+            label: "use your camera".to_owned(),
+            detail: String::new(),
+        };
+        let mic = NowBrowserPermissionRequest {
+            permission: NowBrowserPermission::MICROPHONE,
+            optional: false,
+            label: "use your microphone".to_owned(),
+            detail: String::new(),
+        };
+        assert!(store.record_permissions("https://meet.example.com", &[cam, mic], SitePermissionDecision::Allow));
+        assert!(store.set_zoom_for_url("https://docs.example.com", 125));
+        assert_eq!(
+            store.permission_entries(),
+            vec![
+                (
+                    "https://meet.example.com".to_owned(),
+                    "camera".to_owned(),
+                    SitePermissionDecision::Allow
+                ),
+                (
+                    "https://meet.example.com".to_owned(),
+                    "microphone".to_owned(),
+                    SitePermissionDecision::Allow
+                ),
+            ]
+        );
+        assert_eq!(store.zoom_entries(), vec![("https://docs.example.com".to_owned(), 125)]);
+        assert!(store.remove_permission("https://meet.example.com", "camera"));
+        assert_eq!(store.permission_entries().len(), 1);
+        assert!(store.remove_permission("https://meet.example.com", "microphone"));
+        assert!(store.permission_entries().is_empty());
+        assert!(store.remove_zoom("https://docs.example.com"));
+        assert!(store.zoom_entries().is_empty());
+    }
+
+    #[test]
     fn clear_profile_data_preserves_settings_bookmarks_and_server_metadata() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("settings.json"), b"{}").unwrap();
@@ -1243,6 +1344,11 @@ mod tests {
         fs::write(dir.path().join("server.json"), b"{}").unwrap();
         fs::write(dir.path().join(launch::LOCK_FILE), b"").unwrap();
         fs::write(dir.path().join(launch::HOST_FILE), br#"{"artifacts":"C:/run"}"#).unwrap();
+        fs::write(
+            dir.path().join(launch::CONTAINER_VOLUME_FILE),
+            b"devolutions-browser-profile-test",
+        )
+        .unwrap();
         fs::create_dir_all(dir.path().join("cache")).unwrap();
         fs::write(dir.path().join("cache").join("data"), b"abc").unwrap();
         fs::write(dir.path().join("Cookies"), b"cookie").unwrap();
@@ -1300,6 +1406,7 @@ mod tests {
         assert!(dir.path().join("site_prefs.json").exists());
         assert!(dir.path().join(launch::LOCK_FILE).exists());
         assert!(dir.path().join(launch::HOST_FILE).exists());
+        assert!(dir.path().join(launch::CONTAINER_VOLUME_FILE).exists());
         assert!(!dir.path().join("cache").exists());
         assert!(!dir.path().join("Cookies").exists());
         assert!(!SessionStore::path(dir.path()).exists());

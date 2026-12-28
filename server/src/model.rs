@@ -5,7 +5,7 @@ use anyhow::{bail, ensure};
 use devolutions_browser_chrome::{AddressKey, BLANK_PAGE, Page, TabState, Toolbar, ToolbarCommand, strip_title};
 pub use devolutions_browser_chrome::{Key, Modifiers};
 
-use crate::chrome::{self, Chrome, Command, Hit};
+use crate::chrome::{self, Chrome, Command, ContextMenuRequest, ContextMenuView, Hit};
 pub use crate::chrome::{PasskeyChoice, PrinterChoice};
 use crate::damage::{Damage, Rect};
 use crate::files::{self, Chooser, ChooserKey, Pick, Step, Target};
@@ -117,6 +117,15 @@ pub enum Action {
     },
     /// Close the file chooser without giving the page a file.
     CancelChooser,
+    /// Run a command chosen from the server-rendered page context menu.
+    ContextMenuSelect {
+        id: u64,
+        command_id: i32,
+    },
+    /// Dismiss the server-rendered page context menu without choosing an item.
+    ContextMenuDismiss {
+        id: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,6 +181,11 @@ pub struct Model {
     prompt: Option<(u64, crate::prompt::PromptChoice)>,
     /// The file chooser a page opened, which the file panel shows in place of the bottom bar.
     chooser: Option<Chooser>,
+    /// The server-rendered right-click context menu for the active page, if open.
+    context_menu: Option<(ContextMenuRequest, Rect)>,
+    context_menu_view: ContextMenuView,
+    context_menu_buf: Vec<u8>,
+    context_menu_buf_size: (u32, u32),
     /// The tab strip and toolbar with the address field, drawn in memory.
     toolbar: Toolbar,
     /// Whether the client draws the tab strip and toolbar, leaving the desktop's top rows to the page.
@@ -215,6 +229,8 @@ enum Press {
     Toolbar,
     /// The bottom bar, which also gets the release.
     Bottom,
+    /// The server-rendered page context menu, which also gets the release.
+    ContextMenu,
 }
 
 /// A chrome surface of the desktop.
@@ -243,6 +259,10 @@ impl Model {
             printers: None,
             prompt: None,
             chooser: None,
+            context_menu: None,
+            context_menu_view: ContextMenuView::new(1.0)?,
+            context_menu_buf: Vec::new(),
+            context_menu_buf_size: (0, 0),
             toolbar: Toolbar::new(width, 1.0)?,
             client_chrome: false,
             chrome: Chrome::new(width, 1.0)?,
@@ -290,6 +310,7 @@ impl Model {
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
         self.blur_address();
+        self.close_context_menu();
         if self.press == Press::Toolbar {
             self.press = Press::Released;
         }
@@ -463,6 +484,70 @@ impl Model {
         self.chooser.as_mut()
     }
 
+    pub fn has_context_menu(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    pub fn context_menu_rect(&self) -> Option<Rect> {
+        self.context_menu.as_ref().map(|(_, rect)| *rect)
+    }
+
+    pub fn context_menu_tab(&self) -> Option<i32> {
+        self.context_menu.as_ref().map(|(req, _)| req.tab)
+    }
+
+    pub fn open_context_menu(&mut self, request: ContextMenuRequest) {
+        self.close_context_menu();
+        if request.items.is_empty() {
+            return;
+        }
+        self.context_menu_view.show(&request.items);
+        let (menu_w, menu_h) = self.context_menu_view.pixel_size();
+        let top = self.chrome_height();
+        let (_, content_h) = self.content_dimensions();
+        let max_x = self.width.saturating_sub(menu_w);
+        let max_y = content_h.saturating_sub(menu_h);
+        let x = u32::try_from(request.x.max(0)).unwrap_or(max_x).min(max_x);
+        let y = u32::try_from(request.y.max(0)).unwrap_or(max_y).min(max_y);
+        let rect = Rect::new(x, top + y, menu_w.min(self.width), menu_h.min(content_h));
+        self.context_menu_buf_size = (menu_w, menu_h);
+        self.context_menu_buf.resize(byte_len(menu_w, menu_h), 255);
+        self.context_menu_view
+            .snapshot(&mut self.context_menu_buf, menu_w as usize * 4);
+        self.damage.add(rect);
+        self.context_menu = Some((request, rect));
+    }
+
+    pub fn close_context_menu(&mut self) -> Option<u64> {
+        let (request, rect) = self.context_menu.take()?;
+        self.context_menu_view.clear();
+        self.context_menu_buf.clear();
+        self.context_menu_buf_size = (0, 0);
+        if self.press == Press::ContextMenu {
+            self.press = Press::Released;
+        }
+        self.damage.add(rect);
+        Some(request.id)
+    }
+
+    fn render_context_menu(&mut self) {
+        let Some((_, menu_rect)) = self.context_menu else {
+            return;
+        };
+        let (buf_w, _) = self.context_menu_buf_size;
+        if buf_w == 0 || self.context_menu_buf.is_empty() {
+            return;
+        }
+        let stride = buf_w as usize * 4;
+        for area in self.context_menu_view.render(&mut self.context_menu_buf, stride) {
+            let damaged =
+                Rect::new(menu_rect.x + area.x, menu_rect.y + area.y, area.width, area.height).intersect(&menu_rect);
+            if !damaged.is_empty() {
+                self.damage.add(damaged);
+            }
+        }
+    }
+
     /// Gives the file panel as many rows as fit in half the room below the toolbar.
     fn fit_file_rows(&mut self) {
         let scale = self.chrome.scale();
@@ -479,6 +564,7 @@ impl Model {
 
     /// Applies `change` to what the bottom bar shows; showing, hiding or resizing it resizes the content.
     fn change_bottom_bar(&mut self, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
+        self.close_context_menu();
         let height = self.download_height();
         let generation = self
             .generation
@@ -497,6 +583,7 @@ impl Model {
         let family = chrome::load_font(bytes)?;
         self.toolbar.set_font_family(&family);
         self.chrome.set_font_family(&family);
+        self.context_menu_view.set_font_family(&family);
         Ok(())
     }
 
@@ -515,6 +602,8 @@ impl Model {
             .ok_or_else(|| anyhow::anyhow!("resize generation exhausted"))?;
         self.toolbar.resize(self.width, fitted);
         self.chrome.resize(self.width, fitted);
+        self.context_menu_view.resize_scale(fitted);
+        self.close_context_menu();
         self.fit_file_rows();
         self.generation = generation;
         self.clear_surfaces();
@@ -535,6 +624,8 @@ impl Model {
         self.generation = generation;
         self.toolbar.resize(width, self.fitted_scale());
         self.chrome.resize(width, self.fitted_scale());
+        self.context_menu_view.resize_scale(self.fitted_scale());
+        self.close_context_menu();
         self.fit_file_rows();
         self.clear_surfaces();
         Ok(())
@@ -585,12 +676,16 @@ impl Model {
     pub fn activate(&mut self, id: i32) -> anyhow::Result<()> {
         ensure!(self.tabs.iter().any(|tab| tab.id == id), "unknown tab");
         self.active = id;
+        self.close_context_menu();
         self.blur_address();
         Ok(())
     }
 
     pub fn close_tab(&mut self, id: i32) -> anyhow::Result<()> {
         let index = self.tab_index(id)?;
+        if self.context_menu_tab() == Some(id) {
+            self.close_context_menu();
+        }
         self.tabs.remove(index);
         if self.active == id {
             self.active = self
@@ -874,6 +969,9 @@ impl Model {
         if !self.inside(x, y) {
             return ChromeHover::Arrow;
         }
+        if self.context_menu_rect().is_some_and(|rect| rect_contains(rect, x, y)) {
+            return ChromeHover::Interactive;
+        }
         match self.hit(x, y) {
             None => ChromeHover::Content,
             Some(Hit::Address) => ChromeHover::Address,
@@ -886,6 +984,17 @@ impl Model {
     /// on it.
     pub fn pointer_move(&mut self, x: i32, y: i32) {
         self.sync_chrome();
+        if let Some((_, menu_rect)) = self.context_menu {
+            if self.press == Press::ContextMenu || rect_contains(menu_rect, x, y) {
+                self.hover(None);
+                self.context_menu_view.pointer_move(
+                    f64::from(x) - f64::from(menu_rect.x),
+                    f64::from(y) - f64::from(menu_rect.y),
+                );
+                return;
+            }
+            self.context_menu_view.pointer_leave();
+        }
         let surface = match self.press {
             Press::Toolbar if self.toolbar.has_capture() => Some(Surface::Toolbar),
             Press::Bottom if self.chrome.has_capture() => Some(Surface::Bottom),
@@ -932,7 +1041,29 @@ impl Model {
                     let commands = self.chrome.pointer_button(px, py - self.bottom_offset(), false);
                     self.command_action(&commands)
                 }
+                Press::ContextMenu => {
+                    let (_, menu_rect) = self.context_menu.as_ref()?;
+                    let (mx, my) = (menu_rect.x, menu_rect.y);
+                    let picked = self
+                        .context_menu_view
+                        .pointer_button(px - f64::from(mx), py - f64::from(my), false);
+                    let id = self.close_context_menu()?;
+                    Some(match picked {
+                        Some(command_id) => Action::ContextMenuSelect { id, command_id },
+                        None => Action::ContextMenuDismiss { id },
+                    })
+                }
             };
+        }
+        if let Some((_, menu_rect)) = self.context_menu {
+            if rect_contains(menu_rect, x, y) {
+                self.hover(None);
+                self.press = Press::ContextMenu;
+                self.context_menu_view
+                    .pointer_button(px - f64::from(menu_rect.x), py - f64::from(menu_rect.y), true);
+                return None;
+            }
+            return self.close_context_menu().map(|id| Action::ContextMenuDismiss { id });
         }
         match self.surface_at(x, y) {
             None => {
@@ -1155,6 +1286,32 @@ impl Model {
     }
 
     pub fn key(&mut self, key: Key, modifiers: Modifiers) -> KeyResult {
+        if let Some((ref request, _)) = self.context_menu {
+            let id = request.id;
+            return match key {
+                Key::Escape => {
+                    self.close_context_menu();
+                    KeyResult::Action(Action::ContextMenuDismiss { id })
+                }
+                Key::Down => {
+                    self.context_menu_view.move_focus(1);
+                    KeyResult::Consumed
+                }
+                Key::Up => {
+                    self.context_menu_view.move_focus(-1);
+                    KeyResult::Consumed
+                }
+                Key::Enter => {
+                    if let Some(command_id) = self.context_menu_view.focused_command() {
+                        self.close_context_menu();
+                        KeyResult::Action(Action::ContextMenuSelect { id, command_id })
+                    } else {
+                        KeyResult::Consumed
+                    }
+                }
+                _ => KeyResult::Consumed,
+            };
+        }
         let command = modifiers.ctrl || modifiers.meta;
         if command {
             match key {
@@ -1270,6 +1427,7 @@ impl Model {
 
     pub fn compose(&mut self) -> Vec<u8> {
         self.sync_chrome();
+        self.render_context_menu();
         let mut frame = vec![255; byte_len(self.width, self.height)];
         let (width, height) = self.content_dimensions();
         self.compose_content(&mut frame, Rect::new(0, self.chrome_height(), width, height));
@@ -1292,6 +1450,7 @@ impl Model {
     /// frame.
     pub fn compose_into(&mut self, frame: &mut Vec<u8>) -> Vec<Rect> {
         self.sync_chrome();
+        self.render_context_menu();
         let key = (self.width, self.height, self.generation, self.active);
         if frame.len() != byte_len(self.width, self.height) || self.composed != Some(key) {
             frame.clear();
@@ -1383,18 +1542,36 @@ impl Model {
                 None => row.fill(255),
             }
         }
-        let Some(popup) = tab.and_then(|tab| tab.popup.as_ref()) else {
-            return;
-        };
-        let overlap = self.popup_rect(popup).intersect(&rect);
-        let length = overlap.width as usize * 4;
-        for y in overlap.y..overlap.bottom() {
-            // The overlap lies inside the popup, so these offsets are within its pixels.
-            let popup_y = (i64::from(y) - i64::from(top) - i64::from(popup.y)) as usize;
-            let popup_x = (i64::from(overlap.x) - i64::from(popup.x)) as usize;
-            let source = (popup_y * popup.width as usize + popup_x) * 4;
-            let target = y as usize * stride + overlap.x as usize * 4;
-            frame[target..target + length].copy_from_slice(&popup.pixels[source..source + length]);
+        if let Some(popup) = tab.and_then(|tab| tab.popup.as_ref()) {
+            let overlap = self.popup_rect(popup).intersect(&rect);
+            let length = overlap.width as usize * 4;
+            for y in overlap.y..overlap.bottom() {
+                // The overlap lies inside the popup, so these offsets are within its pixels.
+                let popup_y = (i64::from(y) - i64::from(top) - i64::from(popup.y)) as usize;
+                let popup_x = (i64::from(overlap.x) - i64::from(popup.x)) as usize;
+                let source = (popup_y * popup.width as usize + popup_x) * 4;
+                let target = y as usize * stride + overlap.x as usize * 4;
+                frame[target..target + length].copy_from_slice(&popup.pixels[source..source + length]);
+            }
+        }
+        if let Some((_, menu_rect)) = self.context_menu {
+            let overlap = menu_rect.intersect(&rect);
+            let (buf_w, buf_h) = self.context_menu_buf_size;
+            let buf_stride = buf_w as usize;
+            let length = overlap.width as usize * 4;
+            if length > 0 && !self.context_menu_buf.is_empty() {
+                for y in overlap.y..overlap.bottom() {
+                    let menu_y = (y - menu_rect.y) as usize;
+                    let menu_x = (overlap.x - menu_rect.x) as usize;
+                    if menu_y < buf_h as usize && menu_x < buf_stride {
+                        let copy_len = length.min((buf_stride - menu_x) * 4);
+                        let source = (menu_y * buf_stride + menu_x) * 4;
+                        let target = y as usize * stride + overlap.x as usize * 4;
+                        frame[target..target + copy_len]
+                            .copy_from_slice(&self.context_menu_buf[source..source + copy_len]);
+                    }
+                }
+            }
         }
     }
 
@@ -1457,4 +1634,14 @@ fn validate_dimensions(width: u32, height: u32) -> anyhow::Result<()> {
 
 fn byte_len(width: u32, height: u32) -> usize {
     width as usize * height as usize * 4
+}
+
+fn rect_contains(rect: Rect, x: i32, y: i32) -> bool {
+    let Ok(x) = u32::try_from(x) else {
+        return false;
+    };
+    let Ok(y) = u32::try_from(y) else {
+        return false;
+    };
+    x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
 }

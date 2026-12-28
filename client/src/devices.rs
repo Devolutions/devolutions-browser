@@ -37,6 +37,10 @@ impl SessionSlot {
     pub fn attach(&self, input: RdpInputSender) {
         *self.0.lock().expect("clipboard session lock poisoned") = Some(input);
     }
+
+    pub fn detach(&self) {
+        *self.0.lock().expect("clipboard session lock poisoned") = None;
+    }
 }
 
 impl ClipboardMessageProxy for SessionSlot {
@@ -59,20 +63,38 @@ pub struct Clipboard {
     pub session: SessionSlot,
 }
 
-/// Opens the local clipboard. Runs on the UI thread: the clipboard's hidden window receives its messages from that
-/// thread's message loop, and pasting files into Explorer needs its single-threaded apartment.
-pub fn clipboard() -> anyhow::Result<Clipboard> {
-    // SAFETY: called on the UI thread before the clipboard uses COM; OLE stays initialized for the process.
-    if let Err(error) = unsafe { windows::Win32::System::Ole::OleInitialize(None) } {
-        tracing::warn!(%error, "OLE is unavailable; copied files cannot be pasted into Explorer");
+/// Owns the single window-lifetime Windows clipboard listener and reuses it across session reconnects.
+pub struct ClipboardHost {
+    clipboard: WinClipboard,
+    session: SessionSlot,
+}
+
+impl ClipboardHost {
+    /// Opens the local clipboard. Runs on the UI thread: the clipboard's hidden window receives its messages from that
+    /// thread's message loop, and pasting files into Explorer needs its single-threaded apartment.
+    pub fn new() -> anyhow::Result<Self> {
+        // SAFETY: called on the UI thread before the clipboard uses COM; OLE stays initialized for the process.
+        if let Err(error) = unsafe { windows::Win32::System::Ole::OleInitialize(None) } {
+            tracing::warn!(%error, "OLE is unavailable; copied files cannot be pasted into Explorer");
+        }
+        let session = SessionSlot::default();
+        let clipboard =
+            WinClipboard::with_file_transfer(session.clone(), true).context("failed to open the Windows clipboard")?;
+        Ok(Self { clipboard, session })
     }
-    let session = SessionSlot::default();
-    let clipboard =
-        WinClipboard::with_file_transfer(session.clone(), true).context("failed to open the Windows clipboard")?;
-    let factory = clipboard.backend_factory();
-    // The window owns one session for the life of the process, so its clipboard lives as long.
-    std::mem::forget(clipboard);
-    Ok(Clipboard { factory, session })
+
+    /// Creates a per-session clipboard handle backed by this host listener.
+    pub fn session_clipboard(&self) -> Clipboard {
+        Clipboard {
+            factory: self.clipboard.backend_factory(),
+            session: self.session.clone(),
+        }
+    }
+
+    /// Detaches the ended session so clipboard changes stop targeting a closed channel until reconnect.
+    pub fn detach(&self) {
+        self.session.detach();
+    }
 }
 
 /// The drive name the browser server opens save choosers on.

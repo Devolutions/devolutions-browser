@@ -106,7 +106,8 @@ struct Args {
     #[arg(long, env = "DEVOLUTIONS_BROWSER_SHARE_LOCATION", value_parser = BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     share_location: bool,
     /// Redirect full local drives and printers (in addition to the restricted `DL` download sink). Defaults to `true`
-    /// for local profiles and `false` for `--connect` remote servers to keep disposable containers off local files.
+    /// for local subprocess profiles and `false` for `--connect` remote servers and `--container` runs to keep
+    /// disposable containers off local files.
     #[arg(long, env = "DEVOLUTIONS_BROWSER_REDIRECT_DRIVES", value_parser = BoolishValueParser::new(), num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     redirect_drives: Option<bool>,
     /// Draw the tabs and toolbar in this window when the server agrees over the NOW-BROWSER channel, leaving the
@@ -119,6 +120,14 @@ struct Args {
     /// bar.
     #[arg(long, env = "DEVOLUTIONS_BROWSER_CLIENT_PROMPTS", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
     client_prompts: bool,
+}
+
+fn default_drive_access(is_remote: bool, is_container: bool, explicit: Option<bool>) -> session::DriveAccess {
+    if explicit.unwrap_or(!(is_remote || is_container)) {
+        session::DriveAccess::AllDrives
+    } else {
+        session::DriveAccess::DownloadSinkOnly
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -173,11 +182,7 @@ fn main() -> anyhow::Result<()> {
                 storage::SitePrefsStore::load(&storage::SitePrefsStore::path(dir)).has_allowed_permission("location")
             });
             let share_location = args.share_location || saved_location;
-            let drive_access = if args.redirect_drives.unwrap_or(false) {
-                session::DriveAccess::AllDrives
-            } else {
-                session::DriveAccess::DownloadSinkOnly
-            };
+            let drive_access = default_drive_access(true, args.container.is_some(), args.redirect_drives);
             let ctx = ui::ProfileContext {
                 layout: layout.clone(),
                 profile_name,
@@ -195,11 +200,7 @@ fn main() -> anyhow::Result<()> {
             let cli_media = args.allow_media.clone();
             let cli_location = args.allow_location.clone();
             let share_location = args.share_location || !cli_location.is_empty();
-            let drive_access = if args.redirect_drives.unwrap_or(true) {
-                session::DriveAccess::AllDrives
-            } else {
-                session::DriveAccess::DownloadSinkOnly
-            };
+            let drive_access = default_drive_access(false, args.container.is_some(), args.redirect_drives);
             let ctx = ui::ProfileContext {
                 layout: layout.clone(),
                 profile_name: "Guest".to_owned(),
@@ -254,13 +255,13 @@ fn main() -> anyhow::Result<()> {
             let root = layout.root.clone();
             let cli_media = args.allow_media.clone();
             let cli_location = args.allow_location.clone();
-            let share_location =
-                args.share_location || !cli_location.is_empty() || !initial_settings.allow_location.is_empty();
-            let drive_access = if args.redirect_drives.unwrap_or(true) {
-                session::DriveAccess::AllDrives
-            } else {
-                session::DriveAccess::DownloadSinkOnly
-            };
+            let saved_location = storage::SitePrefsStore::load(&storage::SitePrefsStore::path(&profile))
+                .has_allowed_permission("location");
+            let share_location = args.share_location
+                || !cli_location.is_empty()
+                || !initial_settings.allow_location.is_empty()
+                || saved_location;
+            let drive_access = default_drive_access(false, args.container.is_some(), args.redirect_drives);
             let profile_for_connect = profile.clone();
             let ctx = ui::ProfileContext {
                 layout: layout.clone(),
@@ -299,6 +300,7 @@ fn main() -> anyhow::Result<()> {
                     proxy_bypass_list: current.proxy_bypass_list.clone(),
                     idle_timeout_seconds: current.idle_timeout_seconds,
                     initial_url,
+                    ..launch::LaunchOptions::default()
                 };
                 match &server_target {
                     launch::ServerTarget::Container(config) => {
@@ -602,5 +604,29 @@ mod tests {
         assert_eq!(host.password, "secret-pass");
         assert_eq!(host.certificate, vec![1, 2, 3]);
         assert_eq!(host.artifacts, dir.path());
+    }
+
+    #[test]
+    fn default_drive_access_restricts_remote_and_container_sessions() {
+        assert_eq!(
+            default_drive_access(false, false, None),
+            session::DriveAccess::AllDrives
+        );
+        assert_eq!(
+            default_drive_access(false, true, None),
+            session::DriveAccess::DownloadSinkOnly
+        );
+        assert_eq!(
+            default_drive_access(true, false, None),
+            session::DriveAccess::DownloadSinkOnly
+        );
+        assert_eq!(
+            default_drive_access(false, true, Some(true)),
+            session::DriveAccess::AllDrives
+        );
+        assert_eq!(
+            default_drive_access(false, false, Some(false)),
+            session::DriveAccess::DownloadSinkOnly
+        );
     }
 }

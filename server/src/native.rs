@@ -22,6 +22,10 @@ pub struct Permissions {
     pub media: crate::origin::OriginPolicy,
     /// May read the redirected client location.
     pub location: crate::origin::OriginPolicy,
+    /// Ask the user interactively when a non-allowlisted origin requests camera or microphone access.
+    pub prompt_media: bool,
+    /// Ask the user interactively when a non-allowlisted origin requests client location access.
+    pub prompt_location: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -79,6 +83,14 @@ pub enum Event {
     Fullscreen(i32, bool),
     /// How find in page goes in a tab.
     Found(i32, Found),
+    /// A page asked to open a context menu, which [`Engine::finish_context_menu`] answers.
+    ContextMenu(crate::chrome::ContextMenuRequest),
+    /// CEF dismissed the open context menu for a tab.
+    ContextMenuDismissed(i32),
+    /// Copy text to the client clipboard from a context menu action.
+    CopyText(String),
+    /// Open the print dialog/offer for a tab from a context menu action.
+    PrintTab(i32),
 }
 
 /// How find in page goes: the matches so far, which one is selected, and where it is in the view.
@@ -125,6 +137,156 @@ struct Bridge {
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
     prompts: Prompts,
+    context_menus: ContextMenus,
+}
+
+#[derive(Clone, Default)]
+struct ContextMenus {
+    next: Rc<Cell<u64>>,
+    open: Rc<RefCell<BTreeMap<u64, ContextMenuCallbackEntry>>>,
+}
+
+struct ContextMenuCallbackEntry {
+    tab: i32,
+    callback: RunContextMenuCallback,
+}
+
+const MENU_OPEN_LINK_NEW_TAB: i32 = 26_500;
+const MENU_COPY_LINK: i32 = 26_501;
+const MENU_OPEN_IMAGE_NEW_TAB: i32 = 26_502;
+const MENU_COPY_IMAGE_URL: i32 = 26_503;
+const MENU_PRINT: i32 = 26_504;
+
+fn menu_type_bits(flags: ContextMenuTypeFlags) -> u32 {
+    u32::from_ne_bytes(flags.as_ref().0.to_ne_bytes())
+}
+
+fn menu_edit_bits(flags: ContextMenuEditStateFlags) -> u32 {
+    u32::from_ne_bytes(flags.as_ref().0.to_ne_bytes())
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn menu_id_int(id: MenuId) -> i32 {
+    cef::sys::cef_menu_id_t::from(id) as i32
+}
+
+fn build_context_menu(
+    browser: Option<&Browser>,
+    params: Option<&ContextMenuParams>,
+) -> Vec<crate::chrome::ContextMenuItem> {
+    use cef::sys::cef_context_menu_edit_state_flags_t as EditFlags;
+    use cef::sys::cef_context_menu_type_flags_t as TypeFlags;
+
+    fn push_item(
+        items: &mut Vec<crate::chrome::ContextMenuItem>,
+        command_id: i32,
+        label: &str,
+        enabled: bool,
+        separator_before: bool,
+    ) {
+        if items.len() < crate::chrome::CONTEXT_MENU_SLOTS {
+            items.push(crate::chrome::ContextMenuItem {
+                command_id,
+                label: label.to_owned(),
+                enabled,
+                separator_before,
+            });
+        }
+    }
+
+    let mut items = Vec::new();
+
+    let (type_bits, edit_bits, link_url, image_url, selection_text, is_editable, has_image) = match params {
+        Some(params) => {
+            let link = CefString::from(&params.link_url()).to_string();
+            let unfiltered = CefString::from(&params.unfiltered_link_url()).to_string();
+            let source = CefString::from(&params.source_url()).to_string();
+            let selection = CefString::from(&params.selection_text()).to_string();
+            (
+                menu_type_bits(params.type_flags()),
+                menu_edit_bits(params.edit_state_flags()),
+                if !unfiltered.is_empty() { unfiltered } else { link },
+                source,
+                selection,
+                params.is_editable() != 0,
+                params.has_image_contents() != 0,
+            )
+        }
+        None => (0, 0, String::new(), String::new(), String::new(), false, false),
+    };
+
+    let link_flag = u32::from_ne_bytes(TypeFlags::CM_TYPEFLAG_LINK.0.to_ne_bytes());
+    let selection_flag = u32::from_ne_bytes(TypeFlags::CM_TYPEFLAG_SELECTION.0.to_ne_bytes());
+    let can_cut_flag = u32::from_ne_bytes(EditFlags::CM_EDITFLAG_CAN_CUT.0.to_ne_bytes());
+    let can_copy_flag = u32::from_ne_bytes(EditFlags::CM_EDITFLAG_CAN_COPY.0.to_ne_bytes());
+    let can_paste_flag = u32::from_ne_bytes(EditFlags::CM_EDITFLAG_CAN_PASTE.0.to_ne_bytes());
+    let can_select_all_flag = u32::from_ne_bytes(EditFlags::CM_EDITFLAG_CAN_SELECT_ALL.0.to_ne_bytes());
+
+    let safe_link = !link_url.is_empty() && allowed_url(&link_url);
+    let is_link = type_bits & link_flag != 0 && safe_link;
+    if is_link {
+        push_item(&mut items, MENU_OPEN_LINK_NEW_TAB, "Open link in new tab", true, false);
+        push_item(&mut items, MENU_COPY_LINK, "Copy link address", true, false);
+    }
+
+    let safe_image = has_image && !image_url.is_empty() && allowed_url(&image_url);
+    if safe_image {
+        let sep = !items.is_empty();
+        push_item(&mut items, MENU_OPEN_IMAGE_NEW_TAB, "Open image in new tab", true, sep);
+        push_item(&mut items, MENU_COPY_IMAGE_URL, "Copy image address", true, false);
+    }
+
+    let has_selection = !selection_text.is_empty() || type_bits & selection_flag != 0;
+    if is_editable || has_selection {
+        let sep = !items.is_empty();
+        let mut added_edit = false;
+        if is_editable {
+            push_item(
+                &mut items,
+                menu_id_int(MenuId::CUT),
+                "Cut",
+                edit_bits & can_cut_flag != 0,
+                sep,
+            );
+            added_edit = true;
+        }
+        if is_editable || has_selection {
+            push_item(
+                &mut items,
+                menu_id_int(MenuId::COPY),
+                "Copy",
+                !selection_text.is_empty() || edit_bits & can_copy_flag != 0,
+                sep && !added_edit,
+            );
+            added_edit = true;
+        }
+        if is_editable {
+            push_item(
+                &mut items,
+                menu_id_int(MenuId::PASTE),
+                "Paste",
+                edit_bits & can_paste_flag != 0,
+                sep && !added_edit,
+            );
+        }
+        push_item(
+            &mut items,
+            menu_id_int(MenuId::SELECT_ALL),
+            "Select all",
+            edit_bits & can_select_all_flag != 0 || is_editable || has_selection,
+            false,
+        );
+    }
+
+    let sep = !items.is_empty();
+    let can_back = browser.is_some_and(|b| b.can_go_back() != 0);
+    let can_forward = browser.is_some_and(|b| b.can_go_forward() != 0);
+    push_item(&mut items, menu_id_int(MenuId::BACK), "Back", can_back, sep);
+    push_item(&mut items, menu_id_int(MenuId::FORWARD), "Forward", can_forward, false);
+    push_item(&mut items, menu_id_int(MenuId::RELOAD), "Reload", true, false);
+    push_item(&mut items, MENU_PRINT, "Print…", true, true);
+
+    items
 }
 
 /// What a tab shows beside its page.
@@ -250,6 +412,17 @@ enum PromptCallback {
     },
     /// A website or proxy asking for a user name and password, and the website or proxy and realm it signs in to.
     Auth { callback: AuthCallback, key: String },
+    /// A website asking for camera and/or microphone access.
+    MediaAccess {
+        callback: MediaAccessCallback,
+        requested: u32,
+    },
+}
+
+fn cancel_open_prompt(prompt: OpenPrompt) {
+    if let PromptCallback::MediaAccess { callback, .. } = prompt.callback {
+        callback.cont(0);
+    }
 }
 
 /// The origin of `url`, its scheme, host and port.
@@ -309,6 +482,120 @@ impl SaveDownloads {
 struct FileChoosers {
     callbacks: Rc<RefCell<BTreeMap<u64, FileDialogCallback>>>,
     next: Rc<Cell<u64>>,
+}
+
+const MAX_BROWSER_INSTANCES: usize = crate::model::MAX_TABS + 8;
+const EVENT_QUEUE_SOFT_CAP: usize = 512;
+
+fn event_kind(event: &Event) -> &'static str {
+    match event {
+        Event::Paint { .. } => "paint",
+        Event::Popup { .. } => "popup",
+        Event::HidePopup(_) => "hide_popup",
+        Event::Cursor(..) => "cursor",
+        Event::Url(..) => "url",
+        Event::Title(..) => "title",
+        Event::Loading(..) => "loading",
+        Event::Error(..) => "error",
+        Event::Open(_) => "open",
+        Event::Closed(_) => "closed",
+        Event::FileChooser(_) => "file_chooser",
+        Event::PrinterPdf { .. } => "printer_pdf",
+        Event::Prompt(_) => "prompt",
+        Event::PromptGone(_) => "prompt_gone",
+        Event::StatusText(..) => "status_text",
+        Event::LoadProgress(..) => "load_progress",
+        Event::Fullscreen(..) => "fullscreen",
+        Event::Found(..) => "found",
+        Event::ContextMenu(_) => "context_menu",
+        Event::ContextMenuDismissed(_) => "context_menu_dismissed",
+        Event::CopyText(_) => "copy_text",
+        Event::PrintTab(_) => "print_tab",
+    }
+}
+
+fn is_critical_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Closed(_)
+            | Event::FileChooser(_)
+            | Event::Prompt(_)
+            | Event::PromptGone(_)
+            | Event::PrinterPdf { .. }
+            | Event::ContextMenu(_)
+            | Event::ContextMenuDismissed(_)
+    )
+}
+
+fn coalesces_with(old: &Event, new: &Event) -> bool {
+    match (old, new) {
+        (Event::Cursor(a, _), Event::Cursor(b, _))
+        | (Event::Url(a, _), Event::Url(b, _))
+        | (Event::Title(a, _), Event::Title(b, _))
+        | (Event::StatusText(a, _), Event::StatusText(b, _))
+        | (Event::LoadProgress(a, _), Event::LoadProgress(b, _))
+        | (Event::Found(a, _), Event::Found(b, _))
+        | (Event::Loading(a, ..), Event::Loading(b, ..))
+        | (Event::Popup { tab: a, .. }, Event::Popup { tab: b, .. })
+        | (Event::Fullscreen(a, _), Event::Fullscreen(b, _)) => a == b,
+        _ => false,
+    }
+}
+
+fn enqueue_event(events: &mut VecDeque<Event>, buffers: &mut Vec<Vec<u8>>, mut event: Event) -> bool {
+    if let Event::Paint {
+        tab,
+        popup,
+        generation,
+        width,
+        height,
+        rects,
+        pixels,
+    } = &mut event
+    {
+        // A paint still queued for the same view is merged with this one, which the app then applies in order.
+        if let Some(Event::Paint {
+            rects: old_rects,
+            pixels: old_pixels,
+            ..
+        }) = events.iter_mut().find(|old| {
+            matches!(old, Event::Paint { tab: id, popup: p, generation: g, width: w, height: h, .. }
+                if id == tab && p == popup && g == generation && w == width && h == height)
+        }) && !*popup
+        {
+            old_rects.append(rects);
+            old_pixels.append(pixels);
+            if buffers.len() < 4 {
+                buffers.push(std::mem::take(pixels));
+            }
+            return true;
+        }
+        events.retain(|old| !matches!(old, Event::Paint { tab: id, popup: p, .. } if id == tab && p == popup));
+    } else if matches!(
+        &event,
+        Event::Cursor(..)
+            | Event::Url(..)
+            | Event::Title(..)
+            | Event::StatusText(..)
+            | Event::LoadProgress(..)
+            | Event::Found(..)
+            | Event::Loading(..)
+            | Event::Popup { .. }
+            | Event::Fullscreen(..)
+    ) {
+        events.retain(|old| !coalesces_with(old, &event));
+    }
+    if events.len() < EVENT_QUEUE_SOFT_CAP || is_critical_event(&event) {
+        events.push_back(event);
+        true
+    } else {
+        tracing::warn!(
+            queue_len = events.len(),
+            kind = event_kind(&event),
+            "Dropping non-critical CEF callback event; queue full"
+        );
+        false
+    }
 }
 
 impl Bridge {
@@ -441,43 +728,8 @@ impl Bridge {
             _ => {}
         }
         let mut events = self.events.borrow_mut();
-        if let Event::Paint {
-            tab,
-            popup,
-            generation,
-            width,
-            height,
-            rects,
-            pixels,
-        } = &mut event
-        {
-            // A paint still queued for the same view is merged with this one, which the app then applies in order.
-            if let Some(Event::Paint {
-                rects: old_rects,
-                pixels: old_pixels,
-                ..
-            }) = events.iter_mut().find(|old| {
-                matches!(old, Event::Paint { tab: id, popup: p, generation: g, width: w, height: h, .. }
-                    if id == tab && p == popup && g == generation && w == width && h == height)
-            }) && !*popup
-            {
-                old_rects.append(rects);
-                old_pixels.append(pixels);
-                let mut buffers = self.buffers.borrow_mut();
-                if buffers.len() < 4 {
-                    buffers.push(std::mem::take(pixels));
-                }
-                return;
-            }
-            events.retain(|old| !matches!(old, Event::Paint { tab: id, popup: p, .. } if id == tab && p == popup));
-        } else if let Event::Cursor(tab, _) = &event {
-            events.retain(|old| !matches!(old, Event::Cursor(id, _) if id == tab));
-        }
-        if events.len() < 128 {
-            events.push_back(event);
-        } else {
-            *self.fatal.borrow_mut() = Some("CEF callback queue exhausted".to_owned());
-        }
+        let mut buffers = self.buffers.borrow_mut();
+        enqueue_event(&mut events, &mut buffers, event);
     }
 }
 
@@ -950,12 +1202,21 @@ wrap_jsdialog_handler! {
 wrap_request_handler! {
     struct RequestHandlerImpl { bridge: Bridge, tab: i32, sign_ins: Arc<Mutex<Vec<SignIn>>> }
     impl RequestHandler {
-        fn on_before_browse(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
                             request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
             if let Some(request) = request {
                 let url = CefString::from(&request.url()).to_string();
-                if !allowed_url(&url) {
-                    self.bridge.emit(Event::Error(self.bridge.tab, "only HTTP, HTTPS, and about:blank navigation is supported".to_owned()));
+                let is_main = frame.is_none_or(|frame| frame.is_main() != 0);
+                if is_main {
+                    if !allowed_url(&url) {
+                        self.bridge.emit(Event::Error(
+                            self.bridge.tab,
+                            "only HTTP, HTTPS, and about:blank navigation is supported".to_owned(),
+                        ));
+                        return 1;
+                    }
+                } else if !allowed_subframe_url(&url) {
+                    tracing::debug!(tab = self.bridge.tab, %url, "Blocked unsupported subframe navigation");
                     return 1;
                 }
             }
@@ -1019,11 +1280,96 @@ wrap_resource_request_handler! {
 }
 
 wrap_context_menu_handler! {
-    struct ContextMenuPolicy;
+    struct ContextMenuPolicy {
+        bridge: Bridge,
+    }
     impl ContextMenuHandler {
-        fn on_before_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
-                                  _params: Option<&mut ContextMenuParams>, menu: Option<&mut MenuModel>) {
-            if let Some(menu) = menu { menu.clear(); }
+        fn on_before_context_menu(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                                  params: Option<&mut ContextMenuParams>, menu: Option<&mut MenuModel>) {
+            let Some(menu) = menu else { return };
+            menu.clear();
+            let items = build_context_menu(browser.as_deref(), params.as_deref());
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 && item.separator_before {
+                    menu.add_separator();
+                }
+                menu.add_item(item.command_id, Some(&item.label.as_str().into()));
+                menu.set_enabled(item.command_id, i32::from(item.enabled));
+            }
+        }
+        fn run_context_menu(&self, browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                            params: Option<&mut ContextMenuParams>, _model: Option<&mut MenuModel>,
+                            callback: Option<&mut RunContextMenuCallback>) -> std::ffi::c_int {
+            let Some(callback) = callback else { return 0 };
+            let items = build_context_menu(browser.as_deref(), params.as_deref());
+            if items.is_empty() {
+                callback.cancel();
+                return 1;
+            }
+            let (x, y) = params.map_or((0, 0), |p| (p.xcoord(), p.ycoord()));
+            let id = self.bridge.context_menus.next.get().wrapping_add(1).max(1);
+            self.bridge.context_menus.next.set(id);
+            self.bridge.context_menus.open.borrow_mut().insert(
+                id,
+                ContextMenuCallbackEntry {
+                    tab: self.bridge.tab,
+                    callback: callback.clone(),
+                },
+            );
+            self.bridge.emit(Event::ContextMenu(crate::chrome::ContextMenuRequest {
+                id,
+                tab: self.bridge.tab,
+                x,
+                y,
+                items,
+            }));
+            1
+        }
+        fn on_context_menu_command(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                                   params: Option<&mut ContextMenuParams>, command_id: i32,
+                                   _event_flags: EventFlags) -> std::ffi::c_int {
+            let (link_url, image_url) = match params {
+                Some(params) => {
+                    let link = CefString::from(&params.link_url()).to_string();
+                    let unfiltered = CefString::from(&params.unfiltered_link_url()).to_string();
+                    (
+                        if !unfiltered.is_empty() { unfiltered } else { link },
+                        CefString::from(&params.source_url()).to_string(),
+                    )
+                }
+                None => (String::new(), String::new()),
+            };
+            match command_id {
+                MENU_OPEN_LINK_NEW_TAB if allowed_url(&link_url) => {
+                    self.bridge.emit(Event::Open(link_url));
+                    1
+                }
+                MENU_COPY_LINK if !link_url.is_empty() => {
+                    self.bridge.emit(Event::CopyText(link_url));
+                    1
+                }
+                MENU_OPEN_IMAGE_NEW_TAB if allowed_url(&image_url) => {
+                    self.bridge.emit(Event::Open(image_url));
+                    1
+                }
+                MENU_COPY_IMAGE_URL if !image_url.is_empty() => {
+                    self.bridge.emit(Event::CopyText(image_url));
+                    1
+                }
+                MENU_PRINT => {
+                    self.bridge.emit(Event::PrintTab(self.bridge.tab));
+                    1
+                }
+                _ => 0,
+            }
+        }
+        fn on_context_menu_dismissed(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>) {
+            self.bridge
+                .context_menus
+                .open
+                .borrow_mut()
+                .retain(|_, entry| entry.tab != self.bridge.tab);
+            self.bridge.emit(Event::ContextMenuDismissed(self.bridge.tab));
         }
     }
 }
@@ -1045,11 +1391,28 @@ wrap_permission_handler! {
                 Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32 | Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32;
             // Screen capture would expose the host display, so only the remote camera and microphone qualify.
             let origin = origin.map(CefString::to_string).unwrap_or_default();
-            let allowed = if self.permissions.media.allows(&origin) && requested & !DEVICES == 0 { requested } else { 0 };
-            if allowed == 0 {
-                tracing::info!(%origin, requested, "Denied camera or microphone access");
+            let Some(callback) = callback else { return 1 };
+            let devices_only = requested != 0 && requested & !DEVICES == 0;
+            if devices_only && self.permissions.media.allows(&origin) {
+                callback.cont(requested);
+                return 1;
             }
-            if let Some(callback) = callback { callback.cont(allowed); }
+            if devices_only && self.permissions.prompt_media {
+                let permissions = media_permissions(requested);
+                if !permissions.is_empty() {
+                    self.bridge.ask(
+                        origin_of(&origin),
+                        crate::prompt::Kind::Permission { permissions },
+                        PromptCallback::MediaAccess {
+                            callback: callback.clone(),
+                            requested,
+                        },
+                    );
+                    return 1;
+                }
+            }
+            tracing::info!(%origin, requested, "Denied camera or microphone access");
+            callback.cont(0);
             1
         }
         fn on_show_permission_prompt(
@@ -1072,7 +1435,8 @@ wrap_permission_handler! {
                 return 1;
             }
             // UNTESTED: asking for the client's location, which needs a client that redirects it over MS-RDPEL.
-            match askable_permissions(requested, ready) {
+            let location_ready = ready && (self.permissions.prompt_location || self.permissions.location.allows(&origin));
+            match askable_permissions(requested, location_ready) {
                 Some(permissions) => self.bridge.ask(
                     origin_of(&origin),
                     crate::prompt::Kind::Permission { permissions },
@@ -1124,6 +1488,27 @@ fn askable_permissions(requested: u32, location_ready: bool) -> Option<Vec<crate
     }
     let location_blocked = permissions.contains(&Permission::Location) && !location_ready;
     (rest == 0 && !permissions.is_empty() && !location_blocked).then_some(permissions)
+}
+
+fn media_permissions(requested: u32) -> Vec<crate::prompt::Permission> {
+    use crate::prompt::Permission;
+    use cef::sys::cef_media_access_permission_types_t as Types;
+
+    const AUDIO: u32 = Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32;
+    const VIDEO: u32 = Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32;
+    const DEVICES: u32 = AUDIO | VIDEO;
+
+    if requested == 0 || requested & !DEVICES != 0 {
+        return Vec::new();
+    }
+    let mut permissions = Vec::new();
+    if requested & VIDEO != 0 {
+        permissions.push(Permission::Camera);
+    }
+    if requested & AUDIO != 0 {
+        permissions.push(Permission::Microphone);
+    }
+    permissions
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1484,7 +1869,7 @@ impl Handlers {
             print: PrintPolicy::new(bridge.clone()),
             jsdialog: JsDialogPolicy::new(bridge.clone()),
             request: RequestHandlerImpl::new(bridge.clone(), bridge.tab, Arc::clone(&bridge.prompts.sign_ins)),
-            context_menu: ContextMenuPolicy::new(),
+            context_menu: ContextMenuPolicy::new(bridge.clone()),
             find: FindHandlerImpl::new(bridge.clone()),
             permission: MediaPolicy::new(
                 bridge.clone(),
@@ -1616,6 +2001,7 @@ pub struct Engine {
     file_choosers: FileChoosers,
     save_downloads: SaveDownloads,
     prompts: Prompts,
+    context_menus: ContextMenus,
     devtools_mail: Rc<RefCell<DevToolsMail>>,
     permissions: Rc<Permissions>,
     sound: AudioOutput,
@@ -1641,6 +2027,15 @@ pub struct Engine {
 
 pub fn allowed_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url == "about:blank"
+}
+
+pub fn allowed_subframe_url(url: &str) -> bool {
+    allowed_url(url)
+        || url == "about:srcdoc"
+        || url.starts_with("data:")
+        || url.starts_with("blob:http://")
+        || url.starts_with("blob:https://")
+        || url.starts_with("blob:null/")
 }
 
 impl Engine {
@@ -1725,6 +2120,7 @@ impl Engine {
             paused_downloads: Rc::new(RefCell::new(BTreeSet::new())),
             file_choosers: FileChoosers::default(),
             prompts: Prompts::default(),
+            context_menus: ContextMenus::default(),
             save_downloads,
             devtools_mail: Rc::new(RefCell::new(DevToolsMail::default())),
             permissions: Rc::new(permissions),
@@ -1748,7 +2144,10 @@ impl Engine {
 
     pub fn create(&mut self, tab: i32, url: &str, width: u16, height: u16, generation: u64) -> anyhow::Result<()> {
         anyhow::ensure!(allowed_url(url), "unsupported navigation URL");
-        anyhow::ensure!(self.tabs.len() < 16, "too many browser instances awaiting closure");
+        anyhow::ensure!(
+            self.tabs.len() < MAX_BROWSER_INSTANCES,
+            "too many browser instances awaiting closure"
+        );
         let size = Rc::new(Cell::new((width, height)));
         let generation = Rc::new(Cell::new(generation));
         let browser_downloads = Rc::new(RefCell::new(BTreeSet::new()));
@@ -1775,6 +2174,7 @@ impl Engine {
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
             prompts: self.prompts.clone(),
+            context_menus: self.context_menus.clone(),
         };
         let window = WindowInfo {
             windowless_rendering_enabled: 1,
@@ -1849,11 +2249,13 @@ impl Engine {
     }
 
     pub fn activate(&self, active: i32) {
-        self.sound.set_active_tab(active);
         for (&id, tab) in &self.tabs {
             if let Some(host) = tab.browser.host() {
                 if self.sound.is_enabled() {
-                    host.set_audio_muted(i32::from(id != active || tab.muted.get()));
+                    host.set_audio_muted(i32::from(tab.muted.get()));
+                    if tab.muted.get() {
+                        self.sound.remove_tab(id);
+                    }
                 }
                 host.was_hidden(i32::from(id != active));
                 host.set_focus(i32::from(id == active));
@@ -1881,6 +2283,21 @@ impl Engine {
     }
 
     pub fn close(&self, tab: i32) -> anyhow::Result<()> {
+        self.sound.remove_tab(tab);
+        self.dismiss_tab_context_menus(tab);
+        let cancelled: Vec<OpenPrompt> = {
+            let mut open = self.prompts.open.borrow_mut();
+            let ids: Vec<u64> = open
+                .iter()
+                .filter_map(|(&id, prompt)| {
+                    (prompt.tab == tab && matches!(prompt.callback, PromptCallback::MediaAccess { .. })).then_some(id)
+                })
+                .collect();
+            ids.into_iter().filter_map(|id| open.remove(&id)).collect()
+        };
+        for prompt in cancelled {
+            cancel_open_prompt(prompt);
+        }
         if let Some(tab) = self.tabs.get(&tab) {
             tab.geolocation_ready.set(false);
             if tab.closing.replace(true) {
@@ -1944,12 +2361,60 @@ impl Engine {
                 }
                 Answer::Allow(_) | Answer::Deny | Answer::Dismiss => callback.cancel(),
             },
+            PromptCallback::MediaAccess { callback, requested } => {
+                callback.cont(if matches!(answer, Answer::Allow(_)) {
+                    requested
+                } else {
+                    0
+                });
+            }
         }
     }
 
     /// Forgets question `id` without answering it, as its tab is gone.
     pub fn forget_prompt(&self, id: u64) {
-        self.prompts.open.borrow_mut().remove(&id);
+        if let Some(prompt) = self.prompts.open.borrow_mut().remove(&id) {
+            cancel_open_prompt(prompt);
+        }
+    }
+
+    /// Completes or cancels an open page context menu requested by [`Event::ContextMenu`].
+    pub fn finish_context_menu(&self, id: u64, command_id: Option<i32>) {
+        let Some(entry) = self.context_menus.open.borrow_mut().remove(&id) else {
+            return;
+        };
+        match command_id {
+            Some(command) => entry.callback.cont(command, EventFlags::default()),
+            None => entry.callback.cancel(),
+        }
+    }
+
+    /// Cancels any open context menus belonging to `tab`.
+    pub fn dismiss_tab_context_menus(&self, tab: i32) {
+        let callbacks: Vec<RunContextMenuCallback> = {
+            let mut open = self.context_menus.open.borrow_mut();
+            let ids: Vec<u64> = open
+                .iter()
+                .filter_map(|(&id, entry)| (entry.tab == tab).then_some(id))
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| open.remove(&id).map(|entry| entry.callback))
+                .collect()
+        };
+        for callback in callbacks {
+            callback.cancel();
+        }
+    }
+
+    /// Cancels every open context menu (for example on client disconnect/reset).
+    pub fn dismiss_all_context_menus(&self) {
+        let entries: Vec<ContextMenuCallbackEntry> = {
+            let mut open = self.context_menus.open.borrow_mut();
+            std::mem::take(&mut *open).into_values().collect()
+        };
+        for entry in entries {
+            entry.callback.cancel();
+        }
     }
 
     pub fn cancel_downloads(&self) {
@@ -2148,6 +2613,7 @@ impl Engine {
             file_choosers: self.file_choosers.clone(),
             save_downloads: self.save_downloads.clone(),
             prompts: self.prompts.clone(),
+            context_menus: self.context_menus.clone(),
         }
     }
 
@@ -2317,14 +2783,17 @@ impl Engine {
         self.apply_tab_zoom(tab);
     }
 
-    /// Mutes or unmutes tab `tab` for the user; a tab in the background stays muted either way.
+    /// Mutes or unmutes tab `tab` for the user.
     pub fn set_muted(&self, tab: i32, muted: bool) {
         let Some(entry) = self.tabs.get(&tab) else {
             return;
         };
         entry.muted.set(muted);
+        if muted {
+            self.sound.remove_tab(tab);
+        }
         if let Some(host) = entry.browser.host().filter(|_| self.sound.is_enabled()) {
-            host.set_audio_muted(i32::from(muted || tab != self.sound.active_tab()));
+            host.set_audio_muted(i32::from(muted));
         }
     }
 
@@ -3235,5 +3704,126 @@ mod tests {
         mail.expect_id(8);
         mail.record_response(8, CdpReply::Rejected);
         assert_eq!(mail.resolve_single(8, false), Some(false));
+    }
+
+    #[test]
+    fn enqueue_event_coalesces_latest_state_per_tab_and_preserves_critical_events() {
+        let mut events = VecDeque::new();
+        let mut buffers = Vec::new();
+        for i in 0..1000 {
+            assert!(enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::Title(1, format!("title-{i}"))
+            ));
+            assert!(enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::StatusText(1, format!("status-{i}"))
+            ));
+            assert!(enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::LoadProgress(1, i % 1000)
+            ));
+            assert!(enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::Url(1, format!("https://example.com/{i}"))
+            ));
+        }
+        assert!(enqueue_event(
+            &mut events,
+            &mut buffers,
+            Event::Title(2, "tab-2".to_owned())
+        ));
+        assert_eq!(events.len(), 5);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Title(1, t) if t == "title-999"))
+        );
+        assert!(events.iter().any(|e| matches!(e, Event::Title(2, t) if t == "tab-2")));
+
+        events.clear();
+        for i in 0..EVENT_QUEUE_SOFT_CAP {
+            assert!(enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::Open(format!("https://example.com/{i}"))
+            ));
+        }
+        assert!(
+            !enqueue_event(
+                &mut events,
+                &mut buffers,
+                Event::Open("https://overflow.test".to_owned())
+            ),
+            "non-critical event past soft cap should be dropped"
+        );
+        assert!(
+            enqueue_event(&mut events, &mut buffers, Event::Closed(7)),
+            "critical event must still be enqueued past soft cap"
+        );
+        assert_eq!(events.len(), EVENT_QUEUE_SOFT_CAP + 1);
+        assert!(matches!(events.back(), Some(Event::Closed(7))));
+    }
+
+    #[test]
+    fn browser_instance_limit_covers_all_model_tabs() {
+        const { assert!(MAX_BROWSER_INSTANCES >= crate::model::MAX_TABS) };
+    }
+
+    #[test]
+    fn allowed_subframe_url_permits_inline_frames_but_blocks_local_and_file_blobs() {
+        assert!(allowed_url("https://example.com"));
+        assert!(allowed_url("http://example.com"));
+        assert!(allowed_url("about:blank"));
+        assert!(!allowed_url("about:srcdoc"));
+        assert!(!allowed_url("data:text/html,hi"));
+        assert!(!allowed_url("blob:https://example.com/123"));
+
+        assert!(allowed_subframe_url("https://example.com"));
+        assert!(allowed_subframe_url("about:blank"));
+        assert!(allowed_subframe_url("about:srcdoc"));
+        assert!(allowed_subframe_url("data:text/html,<h1>ok</h1>"));
+        assert!(allowed_subframe_url("blob:https://example.com/1234"));
+        assert!(allowed_subframe_url("blob:http://localhost:8080/5678"));
+        assert!(allowed_subframe_url("blob:null/abcd"));
+
+        assert!(!allowed_subframe_url("file:///etc/passwd"));
+        assert!(!allowed_subframe_url("blob:file:///etc/passwd"));
+        assert!(!allowed_subframe_url("javascript:alert(1)"));
+        assert!(!allowed_subframe_url("chrome://settings"));
+    }
+
+    #[test]
+    fn media_permissions_maps_devices_and_rejects_screen_capture() {
+        use crate::prompt::Permission;
+        use cef::sys::cef_media_access_permission_types_t as Types;
+
+        let audio = Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32;
+        let video = Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32;
+        let screen = Types::CEF_MEDIA_PERMISSION_DESKTOP_VIDEO_CAPTURE as u32;
+
+        assert_eq!(media_permissions(0), Vec::<Permission>::new());
+        assert_eq!(media_permissions(audio), vec![Permission::Microphone]);
+        assert_eq!(media_permissions(video), vec![Permission::Camera]);
+        assert_eq!(
+            media_permissions(audio | video),
+            vec![Permission::Camera, Permission::Microphone]
+        );
+        assert!(media_permissions(screen).is_empty());
+        assert!(media_permissions(video | screen).is_empty());
+    }
+
+    #[test]
+    fn askable_permissions_respects_location_ready_flag() {
+        use crate::prompt::Permission;
+        use cef::sys::cef_permission_request_types_t as Types;
+
+        let geo = Types::CEF_PERMISSION_TYPE_GEOLOCATION as u32;
+        assert_eq!(askable_permissions(geo, false), None);
+        assert_eq!(askable_permissions(geo, true), Some(vec![Permission::Location]));
     }
 }
