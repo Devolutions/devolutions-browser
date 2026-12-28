@@ -367,6 +367,13 @@ impl Input {
         }
         let (px, py) = self.coords();
         model.pointer_move(px, py);
+        if model.context_menu_rect().is_some_and(|rect| {
+            u32::try_from(px).is_ok_and(|x| {
+                u32::try_from(py).is_ok_and(|y| x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom())
+            })
+        }) {
+            return None;
+        }
         if let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host()) {
             let leave = model.content_point(px, py).is_none();
             host.send_mouse_move_event(Some(&self.mouse_event()), i32::from(leave));
@@ -376,6 +383,9 @@ impl Input {
 
     fn wheel(&self, model: &mut Model, engine: &Engine, x: i32, y: i32) {
         let (px, py) = self.coords();
+        if model.has_context_menu() {
+            return;
+        }
         if y != 0 && model.file_wheel(px, py, y) {
             return;
         }
@@ -390,9 +400,9 @@ impl Input {
         let (px, py) = self.coords();
         if matches!(button, MouseButton::Left) {
             if pressed {
-                // A press on content still reaches the chrome, which blurs the address field.
+                // A press on content still reaches the chrome, which blurs the address field or dismisses menus.
                 let action = model.pointer_button(px, py, true);
-                if model.chrome_pressed() {
+                if model.chrome_pressed() || matches!(action, Some(Action::ContextMenuDismiss { .. })) {
                     self.release_content(engine);
                     if let Some(host) = engine.browser(model.active_id()).and_then(|browser| browser.host()) {
                         host.set_focus(i32::from(!model.address_focused()));
@@ -401,6 +411,13 @@ impl Input {
                 }
             } else if model.chrome_pressed() {
                 return model.pointer_button(px, py, false);
+            }
+        } else if pressed && model.has_context_menu() {
+            if let Some(id) = model.close_context_menu() {
+                engine.finish_context_menu(id, None);
+            }
+            if !matches!(button, MouseButton::Right) {
+                return None;
             }
         }
         let index = match button {

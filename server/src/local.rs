@@ -248,13 +248,26 @@ mod unix {
     /// Unix socket connections; the socket file is readable and writable by the user running the server only.
     pub struct LocalSource {
         listener: UnixListener,
+        path: PathBuf,
     }
 
     impl LocalSource {
         pub fn bind(path: &str) -> io::Result<Self> {
             let listener = UnixListener::bind(path)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            Ok(Self { listener })
+            if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(path);
+                return Err(error);
+            }
+            Ok(Self {
+                listener,
+                path: PathBuf::from(path),
+            })
+        }
+    }
+
+    impl Drop for LocalSource {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 

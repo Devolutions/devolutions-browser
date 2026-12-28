@@ -622,3 +622,122 @@ fn a_client_that_draws_the_chrome_gives_the_page_the_top_rows() {
     assert_eq!(model.chrome_height(), CHROME_HEIGHT);
     assert_eq!(model.click(23, 64), Some(Action::Back { id: first }));
 }
+
+#[test]
+fn context_menu_clamps_to_viewport_handles_pointer_keys_and_clears_damage() {
+    use ironrdp_browser::chrome::{ContextMenuItem, ContextMenuRequest};
+
+    let mut model = Model::new(640, 480).unwrap();
+    let tab = model.active_id();
+    let (cw, ch) = model.content_dimensions();
+    let page = vec![42; (cw * ch * 4) as usize];
+    model.paint_view(tab, model.generation(), cw, ch, &page).unwrap();
+    let mut frame = Vec::new();
+    let _ = model.compose_into(&mut frame);
+
+    // No context menu open: composing an idle frame emits zero damage.
+    assert!(model.compose_into(&mut frame).is_empty());
+
+    // Open near bottom-right corner; menu rect must clamp inside content bounds.
+    model.open_context_menu(ContextMenuRequest {
+        id: 9,
+        tab,
+        x: cw as i32,
+        y: ch as i32,
+        items: vec![
+            ContextMenuItem {
+                command_id: 100,
+                label: "Back".to_owned(),
+                enabled: false,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                command_id: 102,
+                label: "Reload".to_owned(),
+                enabled: true,
+                separator_before: false,
+            },
+            ContextMenuItem {
+                command_id: 26_504,
+                label: "Print…".to_owned(),
+                enabled: true,
+                separator_before: true,
+            },
+        ],
+    });
+    let rect = model.context_menu_rect().expect("context menu rect");
+    assert!(rect.right() <= 640);
+    assert!(rect.bottom() <= 480);
+    assert!(rect.y >= model.chrome_height());
+    assert!(!model.compose_into(&mut frame).is_empty());
+
+    // Keyboard Down skips disabled Back item and Enter selects Reload.
+    assert_eq!(model.key(Key::Down, Modifiers::default()), KeyResult::Consumed);
+    assert_eq!(
+        model.key(Key::Enter, Modifiers::default()),
+        KeyResult::Action(Action::ContextMenuSelect { id: 9, command_id: 102 })
+    );
+    assert!(!model.has_context_menu());
+
+    // Reopen and dismiss by Escape.
+    model.open_context_menu(ContextMenuRequest {
+        id: 10,
+        tab,
+        x: 20,
+        y: 20,
+        items: vec![ContextMenuItem {
+            command_id: 102,
+            label: "Reload".to_owned(),
+            enabled: true,
+            separator_before: false,
+        }],
+    });
+    assert_eq!(
+        model.key(Key::Escape, Modifiers::default()),
+        KeyResult::Action(Action::ContextMenuDismiss { id: 10 })
+    );
+    assert!(!model.has_context_menu());
+
+    // Reopen and click outside to dismiss, and click inside to select.
+    model.open_context_menu(ContextMenuRequest {
+        id: 11,
+        tab,
+        x: 20,
+        y: 20,
+        items: vec![ContextMenuItem {
+            command_id: 102,
+            label: "Reload".to_owned(),
+            enabled: true,
+            separator_before: false,
+        }],
+    });
+    assert_eq!(model.click(600, 400), Some(Action::ContextMenuDismiss { id: 11 }));
+    assert!(!model.has_context_menu());
+
+    model.open_context_menu(ContextMenuRequest {
+        id: 12,
+        tab,
+        x: 20,
+        y: 20,
+        items: vec![ContextMenuItem {
+            command_id: 102,
+            label: "Reload".to_owned(),
+            enabled: true,
+            separator_before: false,
+        }],
+    });
+    let r = model.context_menu_rect().expect("reopened rect");
+    assert_eq!(
+        model.click(r.x as i32 + 20, r.y as i32 + 16),
+        Some(Action::ContextMenuSelect {
+            id: 12,
+            command_id: 102
+        })
+    );
+    assert!(!model.has_context_menu());
+    assert!(
+        !model.compose_into(&mut frame).is_empty(),
+        "closing menu repaints area underneath"
+    );
+    assert!(model.compose_into(&mut frame).is_empty());
+}

@@ -74,17 +74,17 @@ The client offers the server everything the browser uses, as mstsc does with its
 | Location | The location from Windows location services, for pages allowed to read it |
 | Time zone and keyboard layout | Pages see the local time zone; keys type with the local layout |
 
-The server lets no website use the camera, microphone or location unless it is named, and a named website uses them
-without asking. Name them when starting a local profile, or `*` for every website:
+The server lets no website use the camera, microphone or location without asking unless it is named with `--allow-media` / `--allow-location` (or `*` for every website). For local profiles and containers launched by the desktop client, interactive camera, microphone, and location prompts are enabled automatically (`--prompt-media=true`, `--prompt-location=true`), and saved decisions or custom per-origin zoom levels can be inspected, revoked, or reset in **Settings** (`Ctrl+,`) under **Saved site permissions & zoom**.
 
 ```powershell
 devolutions-browser --allow-media https://meet.example.com --allow-location https://maps.example.com
 ```
 
-The location is only read while `--allow-location` is given, and Windows must let desktop apps use it (**Settings** >
+The location is only read while `--allow-location` is given, `--share-location` is set, or the local profile has a saved `"location"` allow preference, and Windows must let desktop apps use it (**Settings** >
 **Privacy & security** > **Location**). These options take effect when the profile's server starts; a server already
 running for the profile keeps the websites it started with. With `--connect`, the remote server decides.
 
+Address-bar Cut, Copy, Paste, and Paste and go work on Windows via the native clipboard API and on macOS/Linux via Rustolonia's async clipboard APIs.
 Full drives, printers, cameras, passkeys and location are redirected from Windows only; the restricted `DL` download
 directory is redirected on Windows, macOS and Linux. Touch and pen reach pages as mouse input, because the window
 toolkit does not tell them apart.
@@ -108,6 +108,8 @@ To let Devolutions Browser start and manage the `devolutions-browser` Linux cont
 ```powershell
 devolutions-browser --container
 ```
+
+Both `--connect` and `--container` (including `--container --guest`) default to redirecting only the restricted write-only `DL` download sink (`DownloadSinkOnly`) so disposable containers cannot browse local drives; pass `--redirect-drives=true` to opt in to full drive and printer redirection. Container runs also add `--security-opt no-new-privileges:true` and `--pids-limit=512`, persist their named Docker/Podman volume across profile renames in `container.volume`, and remove the volume when deleting the profile.
 
 By default, `--connect` uses a local client profile (`Default`, or `--profile <name>`) so settings, bookmarks,
 browsing history, download history, open tabs (session restore), per-origin zoom levels, and remembered site

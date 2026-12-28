@@ -64,8 +64,8 @@ On Windows, use the virtual environment's `Scripts` directory instead:
 
 ```powershell
 py -m venv server/dependencies/build-tools
-.\browser\server\dependencies\build-tools\Scripts\python.exe -m pip install cmake ninja
-$env:PATH = "$PWD\browser\server\dependencies\build-tools\Scripts;$env:PATH"
+.\server\dependencies\build-tools\Scripts\python.exe -m pip install cmake ninja
+$env:PATH = "$PWD\server\dependencies\build-tools\Scripts;$env:PATH"
 ```
 
 Build the application bundle and install the test client:
@@ -102,7 +102,7 @@ The bootstrap changes its process's working directory, so the server rejects rel
 
 ```powershell
 $artifacts = Join-Path $PWD.Path "server/artifacts/windows-run"
-& .\browser\server\artifacts\bundle\devolutions-browser-server.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
+& .\server\artifacts\bundle\devolutions-browser-server.exe --bind-addr 127.0.0.1:3399 --url https://devolutions.net/ --artifacts $artifacts
 ```
 
 On Linux, install a TrueType font such as DejaVu Sans and run as a non-root user with a working Chromium sandbox.
@@ -165,7 +165,7 @@ A command-line option takes precedence over its variable.
 Flags such as `IRONRDP_BROWSER_CLIPBOARD` read `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off`, and lists such as `IRONRDP_BROWSER_ALLOW_MEDIA` are comma-separated; `--help` lists every variable.
 The redirections a client must also offer are on by default: clipboard, audio playback, downloads, uploads, printers and WebAuthn.
 Turn one off with `--clipboard=false`, `--audio=false`, `--downloads=false`, `--uploads=false`, `--printers=false` or `--webauthn=false`, or its variable set to `0`.
-Camera, microphone and location stay off until `--allow-media` or `--allow-location` names the websites that may use them, because a listed website gets them without a prompt.
+Camera, microphone and location stay off by default unless `--allow-media` or `--allow-location` names the websites that may use them (which grants access without a prompt), or interactive prompting is opted in with `--prompt-media=true` (`IRONRDP_BROWSER_PROMPT_MEDIA`) or `--prompt-location=true` (`IRONRDP_BROWSER_PROMPT_LOCATION`). Screen capture is always denied.
 
 A few options exist mainly for containers:
 
@@ -206,9 +206,10 @@ It does not bypass certificate validation or modify the user's agent daemon.
 The desktop starts at 1280x800.
 Validated client desktop sizes and single-monitor resizes are supported from 320x240 through 3840x2160.
 Clients resize the desktop with `MS-RDPEDISP` display control (RDP 8.1 dynamic resolution); a requested layout outside that range, or spanning several monitors, is fitted into it rather than refused.
-When the client negotiates `MS-RDPEGFX`, desktop frames stream over the graphics pipeline as `AVC420` H.264 (via OpenH264; see `THIRD_PARTY_NOTICES`) or dirty-rectangle surface updates, falling back to baseline `MS-RDPBCGR` bitmaps otherwise.
+When the client negotiates `MS-RDPEGFX`, desktop frames stream over the graphics pipeline as `AVC420` H.264 (via OpenH264; see `THIRD_PARTY_NOTICES`) with adaptive bitrate and QP ceiling based on pacing cycles, backpressure, and QoE feedback, or dirty-rectangle ClearCodec updates, falling back to baseline `MS-RDPBCGR` bitmaps otherwise.
 Client `TS_TIME_ZONE_INFORMATION` overrides tab timezones through DevTools emulation, and negotiated `desktopScaleFactor` values adjust the base page zoom level and scale the browser chrome, which keeps at most half the desktop's height.
-There are at most eight tabs.
+There are at most 48 tabs.
+Right-clicking inside a page opens a server-rendered context menu (Back, Forward, Reload, Print, link/image actions, and edit commands) that works in both client-chrome and server-chrome clients without wire-protocol changes.
 Ctrl/Cmd+L, T, W, R, P, =/-, 0, and Tab select the address, create/close/reload tabs, export the active page to PDF, zoom in/out/reset, and cycle tabs; F5 and Alt+Left/Right navigate.
 Mouse controls and single-finger toolbar taps provide the navigation and tab actions; reload becomes stop while a page loads.
 The tab strip, toolbar, download bar and file panel are an Avalonia UI tree that rustolonia's Rust core draws in memory into the desktop rows they own, reporting the rectangles that changed.
@@ -228,7 +229,7 @@ Clients that open the NOW-BROWSER dynamic channel (`Devolutions::Now::Browser`) 
 A client asks with the tab class's `NOW_BROWSER_CAP_TAB_CLIENT_CHROME` capability, and the server grants it unless started with `--client-chrome=false`.
 The server then draws only the page into the whole remote desktop, sends every tab's state as it changes (`NOW_BROWSER_TAB_STATE_MSG` with the fields that changed, `NOW_BROWSER_TAB_CLOSED_MSG`), and acts on the client's tab commands: navigate, new tab, activate, close, back, forward, reload (also bypassing the cache), stop, print, duplicate, mute, zoom, exit fullscreen and page edits.
 Tab states carry the load progress, the zoom the user chose, whether a tab plays sound or is muted, and the page's connection security with a summary of its certificate.
-Home, move, save page, pin and reload crashed tab are not offered: new tabs open blank, the strip has a fixed order, and a crashed renderer ends the session.
+Home, move, save page, pin and reload crashed tab are not offered by default, although tab move and pin commands are supported and renderer crashes are isolated to the affected tab so other tabs keep running.
 Ctrl+L then reaches the page, as the client keeps the browser's shortcuts for its own chrome.
 The tab class also carries, with or without client chrome, each tab's status text (`NOW_BROWSER_TAB_STATUS_TEXT_MSG`, such as a hovered link's target), find in page (the find and stop-finding commands, answered by `NOW_BROWSER_TAB_FIND_RESULT_MSG`), and the history behind the back and forward buttons (`NOW_BROWSER_TAB_HISTORY_REQ_MSG` and `_RSP_MSG`, and the go-to-history-entry command).
 With `NOW_BROWSER_CAP_TAB_FULLSCREEN`, `NOW_BROWSER_TAB_FULLSCREEN_MSG` reports a page entering or leaving fullscreen, so the client can go fullscreen with it and send exit fullscreen when the user leaves.
@@ -269,9 +270,9 @@ It also passes `remote-webauthn`, which sends every Web Authentication ceremony 
 The audio and video capture services run in the browser process so the embedder can feed them.
 Echo cancellation stays in the renderer, and macOS camera frames use shared memory instead of IOSurfaces.
 
-Active-tab browser audio playback goes to the client over `RDPSND` (`48 kHz` or `44.1 kHz` 16-bit PCM, capped at 32 unconfirmed waves).
+Browser audio playback from all unmuted tabs is mixed in software and sent to the client over `RDPSND` (`48 kHz` or linearly resampled `44.1 kHz` 16-bit PCM, capped at 32 unconfirmed waves).
 CEF's loopback audio capturer mutes tab output in-process, and tabs stay muted with `--audio=false`, so pages never play through host speakers.
-No website can use the redirected microphone and camera unless `--allow-media <ORIGIN>` names its origin, such as `https://meet.example.com`; repeat it for more origins.
+By default no website can use the redirected microphone and camera unless `--allow-media <ORIGIN>` names its origin (such as `https://meet.example.com`) or `--prompt-media=true` enables interactive per-origin permission prompts.
 A listed origin gets access without a prompt, and `--allow-media '*'` grants every website.
 RDPEAI opens an AUDIO_INPUT channel while CEF requests microphone capture, feeds client audio to CEF, and closes the channel when capture stops.
 The CEF microphone queue is reset on RDP disconnect so buffered audio cannot carry into a later connection.
@@ -280,7 +281,7 @@ The camera bridge supports H.264 (decoded to packed I420 via OpenH264; see `THIR
 Raw camera frames default to limited-range Rec.709, so cameras using other color spaces can show shifted colors.
 If dynamic-channel creation or camera setup fails, capture may remain unavailable until capture restarts or the client reconnects.
 A declined AUDIO_INPUT open is not retried until capture restarts or the client reconnects.
-Pass `--allow-location <ORIGIN>` to redirect client geographic coordinates over `Microsoft::Windows::RDS::Location` (`MS-RDPEL`) into CEF's DevTools geolocation emulation and let that origin read them; repeat it for more origins, or pass `'*'` for every website.
+Pass `--allow-location <ORIGIN>` to redirect client geographic coordinates over `Microsoft::Windows::RDS::Location` (`MS-RDPEL`) into CEF's DevTools geolocation emulation and let that origin read them (repeat it for more origins, or pass `'*'` for every website), or pass `--prompt-location=true` to prompt interactively.
 Tabs always start with an empty geolocation override (`POSITION_UNAVAILABLE`) and clear client coordinates on channel close or disconnect, keeping host location services unreachable.
 Web Authentication ceremonies go to the client over `WebAuthN_Channel` (`MS-RDPEWA`) unless `--webauthn=false` turns them off.
 On connect, the bridge queries client platform-authenticator availability (`IUVPAA`), forwards registration, assertion, and cancellation with `clientDataJSON` and ceremony options, and clears availability and pending requests on disconnect.

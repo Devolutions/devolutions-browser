@@ -35,6 +35,9 @@ cat > "$app/Contents/Info.plist" <<EOF
   <key>NSHighResolutionCapable</key><true/>
   <key>NSHumanReadableCopyright</key><string>Copyright © Devolutions Inc.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <key>NSCameraUsageDescription</key><string>Devolutions Browser uses the camera when you allow a website to access it.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Devolutions Browser uses the microphone when you allow a website to access it.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Devolutions Browser shares your location when you allow a website to access it.</string>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
@@ -90,6 +93,7 @@ sign_code() {
     codesign --force ${sign_options[@]+"${sign_options[@]}"} --sign "$identity" "$@"
 }
 entitlements="$(dirname -- "$0")/cef.entitlements"
+client_entitlements="$(dirname -- "$0")/client.entitlements"
 while IFS= read -r -d '' binary; do
     if [[ $(file -b "$binary") == *Mach-O* ]]; then
         sign_code "$binary"
@@ -100,7 +104,7 @@ for helper in "$server"/Contents/Frameworks/*.app; do
     sign_code --entitlements "$entitlements" "$helper"
 done
 sign_code --entitlements "$entitlements" "$server"
-sign_code "$app"
+sign_code --entitlements "$client_entitlements" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 ln -sfn /Applications "$payload/Applications"

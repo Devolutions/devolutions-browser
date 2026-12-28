@@ -519,7 +519,16 @@ pub fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
     temp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
     let temp = path.with_file_name(temp_name);
     let write_result = (|| -> Result<()> {
-        let mut file = fs::File::create(&temp).with_context(|| format!("create {}", temp.display()))?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .with_context(|| format!("create {}", temp.display()))?;
         file.write_all(&bytes)
             .with_context(|| format!("write {}", temp.display()))?;
         file.sync_all().with_context(|| format!("sync {}", temp.display()))?;

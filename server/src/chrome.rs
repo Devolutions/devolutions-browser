@@ -36,6 +36,269 @@ pub const FILE_ROW_HEIGHT: f64 = 28.0;
 pub const PASSKEY_SLOTS: usize = 3;
 /// The most printers the bottom bar offers at once.
 pub const PRINTER_SLOTS: usize = 3;
+/// The most items a page context menu renders.
+pub const CONTEXT_MENU_SLOTS: usize = 16;
+/// Context menu width, in device-independent pixels.
+pub const CONTEXT_MENU_WIDTH: f64 = 210.0;
+const CONTEXT_MENU_ROW_HEIGHT: f64 = 28.0;
+const CONTEXT_MENU_SEP_HEIGHT: f64 = 9.0;
+const CONTEXT_MENU_PAD_Y: f64 = 4.0;
+
+/// One item shown in a page's right-click context menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuItem {
+    pub command_id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub separator_before: bool,
+}
+
+/// A page context menu request emitted by CEF, in content coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextMenuRequest {
+    pub id: u64,
+    pub tab: i32,
+    pub x: i32,
+    pub y: i32,
+    pub items: Vec<ContextMenuItem>,
+}
+
+struct ContextMenuRowNodes {
+    separator: NodeId,
+    button: NodeId,
+    label: NodeId,
+}
+
+/// Server-rendered popup menu for page right-click actions, drawn into an offscreen surface.
+pub struct ContextMenuView {
+    view: OffscreenView,
+    rows: Vec<ContextMenuRowNodes>,
+    scale: f64,
+    items: Vec<ContextMenuItem>,
+    clicked: Rc<RefCell<Option<usize>>>,
+    focused: Option<usize>,
+    hovered: bool,
+    captured: bool,
+}
+
+impl ContextMenuView {
+    pub fn new(scale: f64) -> anyhow::Result<Self> {
+        install_theme();
+        let width_px = device_length(CONTEXT_MENU_WIDTH, scale);
+        let height_px = device_length(CONTEXT_MENU_PAD_Y * 2.0 + CONTEXT_MENU_ROW_HEIGHT, scale);
+        let view = OffscreenView::from_xaml(&context_menu_xaml(), width_px, height_px, scale)
+            .map_err(|error| anyhow::anyhow!("invalid context menu markup: {error}"))?;
+        let find = |name: &str| {
+            view.find(name)
+                .ok_or_else(|| anyhow::anyhow!("context menu markup lacks {name}"))
+        };
+        let clicked = Rc::new(RefCell::new(None));
+        let mut rows = Vec::with_capacity(CONTEXT_MENU_SLOTS);
+        for index in 0..CONTEXT_MENU_SLOTS {
+            let separator = find(&format!("MenuSep{index}"))?;
+            let button = find(&format!("MenuItem{index}"))?;
+            let label = find(&format!("MenuLabel{index}"))?;
+            let clicked = Rc::clone(&clicked);
+            view.on_click(button, move || *clicked.borrow_mut() = Some(index));
+            rows.push(ContextMenuRowNodes {
+                separator,
+                button,
+                label,
+            });
+        }
+        let mut menu = Self {
+            view,
+            rows,
+            scale,
+            items: Vec::new(),
+            clicked,
+            focused: None,
+            hovered: false,
+            captured: false,
+        };
+        menu.view.update();
+        Ok(menu)
+    }
+
+    pub fn set_font_family(&mut self, family: &str) {
+        let window = self.view.window();
+        with_ui(|ui| set(ui, window, p::FONT_FAMILY, Value::from(family)));
+        self.view.update();
+    }
+
+    pub fn resize_scale(&mut self, scale: f64) {
+        if scale == self.scale {
+            return;
+        }
+        self.scale = scale;
+        let (width_px, height_px) = self.desired_pixel_size();
+        self.view.resize(width_px, height_px, scale);
+    }
+
+    pub fn show(&mut self, items: &[ContextMenuItem]) {
+        self.items = items.iter().take(CONTEXT_MENU_SLOTS).cloned().collect();
+        self.focused = None;
+        self.hovered = false;
+        self.captured = false;
+        *self.clicked.borrow_mut() = None;
+        let (width_px, height_px) = self.desired_pixel_size();
+        self.view.resize(width_px, height_px, self.scale);
+        let rows = &self.rows;
+        let shown = &self.items;
+        with_ui(|ui| {
+            for (index, row) in rows.iter().enumerate() {
+                let item = shown.get(index);
+                set(ui, row.button, p::IS_VISIBLE, Value::Bool(item.is_some()));
+                let show_sep = item.is_some_and(|entry| index > 0 && entry.separator_before);
+                set(ui, row.separator, p::IS_VISIBLE, Value::Bool(show_sep));
+                set_class(ui, row.button, "focused", false);
+                if let Some(entry) = item {
+                    set(ui, row.label, p::TEXT, Value::from(entry.label.as_str()));
+                    set(ui, row.button, p::IS_ENABLED, Value::Bool(entry.enabled));
+                    set_class(ui, row.button, "dimmed", !entry.enabled);
+                }
+            }
+        });
+        self.view.invalidate();
+        self.view.update();
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.focused = None;
+        self.hovered = false;
+        self.captured = false;
+        *self.clicked.borrow_mut() = None;
+    }
+
+    pub fn pixel_size(&self) -> (u32, u32) {
+        self.desired_pixel_size()
+    }
+
+    fn desired_pixel_size(&self) -> (u32, u32) {
+        let mut height = CONTEXT_MENU_PAD_Y * 2.0;
+        for (index, item) in self.items.iter().enumerate() {
+            if index > 0 && item.separator_before {
+                height += CONTEXT_MENU_SEP_HEIGHT;
+            }
+            height += CONTEXT_MENU_ROW_HEIGHT;
+        }
+        (
+            device_length(CONTEXT_MENU_WIDTH, self.scale),
+            device_length(
+                height.max(CONTEXT_MENU_PAD_Y * 2.0 + CONTEXT_MENU_ROW_HEIGHT),
+                self.scale,
+            ),
+        )
+    }
+
+    pub fn render(&mut self, target: &mut [u8], stride: usize) -> Vec<PixelRect> {
+        self.view.render(target, stride)
+    }
+
+    pub fn snapshot(&mut self, target: &mut [u8], stride: usize) {
+        self.view.snapshot(target, stride);
+    }
+
+    pub fn invalidate(&mut self) {
+        self.view.invalidate();
+    }
+
+    pub fn pointer_move(&mut self, x: f64, y: f64) {
+        self.hovered = true;
+        self.view.pointer_move(x, y);
+    }
+
+    pub fn pointer_leave(&mut self) {
+        if self.captured {
+            return;
+        }
+        if std::mem::take(&mut self.hovered) {
+            self.view.pointer_leave();
+        }
+    }
+
+    pub fn pointer_button(&mut self, x: f64, y: f64, pressed: bool) -> Option<i32> {
+        self.pointer_move(x, y);
+        *self.clicked.borrow_mut() = None;
+        self.view.pointer_button(x, y, PointerButton::Left, pressed);
+        self.captured = pressed;
+        let index = self.clicked.borrow_mut().take()?;
+        self.items
+            .get(index)
+            .filter(|item| item.enabled)
+            .map(|item| item.command_id)
+    }
+
+    pub fn move_focus(&mut self, delta: i32) {
+        let enabled: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| item.enabled.then_some(idx))
+            .collect();
+        if enabled.is_empty() {
+            return;
+        }
+        let next = match self.focused.and_then(|cur| enabled.iter().position(|&idx| idx == cur)) {
+            Some(pos) => {
+                let len = enabled.len() as i32;
+                let idx = (pos as i32 + delta).rem_euclid(len) as usize;
+                enabled[idx]
+            }
+            None if delta >= 0 => enabled[0],
+            None => *enabled.last().expect("non-empty"),
+        };
+        let previous = self.focused.replace(next);
+        let rows = &self.rows;
+        with_ui(|ui| {
+            if let Some(prev) = previous
+                && let Some(row) = rows.get(prev)
+            {
+                set_class(ui, row.button, "focused", false);
+            }
+            if let Some(row) = rows.get(next) {
+                set_class(ui, row.button, "focused", true);
+            }
+        });
+        self.view.update();
+    }
+
+    pub fn focused_command(&self) -> Option<i32> {
+        let index = self.focused?;
+        self.items
+            .get(index)
+            .filter(|item| item.enabled)
+            .map(|item| item.command_id)
+    }
+}
+
+fn context_menu_row_xaml(index: usize) -> String {
+    format!(
+        r##"
+        <Border Name="MenuSep{index}" Height="1" Background="#E0E0E0" Margin="8,4" IsVisible="False"/>
+        <Button Name="MenuItem{index}" Classes="chrome row" Height="28" Padding="12,0" IsVisible="False">
+          <DockPanel>
+            <TextBlock Name="MenuLabel{index}" FontSize="12" Foreground="#242424" VerticalAlignment="Center"
+                       HorizontalAlignment="Left" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+          </DockPanel>
+        </Button>"##
+    )
+}
+
+fn context_menu_xaml() -> String {
+    let rows: String = (0..CONTEXT_MENU_SLOTS).map(context_menu_row_xaml).collect();
+    format!(
+        r##"<Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Background="#FFFFFF" FontFamily="$Default">
+  {STYLES}
+  <Border Background="#FFFFFF" BorderBrush="#D1D1D1" BorderThickness="1" Padding="0,3">
+    <StackPanel Orientation="Vertical">{rows}
+    </StackPanel>
+  </Border>
+</Window>"##
+    )
+}
 /// What a click on the bottom bar asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {

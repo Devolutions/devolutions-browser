@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use devolutions_browser_chrome::Favicon;
 
 const SIZE: u32 = 16;
+const MAX_ENTRIES: usize = 512;
 
 /// Accessible vibrant badge palette that reads cleanly on both light and dark tab strips.
 const PALETTE: [[u8; 3]; 12] = [
@@ -39,6 +40,13 @@ impl FaviconCache {
             return Some(existing.clone());
         }
         let icon = build_monogram_favicon(&host)?;
+        if self.by_host.len() >= MAX_ENTRIES {
+            let remove_count = MAX_ENTRIES / 2;
+            let keys: Vec<String> = self.by_host.keys().take(remove_count).cloned().collect();
+            for key in keys {
+                self.by_host.remove(&key);
+            }
+        }
         self.by_host.insert(host, icon.clone());
         Some(icon)
     }
@@ -213,5 +221,14 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert!(cache.for_url("about:blank").is_none());
+    }
+
+    #[test]
+    fn cache_evicts_entries_when_full() {
+        let mut cache = FaviconCache::default();
+        for i in 0..(MAX_ENTRIES + 100) {
+            assert!(cache.for_url(&format!("https://site-{i}.example")).is_some());
+        }
+        assert!(cache.by_host.len() <= MAX_ENTRIES);
     }
 }

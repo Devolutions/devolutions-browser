@@ -98,6 +98,12 @@ enum Message {
     SystemThemeChanged,
     /// Closes the window outside the window-state lock (for closing the last tab).
     CloseWindow,
+    /// Applies clipboard text fetched asynchronously for the address bar on non-Windows platforms.
+    #[cfg(not(windows))]
+    PasteAddress {
+        text: String,
+        go: bool,
+    },
 }
 
 /// How the window starts.
@@ -215,6 +221,10 @@ thread_local! {
 struct WindowChrome {
     chrome: Chrome,
     window: Option<Window>,
+    #[cfg(not(windows))]
+    scope: AppScope,
+    #[cfg(windows)]
+    clipboard_host: Option<crate::devices::ClipboardHost>,
     title: String,
     profile: ProfileContext,
     settings: Settings,
@@ -268,6 +278,67 @@ struct WindowChrome {
     hints: u64,
     /// Last left-click on the empty tab strip, for double-click -> Maximize/Restore.
     last_strip_click: Option<(Instant, f64, f64)>,
+}
+
+impl WindowChrome {
+    fn copy_address_text(&self, text: String) {
+        #[cfg(windows)]
+        if let Err(error) = crate::clip::set_text(&text) {
+            tracing::warn!(%error, "Could not copy address text");
+        }
+        #[cfg(not(windows))]
+        if let Some(frame) = self.window.as_ref()
+            && let Ok(op) = self.scope.clipboard_set_text(frame, text)
+        {
+            let _ = self.scope.spawn_local(async move {
+                if let Err(error) = op.await {
+                    tracing::warn!(%error, "Could not copy address text");
+                }
+            });
+        }
+    }
+
+    fn apply_address_paste(&mut self, state: &State, text: &str, go: bool) -> rustolonia::Result<()> {
+        if go {
+            if let Some(resolved) = omnibox::resolve_input(text, &self.settings) {
+                self.overlays.omnibox.hide()?;
+                self.omnibox_typed = None;
+                self.chrome.blur();
+                let commands: Vec<_> = self.chrome.open_url_command(resolved).into_iter().collect();
+                note_user_tab_activity(&mut self.startup_plan, &commands);
+                state.send_commands(commands);
+            }
+        } else {
+            self.chrome.paste(text);
+            state.refresh_omnibox(self)?;
+        }
+        Ok(())
+    }
+
+    fn request_address_paste(&mut self, state: &State, go: bool) -> rustolonia::Result<()> {
+        #[cfg(windows)]
+        if let Some(text) = crate::clip::text() {
+            self.apply_address_paste(state, &text, go)?;
+        }
+        #[cfg(not(windows))]
+        if let Some(frame) = self.window.as_ref()
+            && let Some(messages) = state.messages.clone()
+            && let Ok(op) = self.scope.clipboard_get_text(frame)
+        {
+            let _ = self.scope.spawn_local(async move {
+                match op.await {
+                    Ok(Some(text)) if !text.is_empty() => {
+                        let _ = messages.send(Message::PasteAddress { text, go });
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not read clipboard text");
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Resolves the active light/dark theme from user settings and the window's live OS theme variant.
@@ -497,11 +568,9 @@ impl State {
             })
             .flatten();
         session::Devices {
-            // The clipboard opens here, on the UI thread, whose message loop serves it.
+            // The clipboard host lives on `WindowChrome` for the window's lifetime and is attached per session.
             #[cfg(windows)]
-            clipboard: crate::devices::clipboard()
-                .inspect_err(|error| tracing::warn!(error = format!("{error:#}"), "Clipboard redirection is off"))
-                .ok(),
+            clipboard: None,
             #[cfg(windows)]
             keyboard_layout: crate::devices::keyboard_layout(),
             #[cfg(not(windows))]
@@ -527,7 +596,7 @@ impl State {
     }
 
     /// Starts (or reconnects) the browser session on a background thread using the current desktop size.
-    fn spawn_session(&mut self) {
+    fn spawn_session(&mut self, devices: session::Devices) {
         let (Some(connect), Some(messages)) = (self.connect.clone(), self.messages.clone()) else {
             return;
         };
@@ -537,7 +606,6 @@ impl State {
         self.last_desktop_request = Some((width, height, scale_factor));
         self.chrome_wait_gen = self.chrome_wait_gen.wrapping_add(1);
         let chrome_wait_gen = self.chrome_wait_gen;
-        let devices = self.build_devices();
         let waits = devices.chrome.is_some();
         std::thread::spawn(move || {
             let started = connect((width, height)).and_then(|host| {
@@ -1026,6 +1094,7 @@ impl State {
                             .overlays
                             .settings
                             .open(&window.settings, scope, self.page_top(), note)?;
+                        window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
                     }
                     self.sync_new_tab(window)?;
                 }
@@ -1275,6 +1344,64 @@ impl State {
                 }
                 window.overlays.settings.set_status(note)?;
             }
+            OverlayEvent::RevokeSitePermission { origin, permission } => {
+                if window.site_prefs.remove_permission(&origin, &permission) {
+                    let note = if !window.profile.guest
+                        && let Some(dir) = window.profile.profile_dir.as_deref()
+                    {
+                        match window.site_prefs.save(&SitePrefsStore::path(dir)) {
+                            Ok(()) => "Removed saved site permission.",
+                            Err(error) => {
+                                tracing::warn!(%error, "Failed to save site preferences");
+                                "Could not save site preferences to disk."
+                            }
+                        }
+                    } else {
+                        "Removed site permission for this session."
+                    };
+                    window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
+                    window.overlays.settings.set_status(note)?;
+                }
+            }
+            OverlayEvent::ResetSiteZoom(origin) => {
+                if window.site_prefs.remove_zoom(&origin) {
+                    window.tab_zoom.clear();
+                    let note = if !window.profile.guest
+                        && let Some(dir) = window.profile.profile_dir.as_deref()
+                    {
+                        match window.site_prefs.save(&SitePrefsStore::path(dir)) {
+                            Ok(()) => "Reset saved zoom level.",
+                            Err(error) => {
+                                tracing::warn!(%error, "Failed to save site preferences");
+                                "Could not save site preferences to disk."
+                            }
+                        }
+                    } else {
+                        "Reset zoom level for this session."
+                    };
+                    window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
+                    window.overlays.settings.set_status(note)?;
+                }
+            }
+            OverlayEvent::ClearAllSitePrefs => {
+                window.site_prefs.clear();
+                window.tab_zoom.clear();
+                let note = if !window.profile.guest
+                    && let Some(dir) = window.profile.profile_dir.as_deref()
+                {
+                    match window.site_prefs.save(&SitePrefsStore::path(dir)) {
+                        Ok(()) => "Cleared all saved site permissions and zoom levels.",
+                        Err(error) => {
+                            tracing::warn!(%error, "Failed to save site preferences");
+                            "Could not save site preferences to disk."
+                        }
+                    }
+                } else {
+                    "Cleared all site permissions and zoom levels for this session."
+                };
+                window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
+                window.overlays.settings.set_status(note)?;
+            }
             OverlayEvent::SaveBookmark { url, title, folder } => {
                 let was_shown = window.overlays.bookmarks_bar.is_shown();
                 window.bookmarks.upsert(&url, &title, &folder);
@@ -1393,6 +1520,7 @@ impl State {
                             }
                             if options.site_prefs {
                                 window.tab_zoom.clear();
+                                window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
                             }
                             report.summary()
                         }
@@ -1416,6 +1544,7 @@ impl State {
                     if options.site_prefs {
                         window.site_prefs.clear();
                         window.tab_zoom.clear();
+                        window.overlays.settings.refresh_site_prefs(&window.site_prefs)?;
                     }
                     "Cleared in-memory session data.".to_owned()
                 };
@@ -2081,12 +2210,7 @@ pub fn build(
                     // Cut
                     0 => {
                         if let Some(cut) = window.chrome.cut_address_selection() {
-                            #[cfg(windows)]
-                            if let Err(error) = crate::clip::set_text(&cut) {
-                                tracing::warn!(%error, "Could not copy cut text");
-                            }
-                            #[cfg(not(windows))]
-                            let _ = cut;
+                            window.copy_address_text(cut);
                             state.refresh_omnibox(window)?;
                         }
                     }
@@ -2097,36 +2221,16 @@ pub fn build(
                             .address_selected_text()
                             .unwrap_or_else(|| window.chrome.address_text().to_owned());
                         if !text.is_empty() {
-                            #[cfg(windows)]
-                            if let Err(error) = crate::clip::set_text(&text) {
-                                tracing::warn!(%error, "Could not copy address text");
-                            }
-                            #[cfg(not(windows))]
-                            let _ = text;
+                            window.copy_address_text(text);
                         }
                     }
                     // Paste
-                    2 =>
-                    {
-                        #[cfg(windows)]
-                        if let Some(text) = crate::clip::text() {
-                            window.chrome.paste(&text);
-                            state.refresh_omnibox(window)?;
-                        }
+                    2 => {
+                        window.request_address_paste(&state, false)?;
                     }
                     // Paste and go
                     3 => {
-                        #[cfg(windows)]
-                        if let Some(text) = crate::clip::text()
-                            && let Some(resolved) = omnibox::resolve_input(&text, &window.settings)
-                        {
-                            window.overlays.omnibox.hide()?;
-                            window.omnibox_typed = None;
-                            window.chrome.blur();
-                            let commands: Vec<_> = window.chrome.open_url_command(resolved).into_iter().collect();
-                            note_user_tab_activity(&mut window.startup_plan, &commands);
-                            state.send_commands(commands);
-                        }
+                        window.request_address_paste(&state, true)?;
                     }
                     // Select all
                     4 => {
@@ -2154,9 +2258,17 @@ pub fn build(
     let corner = Corner::new(&find, &downloads_panel)?;
     let (bubble_root, corner_root, hint_root) = (bubble.root().clone(), corner.root().clone(), hint.root().clone());
     let initial_bounds = profile.window_bounds;
+    #[cfg(windows)]
+    let clipboard_host = crate::devices::ClipboardHost::new()
+        .inspect_err(|error| tracing::warn!(error = format!("{error:#}"), "Clipboard redirection is off"))
+        .ok();
     WINDOW_CHROME.set(Some(WindowChrome {
         chrome,
         window: None,
+        #[cfg(not(windows))]
+        scope: scope.clone(),
+        #[cfg(windows)]
+        clipboard_host,
         title: title.to_owned(),
         profile,
         settings,
@@ -2212,6 +2324,26 @@ pub fn build(
         reconnect.on_click(scope, move |()| {
             let _ = status.set_text("Reconnecting…");
             let _ = reconnect_btn.set_visible(false);
+            #[cfg(windows)]
+            let clipboard = with_chrome(|window| {
+                window.tab_zoom.clear();
+                window.seen_downloads.clear();
+                window.joined_existing = false;
+                if window.profile.profile_dir.is_some() {
+                    let mode = if window.profile.is_remote() {
+                        StartupMode::Remote
+                    } else {
+                        StartupMode::Local
+                    };
+                    window.startup_plan = plan_startup(&window.settings, &window.session_store, mode);
+                }
+                window
+                    .clipboard_host
+                    .as_ref()
+                    .map(crate::devices::ClipboardHost::session_clipboard)
+            })
+            .flatten();
+            #[cfg(not(windows))]
             with_chrome(|window| {
                 window.tab_zoom.clear();
                 window.seen_downloads.clear();
@@ -2227,7 +2359,12 @@ pub fn build(
             });
             let mut state = state.lock().expect("window state lock poisoned");
             state.input = None;
-            state.spawn_session();
+            let mut devices = state.build_devices();
+            #[cfg(windows)]
+            {
+                devices.clipboard = clipboard;
+            }
+            state.spawn_session(devices);
         })?;
     }
 
@@ -2543,6 +2680,14 @@ pub fn build(
                     .transpose()?;
                 }
                 Message::WindowState(_) | Message::CloseWindow => {}
+                #[cfg(not(windows))]
+                Message::PasteAddress { text, go } => {
+                    with_chrome(|window| -> rustolonia::Result<()> {
+                        window.apply_address_paste(&state, &text, go)?;
+                        state.draw(&surface, window)
+                    })
+                    .transpose()?;
+                }
                 Message::HideHint(hint) => {
                     with_chrome(|window| {
                         if window.hints == hint {
@@ -2568,6 +2713,12 @@ pub fn build(
                         state.input = None;
                         state.desktop = (0, 0);
                         state.last_desktop_request = None;
+                        #[cfg(windows)]
+                        with_chrome(|window| {
+                            if let Some(host) = &window.clipboard_host {
+                                host.detach();
+                            }
+                        });
                         status.set_text(&reason)?;
                         reconnect.set_visible(true)?;
                         banner.set_visible(true)?;
@@ -2662,7 +2813,18 @@ pub fn build(
                     with_chrome(|window| state.place(&surface, window)).transpose()?;
                     if !state.started {
                         state.started = true;
-                        state.spawn_session();
+                        let mut devices = state.build_devices();
+                        #[cfg(windows)]
+                        {
+                            devices.clipboard = with_chrome(|window| {
+                                window
+                                    .clipboard_host
+                                    .as_ref()
+                                    .map(crate::devices::ClipboardHost::session_clipboard)
+                            })
+                            .flatten();
+                        }
+                        state.spawn_session(devices);
                     } else {
                         state.request_desktop();
                     }
@@ -3270,20 +3432,10 @@ fn chrome_key_input(
             state.handle_chrome_actions(surface, window, actions)?;
         }
         KeyOutcome::Copy(text) => {
-            #[cfg(windows)]
-            if let Err(error) = crate::clip::set_text(&text) {
-                tracing::warn!(%error, "The address could not be copied");
-            }
-            #[cfg(not(windows))]
-            let _ = text;
+            window.copy_address_text(text);
         }
-        KeyOutcome::Paste =>
-        {
-            #[cfg(windows)]
-            if let Some(text) = crate::clip::text() {
-                window.chrome.paste(&text);
-                state.refresh_omnibox(window)?;
-            }
+        KeyOutcome::Paste => {
+            window.request_address_paste(state, false)?;
         }
     }
     if let Some(physical) = physical_key {

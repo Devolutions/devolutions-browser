@@ -846,6 +846,8 @@ fn request_message(request_id: u32, request: &Request) -> NowBrowserPromptReqMsg
                 .iter()
                 .map(|&permission| NowBrowserPermissionRequest {
                     permission: match permission {
+                        Permission::Camera => NowBrowserPermission::CAMERA,
+                        Permission::Microphone => NowBrowserPermission::MICROPHONE,
                         Permission::Location => NowBrowserPermission::LOCATION,
                         Permission::Notifications => NowBrowserPermission::NOTIFICATIONS,
                         Permission::AutomaticDownloads => NowBrowserPermission::AUTOMATIC_DOWNLOADS,
@@ -1550,6 +1552,27 @@ mod tests {
         assert_eq!(
             channel.take_download_actions(),
             [(3, DownloadAction::Pause(true)), (4, DownloadAction::Pause(false))]
+        );
+    }
+
+    #[test]
+    fn media_permission_prompt_encodes_camera_and_microphone() {
+        let req = Request {
+            id: 99,
+            tab: 1,
+            origin: "https://meet.example.com".to_owned(),
+            kind: Kind::Permission {
+                permissions: vec![Permission::Camera, Permission::Microphone],
+            },
+        };
+        let msg = request_message(7, &req);
+        let NowBrowserPromptPayload::Permission { permissions, .. } = msg.payload else {
+            panic!("expected permission payload");
+        };
+        let codes: Vec<_> = permissions.iter().map(|entry| entry.permission).collect();
+        assert_eq!(
+            codes,
+            vec![NowBrowserPermission::CAMERA, NowBrowserPermission::MICROPHONE]
         );
     }
 }

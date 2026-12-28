@@ -208,6 +208,14 @@ struct Args {
         value_delimiter = ','
     )]
     allow_location: Vec<AllowedOrigin>,
+    /// Prompt the user interactively when a website requests the redirected camera or microphone (never screen
+    /// capture). Off by default so non-interactive servers remain fail-closed unless opted in.
+    #[arg(long, env = "IRONRDP_BROWSER_PROMPT_MEDIA", value_parser = BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    prompt_media: bool,
+    /// Prompt the user interactively when a website requests the client's redirected location over MS-RDPEL. Off by
+    /// default so non-interactive servers remain fail-closed unless opted in.
+    #[arg(long, env = "IRONRDP_BROWSER_PROMPT_LOCATION", value_parser = BoolishValueParser::new(), default_value_t = false, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
+    prompt_location: bool,
     /// Redirect Web Authentication ceremonies to the client over RDPEWA. On by default; `--webauthn=false` turns it
     /// off.
     #[arg(long, env = "IRONRDP_BROWSER_WEBAUTHN", value_parser = BoolishValueParser::new(), default_value_t = true, num_args = 0..=1, require_equals = true, default_missing_value = "true", action = ArgAction::Set)]
@@ -434,6 +442,8 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         native::Permissions {
             media,
             location: location_policy.clone(),
+            prompt_media: args.prompt_media,
+            prompt_location: args.prompt_location,
         },
         sound.clone(),
         proxy,
@@ -544,10 +554,10 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         height: args.height,
     });
     let (cursors, cursor_receiver) = watch::channel(CursorShape::Default);
-    let (location, location_receiver) = LocationInput::new(location_policy.is_enabled());
+    let (location, location_receiver) = LocationInput::new(location_policy.is_enabled() || args.prompt_location);
     let prompt_channel = PromptChannel::new(args.client_prompts, args.client_chrome, Arc::clone(&pump));
     let (session_view_tx, session_view_rx) = watch::channel(SessionViewConfig::default());
-    let (sender, commands) = mpsc::sync_channel(256);
+    let (sender, commands) = mpsc::sync_channel(1024);
     let clipboard = BrowserClipboard {
         private,
         redirect: args.clipboard.then(|| {
@@ -1161,6 +1171,8 @@ fn run_browser(
                     None
                 }
                 rdp::Command::Reset(completion) => {
+                    model.close_context_menu();
+                    engine.dismiss_all_context_menus();
                     input.release_content(engine);
                     input.clear_position();
                     input.forget_keys();
@@ -1294,6 +1306,11 @@ fn run_browser(
                     dirty = true;
                 }
                 native::Event::Closed(tab) => {
+                    engine.dismiss_tab_context_menus(tab);
+                    if model.context_menu_tab() == Some(tab) {
+                        model.close_context_menu();
+                        dirty = true;
+                    }
                     popup_positions.remove(&tab);
                     load_progress.remove(&tab);
                     tab_cursors.remove(&tab);
@@ -1356,6 +1373,41 @@ fn run_browser(
                 native::Event::StatusText(tab, text) => {
                     if let Ok(tab) = u32::try_from(tab) {
                         prompts.channel.status_text(tab, &text);
+                    }
+                }
+                native::Event::ContextMenu(request) => {
+                    if request.tab == model.active_id() {
+                        model.open_context_menu(request);
+                        dirty = true;
+                    } else {
+                        engine.finish_context_menu(request.id, None);
+                    }
+                }
+                native::Event::ContextMenuDismissed(tab) => {
+                    if model.context_menu_tab() == Some(tab) {
+                        model.close_context_menu();
+                        dirty = true;
+                    }
+                }
+                native::Event::CopyText(text) => {
+                    clipboard.copy_text(text)?;
+                }
+                native::Event::PrintTab(tab) => {
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        perform(
+                            model,
+                            engine,
+                            input,
+                            &mut clipboard,
+                            Client {
+                                webauthn: &webauthn,
+                                choosers: &mut choosers,
+                                printing: &mut printing,
+                                prompts: &mut prompts,
+                            },
+                            Action::Print { id: tab },
+                        )?;
+                        dirty = true;
                     }
                 }
                 native::Event::Found(tab, found) => {
@@ -2314,6 +2366,12 @@ fn perform(
             }
             choosers.answered = true;
         }
+        Action::ContextMenuSelect { id, command_id } => {
+            engine.finish_context_menu(id, Some(command_id));
+        }
+        Action::ContextMenuDismiss { id } => {
+            engine.finish_context_menu(id, None);
+        }
         Action::CancelDownloads => engine.cancel_downloads(),
         Action::SignIn { offer, index } => {
             if let Err(error) = webauthn.sign_in(offer, index) {
@@ -2337,10 +2395,16 @@ fn perform(
         }
         Action::NewTab => open_blank_tab(model, engine, input)?,
         Action::Activate { id } => {
+            if let Some(menu_id) = model.close_context_menu() {
+                engine.finish_context_menu(menu_id, None);
+            }
             model.activate(id)?;
             engine.activate(id);
         }
         Action::CloseTab { id } => {
+            if let Some(menu_id) = model.close_context_menu() {
+                engine.finish_context_menu(menu_id, None);
+            }
             engine.close(id)?;
             model.close_tab(id)?;
             if model.tabs().is_empty() {

@@ -165,22 +165,78 @@ struct Bridge {
     exit_on_disconnect: bool,
 }
 
+fn send_command(
+    commands: &mpsc::SyncSender<Command>,
+    pump: &Pump,
+    stop: &AtomicBool,
+    failed: &AtomicBool,
+    command: Command,
+) -> bool {
+    // Input delivery is no longer required once shutdown starts.
+    match commands.try_send(command) {
+        Ok(()) => {
+            pump.wake();
+            true
+        }
+        Err(mpsc::TrySendError::Full(_)) => {
+            tracing::debug!("CEF input queue full; dropping command");
+            pump.wake();
+            false
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) if !stop.load(Ordering::Acquire) => {
+            tracing::error!("CEF input queue disconnected");
+            failed.store(true, Ordering::Release);
+            stop.store(true, Ordering::Release);
+            false
+        }
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+    }
+}
+
+fn queue_reset(
+    commands: &mpsc::SyncSender<Command>,
+    pump: &Pump,
+    stop: &AtomicBool,
+    deadline: std::time::Instant,
+) -> Option<mpsc::Receiver<()>> {
+    let (completion, reset) = mpsc::sync_channel(0);
+    let mut command = Some(Command::Reset(completion));
+    loop {
+        match commands.try_send(command.take().expect("reset command")) {
+            Ok(()) => {
+                pump.wake();
+                return Some(reset);
+            }
+            Err(mpsc::TrySendError::Full(returned)) => {
+                pump.wake();
+                if std::time::Instant::now() >= deadline || stop.load(Ordering::Acquire) {
+                    return None;
+                }
+                command = Some(returned);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return None,
+        }
+    }
+}
+
+fn write_file_atomic(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("invalid artifact path {}", path.display()))?;
+    let temp = path.with_file_name(format!("{file_name}.tmp"));
+    std::fs::write(&temp, content).with_context(|| format!("failed to write {}", temp.display()))?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error).with_context(|| format!("failed to replace {}", path.display()));
+    }
+    Ok(())
+}
+
 impl Bridge {
     fn send(&self, command: Command) -> bool {
-        // Input delivery is no longer required once shutdown starts.
-        match self.commands.try_send(command) {
-            Ok(()) => {
-                self.pump.wake();
-                true
-            }
-            Err(error) if !self.stop.load(Ordering::Acquire) => {
-                tracing::error!(%error, "CEF input queue failed");
-                self.failed.store(true, Ordering::Release);
-                self.stop.store(true, Ordering::Release);
-                false
-            }
-            Err(_) => false,
-        }
+        send_command(&self.commands, &self.pump, &self.stop, &self.failed, command)
     }
 
     fn size(&self) -> DesktopSize {
@@ -290,8 +346,13 @@ impl ConnectionHandler for Bridge {
         let reset_failed = if !session_started || self.stop.load(Ordering::Acquire) {
             false
         } else {
-            let (completion, reset) = mpsc::sync_channel(0);
-            self.send(Command::Reset(completion)) && reset.recv_timeout(Duration::from_secs(1)).is_err()
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            match queue_reset(&self.commands, &self.pump, &self.stop, deadline) {
+                Some(reset) => reset
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .is_err(),
+                None => true,
+            }
         };
         if reset_failed {
             tracing::error!("CEF clipboard reset did not complete before the next connection");
@@ -739,7 +800,7 @@ fn run(
         mut terminate,
     } = runtime;
     reactor.block_on(async move {
-        std::fs::write(artifacts.join("server.pem"), identity.leaf_pem())?;
+        write_file_atomic(&artifacts.join("server.pem"), identity.leaf_pem().as_bytes())?;
         // CredSSP binds the logon to the TLS session through the certificate's subject public key.
         let public_key = identity.public_key()?;
         let mut reconnect_random = [0u8; 16];
@@ -858,7 +919,7 @@ fn run(
                 let serving = async {
                     let mut source = crate::local::LocalSource::bind(&endpoint)
                         .with_context(|| format!("failed to listen on {endpoint}"))?;
-                    std::fs::write(artifacts.join("server.pipe"), &endpoint)?;
+                    write_file_atomic(&artifacts.join("server.pipe"), endpoint.as_bytes())?;
                     tracing::info!(%endpoint, "Browser RDP server ready");
                     server.serve(&mut source).await.map_err(anyhow::Error::from)
                 };
@@ -868,7 +929,7 @@ fn run(
                 let handle = server.handle().clone();
                 let ready = async {
                     let addr = handle.local_addr().await?.context("RDP listener has no address")?;
-                    std::fs::write(artifacts.join("server.addr"), addr.to_string())?;
+                    write_file_atomic(&artifacts.join("server.addr"), addr.to_string().as_bytes())?;
                     tracing::info!(%addr, "Browser RDP server ready");
                     Ok::<(), anyhow::Error>(())
                 };
@@ -918,5 +979,68 @@ mod tests {
             identity.leaf_pem().starts_with("-----BEGIN CERTIFICATE-----"),
             "leaf PEM should contain a PEM-encoded certificate"
         );
+    }
+
+    #[test]
+    fn send_command_treats_full_queue_as_non_fatal_and_disconnected_as_fatal() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pump = Pump::default();
+        let stop = AtomicBool::new(false);
+        let failed = AtomicBool::new(false);
+
+        assert!(send_command(&tx, &pump, &stop, &failed, Command::CancelTouches));
+        assert!(
+            !send_command(&tx, &pump, &stop, &failed, Command::CancelTouches),
+            "full queue should drop command and return false"
+        );
+        assert!(!stop.load(Ordering::Acquire), "full queue must not stop the server");
+        assert!(
+            !failed.load(Ordering::Acquire),
+            "full queue must not mark the bridge failed"
+        );
+
+        drop(rx);
+        assert!(
+            !send_command(&tx, &pump, &stop, &failed, Command::CancelTouches),
+            "disconnected queue should return false"
+        );
+        assert!(stop.load(Ordering::Acquire), "disconnected queue must stop the server");
+        assert!(
+            failed.load(Ordering::Acquire),
+            "disconnected queue must mark the bridge failed"
+        );
+    }
+
+    #[test]
+    fn queue_reset_retries_until_space_opens_and_succeeds() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let pump = Pump::default();
+        let stop = AtomicBool::new(false);
+        tx.try_send(Command::CancelTouches).expect("fill queue");
+
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = rx.recv().expect("drain filler");
+            let Command::Reset(done) = rx.recv().expect("receive reset") else {
+                panic!("expected reset command");
+            };
+            done.send(()).expect("ack reset");
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let reset = queue_reset(&tx, &pump, &stop, deadline).expect("reset queued");
+        reset.recv_timeout(Duration::from_secs(1)).expect("reset acknowledged");
+        drainer.join().expect("drainer thread");
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_replaces_target_without_leaving_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("server.addr");
+        write_file_atomic(&target, b"127.0.0.1:3389").expect("first write");
+        assert_eq!(std::fs::read_to_string(&target).expect("read first"), "127.0.0.1:3389");
+        write_file_atomic(&target, b"127.0.0.1:3390").expect("replace write");
+        assert_eq!(std::fs::read_to_string(&target).expect("read second"), "127.0.0.1:3390");
+        assert!(!dir.path().join("server.addr.tmp").exists());
     }
 }

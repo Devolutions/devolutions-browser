@@ -47,6 +47,10 @@ pub enum Kind {
 /// Only permissions that expose nothing of the host qualify: the browser denies the others without asking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Permission {
+    /// The client's camera, redirected over MS-RDPECAM.
+    Camera,
+    /// The client's microphone, redirected over MS-RDPSND input.
+    Microphone,
     /// The client's location, redirected over MS-RDPEL.
     Location,
     Notifications,
@@ -60,6 +64,8 @@ impl Permission {
     /// What a page granted this permission may do, completing "wants to …".
     pub fn label(self) -> &'static str {
         match self {
+            Self::Camera => "use your camera",
+            Self::Microphone => "use your microphone",
             Self::Location => "know your location",
             Self::Notifications => "show notifications",
             Self::AutomaticDownloads => "download multiple files",
