@@ -66,7 +66,7 @@ ironrdp-rdpewa = { git = "https://github.com/Devolutions/IronRDP", branch = "mas
 ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
 ironrdp-rdpsnd = { git = "https://github.com/Devolutions/IronRDP", branch = "master", optional = true }
-now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "41a3b27670404b03af8dfc960841290dccbbb01a", features = ["std"], optional = true }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "5708fd4a78ddb5372074e67ee916baa94d4ed720", features = ["std"], optional = true }
 tokio = { version = "1", features = ["rt", "sync", "time", "signal", "net", "macros"], optional = true } # public (JoinHandle)
 tokio-rustls = { version = "0.26", optional = true }
 openh264 = { version = "0.9", default-features = false, features = ["source"], optional = true }

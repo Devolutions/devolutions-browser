@@ -132,7 +132,7 @@ pub fn view_for(request: &NowBrowserPromptReqMsg, persistence: PermissionPersist
                 escape: Choice::Deny,
             },
             NowBrowserJsDialog::LeavePage => {
-                // NOW-BROWSER 1.1 carries RELOAD in flags; fall back to title prefix for 1.0 servers.
+                // Carry RELOAD in flags; fall back to title prefix when absent.
                 let reload =
                     request.flags.contains(NowBrowserPromptFlags::RELOAD) || request.title.starts_with("Reload");
                 View {
