@@ -83,10 +83,14 @@ fn well_known_folder(start_in: NowBrowserStartIn) -> Option<WellKnownFolder> {
     }
 }
 
-/// Holds client-owned open files backing active `NOW_BROWSER_TRANSFER_*` read streams.
+/// Holds client-owned picked local files backing active `NOW_BROWSER_TRANSFER_*` read streams.
+///
+/// Paths are stored lazily and only the currently active stream holds an open OS `File` handle, avoiding
+/// file-descriptor exhaustion when a folder selection contains hundreds of files.
 pub struct PickerTransferHost {
     next_stream_seq: u32,
-    streams: BTreeMap<u32, File>,
+    streams: BTreeMap<u32, PathBuf>,
+    active_file: Option<(u32, File)>,
 }
 
 impl Default for PickerTransferHost {
@@ -94,6 +98,7 @@ impl Default for PickerTransferHost {
         Self {
             next_stream_seq: 1,
             streams: BTreeMap::new(),
+            active_file: None,
         }
     }
 }
@@ -108,13 +113,15 @@ impl PickerTransferHost {
         CLIENT_ALLOCATED_ID | seq
     }
 
-    /// Opens every picked local file (or recursively walks a picked folder), registers read streams, and returns the
-    /// `TransferOpen`, optional `PickerFiles` overflow batches, and final `PickerRsp` messages to send to the server.
+    /// Inspects every picked local file (or recursively walks a picked folder), registers lazy read streams, and
+    /// returns the `TransferOpen`, optional `PickerFiles` overflow batches (each capped to `max_message_size`), and
+    /// final `PickerRsp` messages to send to the server.
     pub fn register_picked_paths(
         &mut self,
         picker_id: u32,
         paths: &[PathBuf],
         folder_mode: bool,
+        max_message_size: u32,
     ) -> (
         Vec<NowBrowserTransferOpenMsg>,
         Vec<NowBrowserPickerFilesMsg>,
@@ -136,10 +143,7 @@ impl PickerTransferHost {
         let mut opens = Vec::with_capacity(collected.len());
         let mut entries = Vec::with_capacity(collected.len());
         for (path, relative_path) in collected {
-            let Ok(file) = File::open(&path) else {
-                continue;
-            };
-            let Ok(meta) = file.metadata() else {
+            let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
             if !meta.is_file() {
@@ -153,11 +157,13 @@ impl PickerTransferHost {
                 .and_then(|d| u64::try_from(d.as_millis()).ok())
                 .unwrap_or(0);
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file").to_owned();
-            if !NowBrowserPickedFile::is_valid_relative_path(&relative_path) {
+            if !NowBrowserPickedFile::is_valid_name(&name)
+                || !NowBrowserPickedFile::is_valid_relative_path(&relative_path)
+            {
                 continue;
             }
             let stream_id = self.alloc_stream_id();
-            self.streams.insert(stream_id, file);
+            self.streams.insert(stream_id, path);
             opens.push(NowBrowserTransferOpenMsg::new(
                 stream_id,
                 NowBrowserTransferPurpose::PICKED_FILE,
@@ -178,24 +184,56 @@ impl PickerTransferHost {
             return (Vec::new(), Vec::new(), rsp);
         }
 
-        let mut batches = Vec::new();
-        while entries.len() > FILES_BATCH_SIZE {
-            let chunk: Vec<_> = entries.drain(..FILES_BATCH_SIZE).collect();
-            batches.push(NowBrowserPickerFilesMsg::new(picker_id, chunk));
+        // Pack entries into batches that respect both `FILES_BATCH_SIZE` and the negotiated `max_message_size`.
+        let budget = usize::try_from(max_message_size.saturating_sub(4096)).unwrap_or(64 * 1024).max(1024);
+        let mut all_groups: Vec<Vec<NowBrowserPickedFile>> = Vec::new();
+        let mut current_group: Vec<NowBrowserPickedFile> = Vec::new();
+        let mut current_bytes = 64usize;
+        for entry in entries {
+            let entry_bytes = 64usize
+                .saturating_add(entry.name.len())
+                .saturating_add(entry.relative_path.len())
+                .saturating_add(entry.drive_path.len());
+            if !current_group.is_empty()
+                && (current_group.len() >= FILES_BATCH_SIZE || current_bytes.saturating_add(entry_bytes) > budget)
+            {
+                all_groups.push(core::mem::take(&mut current_group));
+                current_bytes = 64;
+            }
+            current_bytes = current_bytes.saturating_add(entry_bytes);
+            current_group.push(entry);
         }
+        if !current_group.is_empty() {
+            all_groups.push(current_group);
+        }
+        let final_entries = all_groups.pop().unwrap_or_default();
+        let batches: Vec<NowBrowserPickerFilesMsg> = all_groups
+            .into_iter()
+            .map(|chunk| NowBrowserPickerFilesMsg::new(picker_id, chunk))
+            .collect();
         let rsp = NowBrowserPickerRspMsg::new(
             picker_id,
             NowBrowserDecision::Allow,
-            &NowBrowserPickerAnswer::Files(entries),
+            &NowBrowserPickerAnswer::Files(final_entries),
         )
         .expect("picker rsp encodes");
         (opens, batches, rsp)
     }
 
-    /// Serves a positioned read request from an open picked-file stream.
+    /// Serves a positioned read request from a registered picked-file stream, opening its handle lazily.
     pub fn handle_read_req(&mut self, req: &NowBrowserTransferReadReqMsg) -> NowBrowserTransferReadRspMsg {
-        let Some(file) = self.streams.get_mut(&req.stream_id) else {
+        let Some(path) = self.streams.get(&req.stream_id) else {
             return NowBrowserTransferReadRspMsg::from_error(req.request_id, NowProtoError::NotFound);
+        };
+        if self.active_file.as_ref().is_none_or(|(id, _)| *id != req.stream_id) {
+            self.active_file = None;
+            let Ok(file) = File::open(path) else {
+                return NowBrowserTransferReadRspMsg::from_error(req.request_id, NowProtoError::NotFound);
+            };
+            self.active_file = Some((req.stream_id, file));
+        }
+        let Some((_, file)) = self.active_file.as_mut() else {
+            return NowBrowserTransferReadRspMsg::from_error(req.request_id, NowProtoError::Aborted);
         };
         let to_read = usize::try_from(req.length.min(MAX_TRANSFER_CHUNK_SIZE)).unwrap_or(0);
         if file.seek(SeekFrom::Start(req.offset)).is_err() {
@@ -221,14 +259,18 @@ impl PickerTransferHost {
         NowBrowserTransferReadRspMsg::new(req.request_id, buf, eof)
     }
 
-    /// Closes and drops a transfer stream handle.
+    /// Closes and drops a transfer stream registration and its cached file handle if active.
     pub fn close_stream(&mut self, stream_id: u32) {
         self.streams.remove(&stream_id);
+        if self.active_file.as_ref().is_some_and(|(id, _)| *id == stream_id) {
+            self.active_file = None;
+        }
     }
 
-    /// Drops all open stream handles (e.g. when the channel closes).
+    /// Drops all stream registrations and any open file handle (e.g. when the channel closes).
     pub fn clear(&mut self) {
         self.streams.clear();
+        self.active_file = None;
     }
 }
 
@@ -273,7 +315,12 @@ mod tests {
         fs::write(&file_path, b"0123456789abcdef").expect("write");
 
         let mut host = PickerTransferHost::default();
-        let (opens, batches, rsp) = host.register_picked_paths(5, &[file_path], false);
+        let (opens, batches, rsp) = host.register_picked_paths(
+            5,
+            &[file_path],
+            false,
+            now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE,
+        );
         assert!(batches.is_empty());
         assert_eq!(opens.len(), 1);
         assert!(opens[0].stream_id >= CLIENT_ALLOCATED_ID);
@@ -304,7 +351,12 @@ mod tests {
         fs::write(folder.join("sub").join("b.txt"), b"beta").expect("write b");
 
         let mut host = PickerTransferHost::default();
-        let (opens, _batches, rsp) = host.register_picked_paths(9, &[folder], true);
+        let (opens, _batches, rsp) = host.register_picked_paths(
+            9,
+            &[folder],
+            true,
+            now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE,
+        );
         assert_eq!(opens.len(), 2);
         let NowBrowserPickerAnswer::Files(files) =
             rsp.answer(now_browser_pdu::NowBrowserPickerKind::FOLDER_OPEN).unwrap()

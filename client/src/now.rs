@@ -7,6 +7,7 @@
 //! questions of those kinds, which it answers; the others stay in the server's bottom bar. Status text, find in page,
 //! tabs' history and the downloads each come with their own capability.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ironrdp_client::rdp::{RdpInputEvent, RdpInputSender};
@@ -272,6 +273,7 @@ pub const MEDIA_CAPS: NowBrowserMediaCaps = NowBrowserMediaCaps::SESSION;
 #[derive(Clone)]
 pub struct Link {
     channel: Arc<Mutex<Option<u32>>>,
+    max_message_size: Arc<AtomicU32>,
     tab_caps: NowBrowserTabCaps,
     prompt_caps: NowBrowserPromptCaps,
     download_caps: NowBrowserDownloadCaps,
@@ -301,6 +303,7 @@ impl Link {
         let client_chrome = tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME);
         Self {
             channel: Arc::default(),
+            max_message_size: Arc::new(AtomicU32::new(now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE)),
             tab_caps,
             prompt_caps,
             download_caps,
@@ -351,6 +354,7 @@ impl Link {
     pub fn processor(&self, deliver: Deliver) -> Processor {
         Processor {
             channel: Arc::clone(&self.channel),
+            shared_max_message_size: Arc::clone(&self.max_message_size),
             tab_caps: self.tab_caps,
             prompt_caps: self.prompt_caps,
             download_caps: self.download_caps,
@@ -367,6 +371,11 @@ impl Link {
             asked: None,
             max_message_size: now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE,
         }
+    }
+
+    /// Negotiated maximum NOW-BROWSER message frame size in bytes.
+    pub fn max_message_size(&self) -> u32 {
+        self.max_message_size.load(Ordering::Relaxed)
     }
 
     /// Sends `command` to the server, or drops it when the channel is closed.
@@ -482,12 +491,12 @@ impl Link {
         );
     }
 
-    /// Commits IME or composed Unicode text directly into `tab_id`.
-    pub fn text_commit(&self, input: &RdpInputSender, tab_id: u32, text: &str) {
+    /// Commits IME or composed Unicode text directly into `(tab_id, document_id)`.
+    pub fn text_commit(&self, input: &RdpInputSender, tab_id: u32, document_id: u32, text: &str) {
         self.send_message(
             input,
             NowBrowserMessage::TextCommit(NowBrowserTextCommitMsg::new(
-                NowBrowserContext { tab_id, document_id: 0 },
+                NowBrowserContext { tab_id, document_id },
                 0,
                 text,
             )),
@@ -593,6 +602,7 @@ impl Link {
 /// The dynamic channel processor for NOW-BROWSER.
 pub struct Processor {
     channel: Arc<Mutex<Option<u32>>>,
+    shared_max_message_size: Arc<AtomicU32>,
     tab_caps: NowBrowserTabCaps,
     prompt_caps: NowBrowserPromptCaps,
     download_caps: NowBrowserDownloadCaps,
@@ -634,6 +644,8 @@ impl Processor {
                         .collect();
                 }
                 self.max_message_size = reply.max_message_size;
+                self.shared_max_message_size
+                    .store(reply.max_message_size, Ordering::Relaxed);
                 let granted = Granted::from_capset(&reply);
                 tracing::info!(
                     server = %reply.client_name,
@@ -798,6 +810,8 @@ impl Processor {
         self.asked = None;
         self.buffer.clear();
         self.max_message_size = now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE;
+        self.shared_max_message_size
+            .store(now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE, Ordering::Relaxed);
     }
 }
 
@@ -810,6 +824,8 @@ impl DvcProcessor for Processor {
         *self.channel.lock().expect("channel lock poisoned") = Some(channel_id);
         self.buffer.clear();
         self.max_message_size = now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE;
+        self.shared_max_message_size
+            .store(now_browser_pdu::DEFAULT_MAX_MESSAGE_SIZE, Ordering::Relaxed);
         let mut capset = NowBrowserCapsetMsg::new(concat!(
             "Devolutions Browser ",
             env!("DEVOLUTIONS_BROWSER_BUILD_VERSION")
@@ -1045,21 +1061,21 @@ fn encode(message: &NowBrowserMessage) -> anyhow::Result<DvcMessage> {
 
 /// Removes and decodes the first whole message of `buffer`, if it holds one.
 fn take_message(buffer: &mut Vec<u8>, max_message_size: u32) -> anyhow::Result<Option<NowBrowserMessage>> {
-    use now_core::Decode as _;
-
     let Some(size) = buffer.get(..4) else {
         return Ok(None);
     };
     let size = u32::from_le_bytes(size.try_into().expect("four bytes"));
+    let total = HEADER_SIZE.checked_add(usize::try_from(size)?).ok_or_else(|| {
+        anyhow::anyhow!("message of {size} bytes overflows frame size")
+    })?;
     anyhow::ensure!(
-        size <= max_message_size,
-        "message of {size} bytes exceeds negotiated limit {max_message_size}"
+        total <= usize::try_from(max_message_size)?,
+        "message frame of {total} bytes exceeds negotiated limit {max_message_size}"
     );
-    let total = HEADER_SIZE + usize::try_from(size)?;
     if buffer.len() < total {
         return Ok(None);
     }
-    let message = NowBrowserMessage::decode(&mut now_core::ReadCursor::new(&buffer[..total]));
+    let message = NowBrowserMessage::decode_with_max_size(&mut now_core::ReadCursor::new(&buffer[..total]), max_message_size);
     buffer.drain(..total);
     message.map(Some).map_err(|error| anyhow::anyhow!("{error}"))
 }

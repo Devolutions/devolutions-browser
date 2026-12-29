@@ -826,7 +826,11 @@ impl State {
             return window.overlays.omnibox.hide();
         }
         let query = window.chrome.address_text().to_owned();
-        if query.trim().is_empty() && window.bookmarks.items().is_empty() && window.history_store.items().is_empty() {
+        if query.trim().is_empty()
+            && window.bookmarks.items().is_empty()
+            && window.history_store.items().is_empty()
+            && !window.granted.omnibox
+        {
             window.omnibox_request = None;
             return window.overlays.omnibox.hide();
         }
@@ -1445,6 +1449,20 @@ impl State {
                 }
             }
             OverlayEvent::ClearAllSitePrefs => {
+                if window.granted.site_permissions
+                    && let Some(input) = &self.input
+                {
+                    for (origin, key, _) in window.site_prefs.permission_entries() {
+                        if let Some(code) = crate::storage::permission_from_key(&key) {
+                            self.link.site_permission_set(
+                                input,
+                                &origin,
+                                code,
+                                now_browser_pdu::NowBrowserSitePermissionSetting::ASK,
+                            );
+                        }
+                    }
+                }
                 window.site_prefs.clear();
                 window.tab_zoom.clear();
                 let note = if !window.profile.guest
@@ -2634,6 +2652,10 @@ pub fn build(
                         match update {
                             now::Update::Joined(granted) => {
                                 state.chrome_wait_gen = state.chrome_wait_gen.wrapping_add(1);
+                                window.chrome.forget_tabs();
+                                window.chrome.clear_favicon_images();
+                                window.status.clear();
+                                window.indicators.clear();
                                 window.granted = granted;
                                 window.last_sent_appearance = None;
                                 window.site_permissions_request = None;
@@ -3006,6 +3028,7 @@ pub fn build(
                                     && *req_id == result.request_id
                                     && window.chrome.shown()
                                     && window.chrome.takes_keys()
+                                    && !window.overlays.omnibox.has_selection()
                                 {
                                     let local = omnibox::suggest(
                                         query,
@@ -3109,8 +3132,13 @@ pub fn build(
                             now::Update::Resync => {
                                 window.chrome.forget_tabs();
                                 window.chrome.clear_favicon_images();
+                                window.status.clear();
                                 window.indicators.clear();
-                                window.page_context_menu.hide()?;
+                                if let Some(popup_id) = window.page_context_menu.dismiss()?
+                                    && let Some(input) = &state.input
+                                {
+                                    state.link.popup_cancel(input, popup_id);
+                                }
                                 window.crashed_tab.show(false)?;
                                 window.tab_zoom.clear();
                             }
@@ -3198,10 +3226,13 @@ pub fn build(
                         };
                         match paths {
                             Some(paths) => {
-                                let (opens, batches, rsp) =
-                                    window
-                                        .picker_host
-                                        .register_picked_paths(picker_id, &paths, folder_mode);
+                                let max_message_size = state.link.max_message_size();
+                                let (opens, batches, rsp) = window.picker_host.register_picked_paths(
+                                    picker_id,
+                                    &paths,
+                                    folder_mode,
+                                    max_message_size,
+                                );
                                 for open_msg in opens {
                                     state.link.transfer_open(input, open_msg);
                                 }
@@ -3255,12 +3286,24 @@ pub fn build(
                         state.input = None;
                         state.desktop = (0, 0);
                         state.last_desktop_request = None;
-                        #[cfg(windows)]
-                        with_chrome(|window| {
+                        with_chrome(|window| -> rustolonia::Result<()> {
+                            #[cfg(windows)]
                             if let Some(host) = &window.clipboard_host {
                                 host.detach();
                             }
-                        });
+                            window.prompts.clear();
+                            window.picker_host.clear();
+                            window.active_picker = None;
+                            window.page_context_menu.hide()?;
+                            window.external_handoff.clear()?;
+                            window.notification_toast.clear()?;
+                            window.crashed_tab.show(false)?;
+                            window.overlays.tooltip.hide()?;
+                            window.site_permissions_request = None;
+                            window.omnibox_request = None;
+                            Ok(())
+                        })
+                        .transpose()?;
                         status.set_text(&reason)?;
                         reconnect.set_visible(true)?;
                         banner.set_visible(true)?;
@@ -3517,7 +3560,11 @@ pub fn build(
                             && let Some(tab) = window.chrome.active_tab()
                             && let Some(input) = &state.input
                         {
-                            state.link.text_commit(input, tab, text);
+                            let filtered: String = text.chars().filter(|ch| !ch.is_control()).collect();
+                            if !filtered.is_empty() {
+                                let doc_id = window.chrome.active_document_id();
+                                state.link.text_commit(input, tab, doc_id, &filtered);
+                            }
                             rustolonia::Result::Ok(true)
                         } else {
                             rustolonia::Result::Ok(false)
@@ -3719,13 +3766,15 @@ pub fn build(
         })?;
     }
     scope.mount(window.clone())?;
-    with_chrome(|wc| {
-        wc.window = Some(window.clone());
+    {
         let state = state.lock().expect("window state lock poisoned");
-        if let Err(error) = state.apply_theme(&surface, wc) {
-            tracing::warn!(%error, "Failed to apply initial theme");
-        }
-    });
+        with_chrome(|wc| {
+            wc.window = Some(window.clone());
+            if let Err(error) = state.apply_theme(&surface, wc) {
+                tracing::warn!(%error, "Failed to apply initial theme");
+            }
+        });
+    }
     // WebAuthn prompts are shown over the window; the session starts once the window is laid out, after this.
     let handle = scope.platform_handle(&window)?;
     state.lock().expect("window state lock poisoned").window_handle = handle;

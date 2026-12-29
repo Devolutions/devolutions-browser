@@ -819,10 +819,15 @@ fn open_downloaded_file(file_name: &str) {
         return;
     }
     #[cfg(windows)]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(&path)
-        .spawn();
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{PCWSTR, w};
+
+        let wide: Vec<u16> = path.as_os_str().to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated for the duration of `ShellExecuteW`, bypassing `cmd.exe` shell parsing.
+        let _ = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
+    }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(&path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]

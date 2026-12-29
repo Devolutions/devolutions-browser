@@ -10,7 +10,7 @@
 //! server's chrome. A client may also take the status text, find in page and tabs' history, each with its own
 //! capability, and the downloads, which the bottom bar then leaves out.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,7 +59,10 @@ use crate::pump::Pump;
 /// The NOW header: size, class, type and flags.
 const HEADER_SIZE: usize = 8;
 /// The most messages to the client awaiting their transport write.
+/// Maximum number of pending DVC writes in flight before backpressure kicks in.
 const QUEUED_WRITES: usize = 32;
+/// Maximum number of reliable control messages buffered while all `QUEUED_WRITES` permits are in flight.
+const MAX_OUTBOUND_QUEUE: usize = 256;
 /// Maximum image cache budget the server advertises (4 MiB).
 const SERVER_MAX_IMAGE_CACHE_SIZE: u32 = 4 * 1024 * 1024;
 /// Default heartbeat interval hint advertised by the server (seconds).
@@ -249,6 +252,29 @@ struct Open {
     next_handoff: u32,
     /// Bytes of a message the client has not finished sending.
     buffer: Vec<u8>,
+    /// Reliable outbound control messages waiting for a free `QUEUED_WRITES` permit.
+    outbound: VecDeque<NowBrowserMessage>,
+    /// Set when the client sent `NOW_CHANNEL_CLOSE_MSG` so `process()` drops `open` and zeroes `current`.
+    closed: bool,
+}
+
+impl Shared {
+    fn clear_inbound(&mut self) {
+        self.tab_commands.clear();
+        self.history_requests.clear();
+        self.download_actions.clear();
+        self.env_changes.clear();
+        self.text_inputs.clear();
+        self.open_urls.clear();
+        self.site_permissions_requests.clear();
+        self.site_permission_sets.clear();
+        self.omnibox_queries.clear();
+        self.picker_files.clear();
+        self.picker_rsps.clear();
+        self.transfer_read_rsps.clear();
+        self.notification_events.clear();
+        self.media_actions.clear();
+    }
 }
 
 struct Sent {
@@ -354,7 +380,7 @@ impl PromptChannel {
         };
         open.sent.remove(&request_id);
         let cancel = NowBrowserPromptCancelMsg { request_id, reason };
-        if let Err(error) = self.send(sender, open, NowBrowserMessage::PromptCancel(cancel)) {
+        if let Err(error) = self.send_or_queue(sender, open, NowBrowserMessage::PromptCancel(cancel)) {
             tracing::debug!(%error, "Prompt cancellation could not be sent to the client");
         }
     }
@@ -534,7 +560,7 @@ impl PromptChannel {
             in_use,
             origin.clone(),
         );
-        if let Ok(true) = self.send(sender, open, NowBrowserMessage::TabIndicators(msg)) {
+        if let Ok(true) = self.send_or_queue(sender, open, NowBrowserMessage::TabIndicators(msg)) {
             if in_use.is_empty() {
                 open.indicators.remove(&tab);
             } else {
@@ -567,7 +593,7 @@ impl PromptChannel {
             .collect();
         for (popup_id, cef_id) in stale {
             open.popups.remove(&popup_id);
-            let _ = self.send(
+            let _ = self.send_or_queue(
                 sender,
                 open,
                 NowBrowserMessage::PopupHide(NowBrowserPopupHideMsg { popup_id }),
@@ -616,7 +642,7 @@ impl PromptChannel {
             NowBrowserRect::new(request.x, request.y, 0, 0),
             items,
         );
-        match self.send(sender, open, NowBrowserMessage::PopupShow(show)) {
+        match self.send_or_queue(sender, open, NowBrowserMessage::PopupShow(show)) {
             Ok(true) => {
                 open.popups.insert(
                     popup_id,
@@ -656,7 +682,7 @@ impl PromptChannel {
             .collect();
         for popup_id in popup_ids {
             if let Some(menu) = open.popups.remove(&popup_id) {
-                let _ = self.send(
+                let _ = self.send_or_queue(
                     sender,
                     open,
                     NowBrowserMessage::PopupHide(NowBrowserPopupHideMsg { popup_id }),
@@ -734,7 +760,7 @@ impl PromptChannel {
             };
             if let Some(evicted) = open.tab_images.remove(&evict_tab) {
                 open.image_cache_bytes = open.image_cache_bytes.saturating_sub(evicted.png.len());
-                let _ = self.send(
+                let _ = self.send_or_queue(
                     sender,
                     open,
                     NowBrowserMessage::ImageDelete(NowBrowserImageDeleteMsg {
@@ -744,7 +770,7 @@ impl PromptChannel {
             }
         }
         let put = NowBrowserImagePutMsg::new(image_id, width, height, 100, png.clone());
-        match self.send(sender, open, NowBrowserMessage::ImagePut(put)) {
+        match self.send_or_queue(sender, open, NowBrowserMessage::ImagePut(put)) {
             Ok(true) => {
                 open.image_cache_bytes = open.image_cache_bytes.saturating_add(png.len());
                 open.tab_images.insert(
@@ -780,7 +806,7 @@ impl PromptChannel {
         };
         if let Some(removed) = open.tab_images.remove(&tab) {
             open.image_cache_bytes = open.image_cache_bytes.saturating_sub(removed.png.len());
-            let _ = self.send(
+            let _ = self.send_or_queue(
                 sender,
                 open,
                 NowBrowserMessage::ImageDelete(NowBrowserImageDeleteMsg {
@@ -836,7 +862,7 @@ impl PromptChannel {
         )
         .with_user_gesture(true);
         matches!(
-            self.send(sender, open, NowBrowserMessage::OpenExternalReq(req)),
+            self.send_or_queue(sender, open, NowBrowserMessage::OpenExternalReq(req)),
             Ok(true)
         )
     }
@@ -868,45 +894,81 @@ impl PromptChannel {
 
     /// Sends a `NOW_BROWSER_SITE_PERMISSIONS_RSP_MSG` reply (or unsolicited update when `request_id == 0`).
     pub(crate) fn answer_site_permissions(&self, response: NowBrowserSitePermissionsRspMsg) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
-            return;
-        };
-        if !open.caps.contains(NowBrowserPromptCaps::SITE_PERMISSIONS) {
-            return;
-        }
-        if let Err(error) = self.send(sender, open, NowBrowserMessage::SitePermissionsRsp(response)) {
-            tracing::debug!(%error, "Site permissions response could not be sent to the client");
-        }
-    }
-
-    /// Sends periodic `NOW_CHANNEL_HEARTBEAT_MSG` pings according to the negotiated `heartbeatInterval`.
-    pub(crate) fn tick_heartbeat(&self) {
         let mut shared = self.lock();
         let Shared { sender, open, .. } = &mut *shared;
         let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
-        if open.heartbeat_interval_secs == 0 {
+        if !open.caps.contains(NowBrowserPromptCaps::SITE_PERMISSIONS) {
             return;
         }
-        let interval = Duration::from_secs(u64::from(open.heartbeat_interval_secs));
-        if open.last_heartbeat_sent.elapsed() < interval {
+        if let Err(error) = self.send_or_queue(sender, open, NowBrowserMessage::SitePermissionsRsp(response)) {
+            tracing::debug!(%error, "Site permissions response could not be sent to the client");
+        }
+    }
+
+    /// Sends periodic `NOW_CHANNEL_HEARTBEAT_MSG` pings according to the negotiated `heartbeatInterval`,
+    /// closing the channel if `3 * interval` elapses with no inbound traffic from the client.
+    pub(crate) fn tick_heartbeat(&self) {
+        let mut shared = self.lock();
+        let timed_out = {
+            let Shared { sender, open, .. } = &mut *shared;
+            let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+                return;
+            };
+            if open.heartbeat_interval_secs == 0 {
+                return;
+            }
+            let interval = Duration::from_secs(u64::from(open.heartbeat_interval_secs));
+            if open.last_rx.elapsed() >= interval.saturating_mul(3) {
+                tracing::warn!(
+                    idle_secs = open.last_rx.elapsed().as_secs(),
+                    "NOW-BROWSER client missed heartbeats; closing browser channel"
+                );
+                if let Ok(close) = NowChannelCloseMsg::from_error(NowProtoError::Aborted) {
+                    let _ = self.send_or_queue(sender, open, NowBrowserMessage::Close(close));
+                }
+                true
+            } else {
+                if open.last_heartbeat_sent.elapsed() >= interval
+                    && let Ok(true) = self.send_or_queue(
+                        sender,
+                        open,
+                        NowBrowserMessage::Heartbeat(NowChannelHeartbeatMsg::default()),
+                    )
+                {
+                    open.last_heartbeat_sent = Instant::now();
+                }
+                false
+            }
+        };
+        if timed_out && let Some(open) = shared.open.take() {
+            self.current.store(0, Ordering::Release);
+            shared.clear_inbound();
+            let Shared {
+                outcomes,
+                context_menu_answers,
+                ..
+            } = &mut *shared;
+            return_all(outcomes, context_menu_answers, open);
+            drop(shared);
+            self.pump.wake();
+        }
+    }
+
+    /// Returns the active channel generation, or `0` when no browser channel is open.
+    pub(crate) fn generation(&self) -> u64 {
+        self.current.load(Ordering::Acquire)
+    }
+
+    /// Flushes any queued reliable outbound control messages whose permits have become available.
+    pub(crate) fn flush_outbound(&self) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
-        }
-        if open.last_rx.elapsed() >= interval.saturating_mul(3) {
-            tracing::warn!(
-                idle_secs = open.last_rx.elapsed().as_secs(),
-                "NOW-BROWSER client has not responded to heartbeats"
-            );
-        }
-        if let Ok(true) = self.send(
-            sender,
-            open,
-            NowBrowserMessage::Heartbeat(NowChannelHeartbeatMsg::default()),
-        ) {
-            open.last_heartbeat_sent = Instant::now();
-        }
+        };
+        let _ = self.drain_outbound(sender, open);
     }
 
     /// Omnibox queries received from the client.
@@ -935,20 +997,22 @@ impl PromptChannel {
 
     /// Sends a `NOW_BROWSER_PICKER_REQ_MSG` to the client.
     pub(crate) fn send_picker_req(&self, req: NowBrowserPickerReqMsg) -> bool {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return false;
         };
-        matches!(self.send(sender, open, NowBrowserMessage::PickerReq(req)), Ok(true))
+        matches!(self.send_or_queue(sender, open, NowBrowserMessage::PickerReq(req)), Ok(true))
     }
 
     /// Sends a `NOW_BROWSER_PICKER_CANCEL_MSG` to withdraw an active picker.
     pub(crate) fn send_picker_cancel(&self, picker_id: u32, reason: NowBrowserCancelReason) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
-        let _ = self.send(
+        let _ = self.send_or_queue(
             sender,
             open,
             NowBrowserMessage::PickerCancel(NowBrowserPickerCancelMsg { picker_id, reason }),
@@ -957,26 +1021,28 @@ impl PromptChannel {
 
     /// Sends a positioned chunk read request on a client-opened Transfer stream.
     pub(crate) fn send_transfer_read_req(&self, req: NowBrowserTransferReadReqMsg) -> bool {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return false;
         };
         if !open.transfer_caps.contains(NowBrowserTransferCaps::READ) {
             return false;
         }
         matches!(
-            self.send(sender, open, NowBrowserMessage::TransferReadReq(req)),
+            self.send_or_queue(sender, open, NowBrowserMessage::TransferReadReq(req)),
             Ok(true)
         )
     }
 
     /// Closes a Transfer stream on the client.
     pub(crate) fn send_transfer_close(&self, msg: NowBrowserTransferCloseMsg) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
-        let _ = self.send(sender, open, NowBrowserMessage::TransferClose(msg));
+        let _ = self.send_or_queue(sender, open, NowBrowserMessage::TransferClose(msg));
     }
 
     pub(crate) fn take_picker_files(&self) -> Vec<NowBrowserPickerFilesMsg> {
@@ -1084,14 +1150,15 @@ impl PromptChannel {
     }
 
     fn send_tab(&self, capability: NowBrowserTabCaps, message: NowBrowserMessage) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
         if !open.tab_caps.contains(capability) {
             return;
         }
-        if let Err(error) = self.send(sender, open, message) {
+        if let Err(error) = self.send_or_queue(sender, open, message) {
             tracing::debug!(%error, "Tab message could not be sent to the client");
         }
     }
@@ -1107,6 +1174,39 @@ impl PromptChannel {
         if open.tab_caps.is_empty() {
             return;
         }
+        if let Err(error) = self.drain_outbound(sender, open) {
+            tracing::warn!(%error, "Queued control messages could not be flushed");
+            return;
+        }
+        if open.resync {
+            if !matches!(self.send_or_queue(sender, open, NowBrowserMessage::Resync(NowBrowserResyncMsg)), Ok(true)) {
+                return;
+            }
+            open.resync = false;
+            open.tabs.clear();
+            // Per spec, both sides treat the image cache as empty from the server's RESYNC on; resend cached images
+            // through the reliable outbound queue so none are dropped during permit bursts.
+            let puts: Vec<NowBrowserMessage> = open
+                .tab_images
+                .values()
+                .map(|image| {
+                    NowBrowserMessage::ImagePut(NowBrowserImagePutMsg::new(
+                        image.image_id,
+                        image.width,
+                        image.height,
+                        100,
+                        image.png.clone(),
+                    ))
+                })
+                .collect();
+            for put in puts {
+                let _ = self.send_or_queue(sender, open, put);
+            }
+        }
+        if !open.outbound.is_empty() {
+            // Let queued RESYNC / ImagePut messages go out before TabState references them.
+            return;
+        }
         let send = |open: &Open, message: NowBrowserMessage| match self.send(sender, open, message) {
             Ok(sent) => sent,
             Err(error) => {
@@ -1114,20 +1214,6 @@ impl PromptChannel {
                 false
             }
         };
-        if open.resync {
-            if !send(open, NowBrowserMessage::Resync(NowBrowserResyncMsg)) {
-                return;
-            }
-            open.resync = false;
-            open.tabs.clear();
-            // Per spec, both sides treat the image cache as empty from the server's RESYNC on; resend cached images.
-            for image in open.tab_images.values() {
-                let put = NowBrowserImagePutMsg::new(image.image_id, image.width, image.height, 100, image.png.clone());
-                if !send(open, NowBrowserMessage::ImagePut(put)) {
-                    return;
-                }
-            }
-        }
         let closed: Vec<u32> = open
             .tabs
             .keys()
@@ -1160,6 +1246,7 @@ impl PromptChannel {
     /// Gives every prompt back to the browser, as the client is gone.
     pub(crate) fn disconnected(&self) {
         let mut shared = self.lock();
+        shared.clear_inbound();
         if let Some(open) = shared.open.take() {
             self.current.store(0, Ordering::Release);
             let Shared {
@@ -1171,6 +1258,41 @@ impl PromptChannel {
             drop(shared);
             self.pump.wake();
         }
+    }
+
+    /// Drains previously buffered reliable control messages while permits are available.
+    fn drain_outbound(&self, sender: &UnboundedSender<ServerEvent>, open: &mut Open) -> anyhow::Result<bool> {
+        while let Some(front) = open.outbound.front() {
+            match self.send(sender, open, front.clone())? {
+                true => {
+                    open.outbound.pop_front();
+                }
+                false => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Sends `message` immediately when permits are free, or buffers it in `open.outbound` so critical control
+    /// traffic (cancels, picker reads/closes, fullscreen exit, resync images) is not dropped under burst load.
+    fn send_or_queue(
+        &self,
+        sender: &UnboundedSender<ServerEvent>,
+        open: &mut Open,
+        message: NowBrowserMessage,
+    ) -> anyhow::Result<bool> {
+        if self.drain_outbound(sender, open)? && self.send(sender, open, message.clone())? {
+            return Ok(true);
+        }
+        if open.outbound.len() >= MAX_OUTBOUND_QUEUE {
+            tracing::warn!(
+                queued = open.outbound.len(),
+                "NOW-BROWSER outbound control queue full; dropping message"
+            );
+            return Ok(false);
+        }
+        open.outbound.push_back(message);
+        Ok(true)
     }
 
     /// Queues `message` for the client; `false` when too many writes are pending.
@@ -1626,9 +1748,13 @@ impl Processor {
                 open.resync = true;
                 Vec::new()
             }
-            NowBrowserMessage::Heartbeat(heartbeat) => vec![NowBrowserMessage::Heartbeat(heartbeat)],
+            NowBrowserMessage::Heartbeat(_) => {
+                // `open.last_rx` was already updated for this message; do not echo back or both peers ping-pong.
+                Vec::new()
+            }
             NowBrowserMessage::Close(_) => {
                 clear_open_capabilities(open, outcomes, context_menu_answers);
+                open.closed = true;
                 Vec::new()
             }
             other => {
@@ -1668,6 +1794,7 @@ impl DvcProcessor for Processor {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         let mut shared = self.channel.lock();
+        shared.clear_inbound();
         if let Some(previous) = shared.open.take() {
             let Shared {
                 outcomes,
@@ -1711,6 +1838,8 @@ impl DvcProcessor for Processor {
             next_image: 0,
             next_handoff: 0,
             buffer: Vec::new(),
+            outbound: VecDeque::new(),
+            closed: false,
         });
         self.channel.current.store(self.generation, Ordering::Release);
         tracing::debug!(channel_id, "Browser channel opened");
@@ -1812,7 +1941,7 @@ impl DvcProcessor for Processor {
                 }
             }
             // The browser applies answers and commands, and switches chrome, at its next turn.
-            (
+            let changed = (
                 outcomes.len(),
                 tab_commands.len()
                     + history_requests.len()
@@ -1832,7 +1961,14 @@ impl DvcProcessor for Processor {
                 open.tab_caps,
                 open.resync,
                 open.removed.len(),
-            ) != before
+            ) != before;
+            let closed = open.closed;
+            if closed {
+                shared.open.take();
+                self.channel.current.store(0, Ordering::Release);
+                shared.clear_inbound();
+            }
+            changed || closed
         };
         if answered {
             self.channel.pump.wake();
@@ -1854,6 +1990,7 @@ impl DvcProcessor for Processor {
             .as_ref()
             .is_some_and(|open| open.generation == self.generation)
         {
+            shared.clear_inbound();
             let open = shared.open.take().expect("checked");
             self.channel.current.store(0, Ordering::Release);
             let Shared {
@@ -1883,8 +2020,6 @@ fn is_http_or_https_url(url: &str) -> bool {
 
 /// Removes and decodes the first whole message of `buffer`, if it holds one.
 fn take_message(buffer: &mut Vec<u8>, max_message_size: u32) -> anyhow::Result<Option<NowBrowserMessage>> {
-    use now_core::Decode as _;
-
     let Some(size) = buffer.get(..4) else {
         return Ok(None);
     };
@@ -1898,7 +2033,8 @@ fn take_message(buffer: &mut Vec<u8>, max_message_size: u32) -> anyhow::Result<O
     if buffer.len() < total {
         return Ok(None);
     }
-    let message = NowBrowserMessage::decode(&mut now_core::ReadCursor::new(&buffer[..total]));
+    let message =
+        NowBrowserMessage::decode_with_max_size(&mut now_core::ReadCursor::new(&buffer[..total]), max_message_size);
     buffer.drain(..total);
     message.map(Some).map_err(|error| anyhow::anyhow!("{error}"))
 }
@@ -3000,5 +3136,22 @@ mod tests {
         .with_final(true);
         channel.answer_omnibox(result.clone());
         assert_eq!(written(&mut events), [NowBrowserMessage::OmniboxResult(result)]);
+    }
+
+    #[test]
+    fn server_does_not_echo_client_heartbeat_and_clears_state_on_close() {
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &full_capset()).expect("capset");
+        let _ = written(&mut events);
+        assert_ne!(channel.generation(), 0);
+
+        let hb = encoded(NowBrowserMessage::Heartbeat(NowChannelHeartbeatMsg::default()));
+        let replies = processor.process(7, &hb).expect("heartbeat");
+        assert!(replies.is_empty(), "server must not echo client heartbeat back");
+
+        let close = encoded(NowBrowserMessage::Close(NowChannelCloseMsg::default()));
+        let replies = processor.process(7, &close).expect("close");
+        assert!(replies.is_empty());
+        assert_eq!(channel.generation(), 0);
     }
 }

@@ -620,6 +620,8 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
             pending: Vec::new(),
         },
         uploads: uploads.clone(),
+        upload_limits,
+        picker_staging_dir: profile.path().join("dvc-picker"),
         saves,
         printing: Printing {
             printers,
@@ -749,6 +751,8 @@ struct Channels<'a> {
     webauthn: WebAuthnInput,
     prompts: Prompts,
     uploads: Uploads,
+    upload_limits: crate::upload::Limits,
+    picker_staging_dir: PathBuf,
     saves: native::SaveDownloads,
     printing: Printing,
 }
@@ -1120,6 +1124,8 @@ fn run_browser(
         webauthn,
         mut prompts,
         uploads,
+        upload_limits,
+        picker_staging_dir,
         saves,
         mut printing,
     } = channels;
@@ -1132,8 +1138,8 @@ fn run_browser(
         answered: false,
         job: None,
         progress: None,
-        dvc_picker: crate::dvc_picker::DvcPickerManager::default(),
-        upload_limits: crate::upload::Limits::default(),
+        dvc_picker: crate::dvc_picker::DvcPickerManager::new(picker_staging_dir),
+        upload_limits,
     };
     let mut popup_positions = BTreeMap::new();
     // How far each loading tab got, in thousandths.
@@ -1143,6 +1149,8 @@ fn run_browser(
     let mut tab_documents: BTreeMap<i32, u32> = BTreeMap::from([(model.active_id(), next_document)]);
     let mut crashed_tabs: BTreeSet<i32> = BTreeSet::new();
     let mut tab_indicators: BTreeMap<i32, (now_browser_pdu::NowBrowserIndicators, String)> = BTreeMap::new();
+    let mut tab_favicons: BTreeMap<i32, (u16, u16, Vec<u8>)> = BTreeMap::new();
+    let mut last_channel_gen: u64 = 0;
     let mut dirty = true;
     let start = Instant::now();
     // IRONRDP_BROWSER_CHROME_STATS logs what composition did every few seconds, to check that an idle desktop sends
@@ -1205,6 +1213,12 @@ fn run_browser(
                 rdp::Command::Reset(completion) => {
                     model.close_context_menu();
                     engine.dismiss_all_context_menus();
+                    if let Some((cef_id, closes)) = choosers.dvc_picker.reset_session() {
+                        for close in closes {
+                            prompts.channel.send_transfer_close(close);
+                        }
+                        engine.finish_file_chooser(cef_id, None);
+                    }
                     input.release_content(engine);
                     input.clear_position();
                     input.forget_keys();
@@ -1300,30 +1314,9 @@ fn run_browser(
                 }
                 native::Event::Url(tab, url) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
-                        let url_changed = model
-                            .tabs()
-                            .iter()
-                            .find(|entry| entry.id == tab)
-                            .is_some_and(|entry| entry.url != url);
-                        if url_changed {
-                            next_document = next_document.wrapping_add(1) % now_browser_pdu::CLIENT_ALLOCATED_ID;
-                            if next_document == 0 {
-                                next_document = 1;
-                            }
-                            tab_documents.insert(tab, next_document);
-                            if tab_indicators.remove(&tab).is_some()
-                                && let Ok(tab_u32) = u32::try_from(tab)
-                            {
-                                prompts.channel.publish_indicators(
-                                    tab_u32,
-                                    next_document,
-                                    now_browser_pdu::NowBrowserIndicators::empty(),
-                                    now_browser_pdu::NowBrowserOrigin::default(),
-                                );
-                            }
-                            if (url.is_empty() || url == BLANK_PAGE)
-                                && let Ok(tab_u32) = u32::try_from(tab)
-                            {
+                        if url.is_empty() || url == BLANK_PAGE {
+                            tab_favicons.remove(&tab);
+                            if let Ok(tab_u32) = u32::try_from(tab) {
                                 prompts.channel.delete_tab_favicon(tab_u32);
                             }
                         }
@@ -1331,6 +1324,34 @@ fn run_browser(
                         model.update_tab(tab, None, Some(&url), None, None)?;
                         engine.refresh_security(tab);
                         dirty = true;
+                    }
+                }
+                native::Event::DocumentCommit(tab) => {
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        next_document = next_document.wrapping_add(1) % now_browser_pdu::CLIENT_ALLOCATED_ID;
+                        if next_document == 0 {
+                            next_document = 1;
+                        }
+                        tab_documents.insert(tab, next_document);
+                        if tab_indicators.remove(&tab).is_some()
+                            && let Ok(tab_u32) = u32::try_from(tab)
+                        {
+                            prompts.channel.publish_indicators(
+                                tab_u32,
+                                next_document,
+                                now_browser_pdu::NowBrowserIndicators::empty(),
+                                now_browser_pdu::NowBrowserOrigin::default(),
+                            );
+                        }
+                        if let Some((picker_id, cef_id, closes)) = choosers.dvc_picker.cancel_tab(tab) {
+                            prompts
+                                .channel
+                                .send_picker_cancel(picker_id, now_browser_pdu::NowBrowserCancelReason::NAVIGATION);
+                            for close in closes {
+                                prompts.channel.send_transfer_close(close);
+                            }
+                            engine.finish_file_chooser(cef_id, None);
+                        }
                     }
                 }
                 native::Event::Title(tab, title) => {
@@ -1383,6 +1404,7 @@ fn run_browser(
                     tab_documents.remove(&tab);
                     crashed_tabs.remove(&tab);
                     tab_indicators.remove(&tab);
+                    tab_favicons.remove(&tab);
                     let closed: Vec<u64> = prompts
                         .pending
                         .iter()
@@ -1530,10 +1552,11 @@ fn run_browser(
                     height,
                     png,
                 } => {
-                    if model.tabs().iter().any(|entry| entry.id == tab)
-                        && let Ok(tab_u32) = u32::try_from(tab)
-                    {
-                        prompts.channel.put_tab_favicon(tab_u32, width, height, png);
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        tab_favicons.insert(tab, (width, height, png.clone()));
+                        if let Ok(tab_u32) = u32::try_from(tab) {
+                            prompts.channel.put_tab_favicon(tab_u32, width, height, png);
+                        }
                     }
                 }
                 native::Event::ExternalProtocol { tab, url } => {
@@ -1766,7 +1789,36 @@ fn run_browser(
                 }
             }
         }
+        let channel_gen = prompts.channel.generation();
+        if channel_gen != last_channel_gen {
+            last_channel_gen = channel_gen;
+            if channel_gen != 0 {
+                // Replay cached favicons into newly joined / reconnected clients so startup and existing tabs keep
+                // their real PNG icons without waiting for a reload.
+                for (&tab_id, (width, height, png)) in &tab_favicons {
+                    if let Ok(tab_u32) = u32::try_from(tab_id) {
+                        prompts.channel.put_tab_favicon(tab_u32, *width, *height, png.clone());
+                    }
+                }
+            }
+        }
+        prompts.channel.flush_outbound();
         prompts.channel.tick_heartbeat();
+        // Drain client notification/media feedback queues so they never accumulate unboundedly.
+        for event in prompts.channel.take_notification_events() {
+            tracing::debug!(
+                id = %event.notification_id,
+                kind = event.event.0,
+                "Received web notification event"
+            );
+        }
+        for action in prompts.channel.take_media_actions() {
+            tracing::debug!(
+                tab = action.tab_id,
+                action = action.action.0,
+                "Received media session action"
+            );
+        }
         for query in prompts.channel.take_omnibox_queries() {
             let needle = query.text.trim().to_ascii_lowercase();
             let mut suggestions = Vec::new();
@@ -1833,7 +1885,7 @@ fn run_browser(
             }
         }
         if choosers.dvc_picker.is_busy()
-            && !prompts.channel.supports_file_picker(false)
+            && !prompts.channel.supports_file_picker(choosers.dvc_picker.active_is_folder())
             && let Some((cef_id, closes)) = choosers.dvc_picker.cancel_all()
         {
             for close in closes {

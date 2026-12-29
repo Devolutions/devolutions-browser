@@ -498,6 +498,10 @@ impl OmniboxPopup {
         &self.root
     }
 
+    pub fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
     /// Shows `suggestions` below `top` DIPs, resetting keyboard highlight.
     pub fn show(&mut self, suggestions: &[Suggestion], top: f64) -> rustolonia::Result<()> {
         let p = palette(self.theme.get());
@@ -1203,6 +1207,21 @@ struct SitePrefSlot {
     action: Rc<RefCell<Option<SitePrefAction>>>,
 }
 
+struct HydrateGuard(Rc<Cell<bool>>);
+
+impl HydrateGuard {
+    fn enter(flag: &Rc<Cell<bool>>) -> Self {
+        flag.set(true);
+        Self(Rc::clone(flag))
+    }
+}
+
+impl Drop for HydrateGuard {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 impl SettingsPanel {
     pub fn new(scope: &AppScope, events: Rc<dyn Fn(OverlayEvent)>) -> rustolonia::Result<Self> {
         let hydrating = Rc::new(Cell::new(false));
@@ -1625,7 +1644,7 @@ impl SettingsPanel {
     }
 
     pub fn open(&self, settings: &Settings, scope: SettingsScope, top: f64, note: &str) -> rustolonia::Result<()> {
-        self.hydrating.set(true);
+        let _guard = HydrateGuard::enter(&self.hydrating);
         self.root.set_margin(Thickness::new(0.0, top, 0.0, 0.0))?;
         let show_local = scope == SettingsScope::LocalServer;
         for group in &self.local_server_groups {
@@ -1652,7 +1671,6 @@ impl SettingsPanel {
         } else {
             note
         })?;
-        self.hydrating.set(false);
         self.root.set_visible(true)
     }
 
@@ -1945,6 +1963,7 @@ pub struct UrlListPanel {
     folder_bar: StackPanel,
     folder_chips: Vec<(Button, Rc<RefCell<String>>)>,
     active_folder: Rc<RefCell<String>>,
+    hydrating: Rc<Cell<bool>>,
     rows: Vec<ListRow>,
     empty: TextBlock,
 }
@@ -1959,6 +1978,7 @@ impl UrlListPanel {
         events: Rc<dyn Fn(OverlayEvent)>,
     ) -> rustolonia::Result<Self> {
         let active_folder: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let hydrating = Rc::new(Cell::new(false));
 
         let search = TextBox::new()?;
         search.set_width(500.0)?;
@@ -1971,7 +1991,11 @@ impl UrlListPanel {
             let events = Rc::clone(&events);
             let field = search.clone();
             let active_folder = Rc::clone(&active_folder);
+            let hydrating = Rc::clone(&hydrating);
             search.on_text_changed(scope, move |()| {
+                if hydrating.get() {
+                    return;
+                }
                 let q = field.text().ok().flatten().unwrap_or_default();
                 if is_bookmarks {
                     events(OverlayEvent::FilterBookmarks {
@@ -2157,6 +2181,7 @@ impl UrlListPanel {
             folder_bar,
             folder_chips,
             active_folder,
+            hydrating,
             rows,
             empty,
         })
@@ -2175,6 +2200,7 @@ impl UrlListPanel {
     }
 
     pub fn open_bookmarks(&self, items: &[Bookmark], folders: &[String], top: f64) -> rustolonia::Result<()> {
+        let _guard = HydrateGuard::enter(&self.hydrating);
         self.root.set_margin(Thickness::new(0.0, top, 0.0, 0.0))?;
         self.active_folder.borrow_mut().clear();
         self.search.set_text("")?;
@@ -2234,6 +2260,7 @@ impl UrlListPanel {
     }
 
     pub fn open_history(&self, items: &[HistoryEntry], top: f64) -> rustolonia::Result<()> {
+        let _guard = HydrateGuard::enter(&self.hydrating);
         self.root.set_margin(Thickness::new(0.0, top, 0.0, 0.0))?;
         self.search.set_text("")?;
         self.refresh_history(items)?;

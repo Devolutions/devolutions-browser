@@ -66,11 +66,15 @@ struct ActivePicker {
     tab: i32,
     kind: NowBrowserPickerKind,
     overflow_files: Vec<NowBrowserPickedFile>,
+    /// Tracks every stream ID ever seen in `PickerFiles` (even beyond `limits.files`) so rejection closes them all.
+    seen_stream_ids: Vec<u32>,
+    overflow_truncated: bool,
     staging: Option<StagingTransfer>,
 }
 
 /// Manages one active DVC file picker + chunked read-pull transfer at a time, plus staged temp-file cleanup.
 pub(crate) struct DvcPickerManager {
+    base_dir: PathBuf,
     active: Option<ActivePicker>,
     next_picker_id: u32,
     next_read_req_id: u32,
@@ -80,13 +84,7 @@ pub(crate) struct DvcPickerManager {
 
 impl Default for DvcPickerManager {
     fn default() -> Self {
-        Self {
-            active: None,
-            next_picker_id: 0,
-            next_read_req_id: 0,
-            session_bytes: 0,
-            retained_dirs: Vec::new(),
-        }
+        Self::new(std::env::temp_dir().join("devolutions-browser-dvc-picker"))
     }
 }
 
@@ -104,8 +102,32 @@ impl Drop for DvcPickerManager {
 }
 
 impl DvcPickerManager {
+    pub(crate) fn new(base_dir: PathBuf) -> Self {
+        Self {
+            base_dir,
+            active: None,
+            next_picker_id: 0,
+            next_read_req_id: 0,
+            session_bytes: 0,
+            retained_dirs: Vec::new(),
+        }
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.active.is_some()
+    }
+
+    /// Whether the active picker (if any) is a folder picker.
+    pub(crate) fn active_is_folder(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.kind == NowBrowserPickerKind::FOLDER_OPEN)
+    }
+
+    /// Cancels any active picker and resets the per-session byte counter on client disconnect/reset.
+    pub(crate) fn reset_session(&mut self) -> Option<(u64, Vec<NowBrowserTransferCloseMsg>)> {
+        self.session_bytes = 0;
+        self.cancel_all()
     }
 
     fn alloc_picker_id(&mut self) -> u32 {
@@ -166,6 +188,8 @@ impl DvcPickerManager {
             tab: request.tab,
             kind,
             overflow_files: Vec::new(),
+            seen_stream_ids: Vec::new(),
+            overflow_truncated: false,
             staging: None,
         });
         Some(NowBrowserPickerReqMsg::new(
@@ -185,8 +209,16 @@ impl DvcPickerManager {
         let Some(active) = self.active.as_mut().filter(|a| a.picker_id == msg.picker_id) else {
             return;
         };
-        let remaining = limits.files.saturating_sub(active.overflow_files.len());
-        active.overflow_files.extend(msg.files.into_iter().take(remaining));
+        for file in msg.files {
+            if file.delivery == NowBrowserFileDelivery::STREAM && file.stream_id != 0 {
+                active.seen_stream_ids.push(file.stream_id);
+            }
+            if active.overflow_files.len() < limits.files {
+                active.overflow_files.push(file);
+            } else {
+                active.overflow_truncated = true;
+            }
+        }
     }
 
     /// Handles the client's [`NowBrowserPickerRspMsg`] and initiates chunked Transfer reads if files were picked.
@@ -197,27 +229,31 @@ impl DvcPickerManager {
             return Some(PickerAction::Finish {
                 cef_id: active.cef_id,
                 paths: None,
-                closes: Vec::new(),
+                closes: close_all(&active.seen_stream_ids, false),
             });
         }
         let mut picked = core::mem::take(&mut active.overflow_files);
+        let mut all_stream_ids = core::mem::take(&mut active.seen_stream_ids);
+        let overflow_truncated = active.overflow_truncated;
         match rsp.answer(active.kind) {
-            Ok(NowBrowserPickerAnswer::Files(more)) => picked.extend(more),
+            Ok(NowBrowserPickerAnswer::Files(more)) => {
+                for f in &more {
+                    if f.delivery == NowBrowserFileDelivery::STREAM && f.stream_id != 0 {
+                        all_stream_ids.push(f.stream_id);
+                    }
+                }
+                picked.extend(more);
+            }
             _ => {
                 let active = self.active.take().expect("checked");
                 return Some(PickerAction::Finish {
                     cef_id: active.cef_id,
                     paths: None,
-                    closes: Vec::new(),
+                    closes: close_all(&all_stream_ids, false),
                 });
             }
         }
-        let all_stream_ids: Vec<u32> = picked
-            .iter()
-            .filter(|f| f.delivery == NowBrowserFileDelivery::STREAM && f.stream_id != 0)
-            .map(|f| f.stream_id)
-            .collect();
-        if picked.is_empty() || picked.len() > limits.files {
+        if picked.is_empty() || overflow_truncated || picked.len() > limits.files {
             let active = self.active.take().expect("checked");
             return Some(PickerAction::Finish {
                 cef_id: active.cef_id,
@@ -226,8 +262,8 @@ impl DvcPickerManager {
             });
         }
         let folder_mode = active.kind == NowBrowserPickerKind::FOLDER_OPEN;
-        let root_dir = unique_staging_dir();
-        if fs::create_dir_all(&root_dir).is_err() {
+        let root_dir = unique_staging_dir(&self.base_dir);
+        if create_private_dir(&root_dir).is_err() {
             let active = self.active.take().expect("checked");
             return Some(PickerAction::Finish {
                 cef_id: active.cef_id,
@@ -243,6 +279,7 @@ impl DvcPickerManager {
             if entry.delivery != NowBrowserFileDelivery::STREAM
                 || entry.stream_id == 0
                 || entry.size > limits.file_bytes
+                || !NowBrowserPickedFile::is_valid_name(&entry.name)
                 || !NowBrowserPickedFile::is_valid_relative_path(&entry.relative_path)
             {
                 let _ = fs::remove_dir_all(&root_dir);
@@ -272,13 +309,24 @@ impl DvcPickerManager {
                     }
                     rel.push(clean);
                 }
-                root_dir.join(rel)
-            } else {
-                // Separate each picked file into an indexed subdirectory if duplicate names exist.
-                let clean = upload::staging_name(&entry.name);
-                let candidate = root_dir.join(&clean);
+                let candidate = root_dir.join(rel);
                 if pending_files.iter().any(|f: &PendingFile| f.staged_path == candidate) {
-                    root_dir.join(format!("file-{index}")).join(clean)
+                    let _ = fs::remove_dir_all(&root_dir);
+                    let active = self.active.take().expect("checked");
+                    return Some(PickerAction::Finish {
+                        cef_id: active.cef_id,
+                        paths: None,
+                        closes: close_all(&all_stream_ids, false),
+                    });
+                }
+                candidate
+            } else {
+                // Separate duplicate file names under a dedicated `dups/{index}` subtree so a picked file named
+                // `file-1` cannot collide with the disambiguation directory.
+                let clean = upload::staging_name(&entry.name);
+                let candidate = root_dir.join("files").join(&clean);
+                if pending_files.iter().any(|f: &PendingFile| f.staged_path == candidate) {
+                    root_dir.join("dups").join(index.to_string()).join(clean)
                 } else {
                     candidate
                 }
@@ -449,18 +497,24 @@ impl DvcPickerManager {
 
     /// Cancels an active picker if it belongs to `tab`, returning `(picker_id, cef_id, close_messages)`.
     pub(crate) fn cancel_tab(&mut self, tab: i32) -> Option<(u32, u64, Vec<NowBrowserTransferCloseMsg>)> {
-        if !self.active.as_ref().is_some_and(|a| a.tab == tab) {
+        if self.active.as_ref().is_none_or(|a| a.tab != tab) {
             return None;
         }
         let active = self.active.take()?;
-        let closes = cleanup_staging(active.staging);
+        let mut closes = cleanup_staging(active.staging);
+        if closes.is_empty() && !active.seen_stream_ids.is_empty() {
+            closes = close_all(&active.seen_stream_ids, false);
+        }
         Some((active.picker_id, active.cef_id, closes))
     }
 
     /// Cancels any active picker (e.g. when the NOW-BROWSER channel closes), returning `(cef_id, close_messages)`.
     pub(crate) fn cancel_all(&mut self) -> Option<(u64, Vec<NowBrowserTransferCloseMsg>)> {
         let active = self.active.take()?;
-        let closes = cleanup_staging(active.staging);
+        let mut closes = cleanup_staging(active.staging);
+        if closes.is_empty() && !active.seen_stream_ids.is_empty() {
+            closes = close_all(&active.seen_stream_ids, false);
+        }
         Some((active.cef_id, closes))
     }
 
@@ -489,10 +543,20 @@ fn close_all(stream_ids: &[u32], commit: bool) -> Vec<NowBrowserTransferCloseMsg
         .collect()
 }
 
-fn unique_staging_dir() -> PathBuf {
+fn unique_staging_dir(base_dir: &std::path::Path) -> PathBuf {
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    std::env::temp_dir().join(format!("devolutions-browser-dvc-picker-{pid}-{seq}"))
+    base_dir.join(format!("run-{pid}-{seq}"))
+}
+
+fn create_private_dir(dir: &PathBuf) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
 }
 
 fn build_file_filters(accept: &[String]) -> Vec<NowBrowserFileFilter> {
@@ -562,7 +626,11 @@ mod tests {
         assert_eq!(fs::read(&paths[0]).expect("read staged"), b"helloworld");
         assert_eq!(paths[0].file_name().and_then(|n| n.to_str()), Some("report.txt"));
 
-        let staged_dir = paths[0].parent().expect("parent").to_path_buf();
+        let staged_dir = paths[0]
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("staging root")
+            .to_path_buf();
         drop(mgr);
         assert!(!staged_dir.exists(), "staging directory cleaned up on drop");
     }
@@ -601,5 +669,50 @@ mod tests {
         assert_eq!(closes.len(), 1);
         assert_eq!(closes[0].stream_id(), 0x8000_0009);
         assert!(!closes[0].commit());
+    }
+
+    #[test]
+    fn dvc_picker_closes_all_overflow_streams_when_folder_exceeds_file_limit() {
+        let mut mgr = DvcPickerManager::default();
+        let limits = Limits {
+            file_bytes: 1024,
+            session_bytes: 4096,
+            files: 2,
+        };
+        let req = files::Request {
+            id: 11,
+            tab: 1,
+            mode: Mode::Folder,
+            title: String::new(),
+            accept: Vec::new(),
+            name: String::new(),
+        };
+        let wire_req = mgr
+            .start(&req, 1, NowBrowserOrigin::new("https://app.test", "app.test"))
+            .expect("started");
+        mgr.on_picker_files(
+            NowBrowserPickerFilesMsg::new(
+                wire_req.picker_id,
+                vec![
+                    NowBrowserPickedFile::via_stream(0x8000_0001, "a.txt", 4, 0),
+                    NowBrowserPickedFile::via_stream(0x8000_0002, "b.txt", 4, 0),
+                    NowBrowserPickedFile::via_stream(0x8000_0003, "c.txt", 4, 0),
+                ],
+            ),
+            &limits,
+        );
+        let rsp = NowBrowserPickerRspMsg::new(
+            wire_req.picker_id,
+            NowBrowserDecision::Allow,
+            &NowBrowserPickerAnswer::Files(vec![NowBrowserPickedFile::via_stream(0x8000_0004, "d.txt", 4, 0)]),
+        )
+        .expect("rsp");
+        let PickerAction::Finish { cef_id, paths, closes } = mgr.on_picker_rsp(rsp, &limits).expect("finish") else {
+            panic!("expected rejection");
+        };
+        assert_eq!(cef_id, 11);
+        assert!(paths.is_none());
+        let closed_ids: Vec<u32> = closes.iter().map(NowBrowserTransferCloseMsg::stream_id).collect();
+        assert_eq!(closed_ids, [0x8000_0001, 0x8000_0002, 0x8000_0003, 0x8000_0004]);
     }
 }

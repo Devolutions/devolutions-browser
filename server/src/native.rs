@@ -93,6 +93,8 @@ pub enum Event {
     PrintTab(i32),
     /// A tab's renderer process terminated.
     Crashed(i32),
+    /// A tab started loading a new top-level document (same-URL reload or cross-document navigation).
+    DocumentCommit(i32),
     /// A tab's hovered tooltip text changed; empty hides it.
     Tooltip(i32, String),
     /// A tab's favicon was downloaded and re-encoded as PNG by CEF.
@@ -464,8 +466,11 @@ enum PromptCallback {
 }
 
 fn cancel_open_prompt(prompt: OpenPrompt) {
-    if let PromptCallback::MediaAccess { callback, .. } = prompt.callback {
-        callback.cont(0);
+    match prompt.callback {
+        PromptCallback::Dialog { callback, .. } => callback.cont(0, None),
+        PromptCallback::Permission { callback, .. } => callback.cont(PermissionRequestResult::DISMISS),
+        PromptCallback::Auth { callback, .. } => callback.cancel(),
+        PromptCallback::MediaAccess { callback, .. } => callback.cont(0),
     }
 }
 
@@ -556,6 +561,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::CopyText(_) => "copy_text",
         Event::PrintTab(_) => "print_tab",
         Event::Crashed(_) => "crashed",
+        Event::DocumentCommit(_) => "document_commit",
         Event::Tooltip(..) => "tooltip",
         Event::Favicon { .. } => "favicon",
         Event::ExternalProtocol { .. } => "external_protocol",
@@ -635,6 +641,8 @@ fn enqueue_event(events: &mut VecDeque<Event>, buffers: &mut Vec<Vec<u8>>, mut e
             | Event::Url(..)
             | Event::Title(..)
             | Event::StatusText(..)
+            | Event::Tooltip(..)
+            | Event::Favicon { .. }
             | Event::LoadProgress(..)
             | Event::Found(..)
             | Event::Loading(..)
@@ -948,12 +956,26 @@ wrap_download_image_callback! {
     }
 }
 
+/// Extracts all strings from a borrowed CEF string list without calling `CefStringList::clone()`, which in `cef-rs`
+/// downgrades `BorrowedMut` to `Borrowed` and makes `into_iter()` yield nothing.
+fn drain_cef_string_list(list: Option<&mut CefStringList>) -> Vec<String> {
+    list.map(|list| std::mem::take(list).into_iter().collect())
+        .unwrap_or_default()
+}
+
 wrap_display_handler! {
-    struct DisplayHandlerImpl { bridge: Bridge }
+    struct DisplayHandlerImpl {
+        bridge: Bridge,
+        last_favicon_url: RefCell<Option<String>>,
+    }
     impl DisplayHandler {
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
-                self.bridge.emit(Event::Url(self.bridge.tab, url.map(ToString::to_string).unwrap_or_default()));
+                let url = url.map(ToString::to_string).unwrap_or_default();
+                if url.is_empty() || url == "about:blank" {
+                    *self.last_favicon_url.borrow_mut() = None;
+                }
+                self.bridge.emit(Event::Url(self.bridge.tab, url));
             }
         }
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
@@ -963,13 +985,17 @@ wrap_display_handler! {
             let Some(host) = browser.and_then(|browser| browser.host()) else {
                 return;
             };
-            let urls: Vec<String> = icon_urls
-                .map(|list| list.clone().into_iter().collect())
-                .unwrap_or_default();
+            let urls = drain_cef_string_list(icon_urls);
             if let Some(url) = urls
                 .into_iter()
                 .find(|u| u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:image/"))
             {
+                let mut last = self.last_favicon_url.borrow_mut();
+                if last.as_deref() == Some(url.as_str()) {
+                    return;
+                }
+                *last = Some(url.clone());
+                drop(last);
                 let mut callback = FaviconCallback::new(self.bridge.clone());
                 host.download_image(Some(&url.as_str().into()), 1, 64, 0, Some(&mut callback));
             }
@@ -1051,6 +1077,16 @@ wrap_navigation_entry_visitor! {
 wrap_load_handler! {
     struct LoadHandlerImpl { bridge: Bridge }
     impl LoadHandler {
+        fn on_load_start(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() != 0) {
+                self.bridge.emit(Event::DocumentCommit(self.bridge.tab));
+            }
+        }
         fn on_loading_state_change(&self, _browser: Option<&mut Browser>, loading: i32, back: i32, forward: i32) {
             self.bridge.emit(Event::Loading(self.bridge.tab, loading != 0, back != 0, forward != 0));
         }
@@ -1197,9 +1233,7 @@ wrap_dialog_handler! {
                     path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned()
                 })
                 .unwrap_or_default();
-            let list = |list: Option<&mut CefStringList>| -> Vec<String> {
-                list.map(|list| list.clone().into_iter().collect()).unwrap_or_default()
-            };
+            let list = drain_cef_string_list;
             let choosers = &self.bridge.file_choosers;
             let id = choosers.next.get().wrapping_add(1);
             choosers.next.set(id);
@@ -2113,7 +2147,7 @@ impl Handlers {
                 .is_enabled()
                 .then(|| SoundCapture::new(bridge.tab, bridge.sound.clone(), Arc::clone(&bridge.audio_channels))),
             render: PaintHandler::new(bridge.clone()),
-            display: DisplayHandlerImpl::new(bridge.clone()),
+            display: DisplayHandlerImpl::new(bridge.clone(), RefCell::new(None)),
             load: LoadHandlerImpl::new(bridge.clone()),
             life_span: LifeHandler::new(bridge.clone()),
             download: DownloadHandlerImpl::new(bridge.clone()),
@@ -2321,9 +2355,15 @@ pub fn is_external_protocol_url(url: &str) -> bool {
                 | "filesystem"
                 | "file"
                 | "vbscript"
+                | "ms-msdt"
+                | "search-ms"
+                | "ms-appinstaller"
                 | "about"
                 | "chrome"
                 | "devtools"
+                | "view-source"
+                | "ws"
+                | "wss"
         )
 }
 
@@ -2540,16 +2580,16 @@ impl Engine {
             host.close_browser(1);
             return Err(error);
         }
-        if url != "about:blank"
-            && let Some(frame) = browser.main_frame()
-        {
-            frame.load_url(Some(&url.into()));
-        }
         if !self.appearance.is_empty() {
             self.apply_appearance_to_tab(tab);
         }
         if self.accept_language.is_some() {
             self.apply_accept_language_to_tab(tab);
+        }
+        if url != "about:blank"
+            && let Some(frame) = browser.main_frame()
+        {
+            frame.load_url(Some(&url.into()));
         }
         Ok(())
     }
@@ -2822,7 +2862,8 @@ impl Engine {
     /// Stops download `id`, which was going to the client's drives.
     /// Pauses or resumes download `id`, saved or to the client's download drive.
     pub fn pause_download(&self, id: u32, pause: bool) {
-        if let Some(callback) = self.download_callbacks.borrow().get(&id) {
+        let callback = self.download_callbacks.borrow().get(&id).cloned();
+        if let Some(callback) = callback {
             if pause {
                 callback.pause();
             } else {
@@ -3051,6 +3092,7 @@ impl Engine {
     }
 
     fn apply_accept_language_to_tab(&self, tab: i32) {
+        let _ = self.send_cdp_command(tab, None, "Network.enable", "{}");
         let params = match self.accept_language.as_deref() {
             Some(lang) => format!("{{\"headers\":{{\"Accept-Language\":\"{lang}\"}}}}"),
             None => r#"{"headers":{}}"#.to_owned(),
@@ -3113,6 +3155,8 @@ impl Engine {
         self.session_view = SessionViewConfig::default();
         self.appearance = EmulatedAppearance::default();
         self.accept_language = None;
+        self.site_permission_overrides.borrow_mut().clear();
+        self.prompts.signed_in.borrow_mut().clear();
         self.last_timezone_check = Instant::now();
         for entry in self.tabs.values() {
             entry.geolocation_ready.set(false);
@@ -3928,6 +3972,20 @@ impl Engine {
 
     pub fn shutdown(mut self) -> anyhow::Result<()> {
         self.downloads.cancel_all();
+        self.dismiss_all_context_menus();
+        let chooser_callbacks: Vec<FileDialogCallback> =
+            std::mem::take(&mut *self.file_choosers.callbacks.borrow_mut())
+                .into_values()
+                .collect();
+        for callback in chooser_callbacks {
+            callback.cancel();
+        }
+        let open_prompts: Vec<OpenPrompt> = std::mem::take(&mut *self.prompts.open.borrow_mut())
+            .into_values()
+            .collect();
+        for prompt in open_prompts {
+            cancel_open_prompt(prompt);
+        }
         let callbacks = self.download_callbacks.borrow().values().cloned().collect::<Vec<_>>();
         for callback in callbacks {
             callback.cancel();
@@ -4152,10 +4210,22 @@ fn emulated_media_params(appearance: &EmulatedAppearance) -> String {
     }
     if let Some(contrast) = appearance.contrast {
         match contrast {
-            NowBrowserContrast::MORE => features.push(("prefers-contrast", "more")),
-            NowBrowserContrast::LESS => features.push(("prefers-contrast", "less")),
-            NowBrowserContrast::FORCED_COLORS => features.push(("forced-colors", "active")),
-            _ => features.push(("prefers-contrast", "no-preference")),
+            NowBrowserContrast::MORE => {
+                features.push(("prefers-contrast", "more"));
+                features.push(("forced-colors", "none"));
+            }
+            NowBrowserContrast::LESS => {
+                features.push(("prefers-contrast", "less"));
+                features.push(("forced-colors", "none"));
+            }
+            NowBrowserContrast::FORCED_COLORS => {
+                features.push(("prefers-contrast", "more"));
+                features.push(("forced-colors", "active"));
+            }
+            _ => {
+                features.push(("prefers-contrast", "no-preference"));
+                features.push(("forced-colors", "none"));
+            }
         }
     }
     let body: Vec<String> = features
@@ -4500,7 +4570,7 @@ mod tests {
         };
         assert_eq!(
             emulated_media_params(&appearance),
-            r#"{"features":[{"name":"prefers-color-scheme","value":"dark"},{"name":"prefers-reduced-motion","value":"reduce"},{"name":"prefers-contrast","value":"more"}]}"#
+            r#"{"features":[{"name":"prefers-color-scheme","value":"dark"},{"name":"prefers-reduced-motion","value":"reduce"},{"name":"prefers-contrast","value":"more"},{"name":"forced-colors","value":"none"}]}"#
         );
         assert_eq!(
             emulated_media_params(&EmulatedAppearance::default()),

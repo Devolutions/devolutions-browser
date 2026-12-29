@@ -416,6 +416,11 @@ impl Chrome {
         self.active().map(|tab| tab.context.tab_id)
     }
 
+    /// The active tab's current document identifier, or `0` if none.
+    pub fn active_document_id(&self) -> u32 {
+        self.active().map_or(0, |tab| tab.context.document_id)
+    }
+
     /// The active tab's title, for the window's.
     pub fn title(&self) -> Option<&str> {
         self.active()
