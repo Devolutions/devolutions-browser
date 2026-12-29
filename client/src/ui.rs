@@ -2863,13 +2863,21 @@ pub fn build(
                                         } else {
                                             f64::from(popup.anchor.y) / scaling
                                         };
-                                    window.page_context_menu.show(
+                                    if let Some(prev_id) = window.page_context_menu.dismiss()?
+                                        && let Some(input) = &state.input
+                                    {
+                                        state.link.popup_cancel(input, prev_id);
+                                    }
+                                    if !window.page_context_menu.show(
                                         &popup,
                                         x_dip,
                                         y_dip,
                                         state.metrics.width,
                                         state.metrics.height,
-                                    )?;
+                                    )? && let Some(input) = &state.input
+                                    {
+                                        state.link.popup_cancel(input, popup.popup_id);
+                                    }
                                 }
                             }
                             now::Update::PopupHide(popup_id) => {
@@ -2937,7 +2945,15 @@ pub fn build(
                                         );
                                     }
                                 } else {
-                                    window.external_handoff.show(&request, state.page_top())?;
+                                    if let Some(prev_id) = window.external_handoff.show(&request, state.page_top())?
+                                        && let Some(input) = &state.input
+                                    {
+                                        state.link.open_external_rsp(
+                                            input,
+                                            prev_id,
+                                            now_browser_pdu::NowBrowserDecision::Deny,
+                                        );
+                                    }
                                 }
                             }
                             now::Update::NotificationShow(notification) => {
@@ -3403,10 +3419,20 @@ pub fn build(
                         *key == Some(rustolonia::Key::Escape) || *physical_key == Some(rustolonia::PhysicalKey::Escape);
                     if *down && is_escape {
                         let handled = with_chrome(|window| -> rustolonia::Result<bool> {
-                            if window.page_context_menu.cancel()? {
+                            if let Some(popup_id) = window.page_context_menu.dismiss()? {
+                                if let Some(input) = &state.input {
+                                    state.link.popup_cancel(input, popup_id);
+                                }
                                 return Ok(true);
                             }
-                            if window.external_handoff.cancel()? {
+                            if let Some(request_id) = window.external_handoff.dismiss()? {
+                                if let Some(input) = &state.input {
+                                    state.link.open_external_rsp(
+                                        input,
+                                        request_id,
+                                        now_browser_pdu::NowBrowserDecision::Deny,
+                                    );
+                                }
                                 return Ok(true);
                             }
                             if window.overlays.close_panel()? {
@@ -3568,10 +3594,20 @@ pub fn build(
                     return Ok(true);
                 }
                 if is_escape {
-                    if window.page_context_menu.cancel()? {
+                    if let Some(popup_id) = window.page_context_menu.dismiss()? {
+                        if let Some(input) = &state.input {
+                            state.link.popup_cancel(input, popup_id);
+                        }
                         return Ok(true);
                     }
-                    if window.external_handoff.cancel()? {
+                    if let Some(request_id) = window.external_handoff.dismiss()? {
+                        if let Some(input) = &state.input {
+                            state.link.open_external_rsp(
+                                input,
+                                request_id,
+                                now_browser_pdu::NowBrowserDecision::Deny,
+                            );
+                        }
                         return Ok(true);
                     }
                     if window.overlays.close_panel()? {

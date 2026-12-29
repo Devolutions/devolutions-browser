@@ -1081,7 +1081,6 @@ pub struct PageContextMenu {
     items: Rc<RefCell<Vec<NowBrowserPopupItem>>>,
     parent_stack: Rc<RefCell<Vec<u32>>>,
     active_popup: Rc<Cell<Option<u32>>>,
-    on_result: Rc<dyn Fn(u32, Option<u32>)>,
 }
 
 impl PageContextMenu {
@@ -1197,7 +1196,6 @@ impl PageContextMenu {
             items,
             parent_stack,
             active_popup,
-            on_result,
         })
     }
 
@@ -1214,6 +1212,8 @@ impl PageContextMenu {
         apply_card_theme(&self.menu, &self.theme_scope, theme)
     }
 
+    /// Shows the context menu at `(x_dip, y_dip)`. Returns `Ok(false)` when no top-level items were rendered
+    /// (caller is responsible for notifying the server with a cancelled popup response).
     pub fn show(
         &self,
         popup: &NowBrowserPopupShowMsg,
@@ -1221,14 +1221,13 @@ impl PageContextMenu {
         y_dip: f64,
         window_w_dip: f64,
         window_h_dip: f64,
-    ) -> rustolonia::Result<()> {
+    ) -> rustolonia::Result<bool> {
         *self.items.borrow_mut() = popup.items.clone();
         self.parent_stack.borrow_mut().clear();
         let shown = render_context_menu_level(&self.slots, &popup.items, 0)?;
         if shown == 0 {
             self.hide()?;
-            (self.on_result)(popup.popup_id, None);
-            return Ok(());
+            return Ok(false);
         }
         #[expect(clippy::cast_precision_loss, reason = "menu item count is <= 32")]
         let est_height = (shown as f64 * 30.0 + 16.0).min(window_h_dip - 16.0).max(40.0);
@@ -1236,7 +1235,8 @@ impl PageContextMenu {
         let top = y_dip.clamp(8.0, (window_h_dip - est_height).max(8.0));
         self.menu.set_margin(Thickness::new(left, top, 8.0, 8.0))?;
         self.active_popup.set(Some(popup.popup_id));
-        self.root.set_visible(true)
+        self.root.set_visible(true)?;
+        Ok(true)
     }
 
     pub fn hide(&self) -> rustolonia::Result<()> {
@@ -1253,16 +1253,16 @@ impl PageContextMenu {
         Ok(())
     }
 
-    /// Cancels an active menu (e.g. on Escape) and notifies the server.
-    pub fn cancel(&self) -> rustolonia::Result<bool> {
+    /// Dismisses an active menu (e.g. on Escape) without invoking `on_result` so callers holding shared state locks
+    /// do not re-enter them; returns the dismissed `popup_id` when a menu was open.
+    pub fn dismiss(&self) -> rustolonia::Result<Option<u32>> {
         let Some(popup_id) = self.active_popup.take() else {
-            return Ok(false);
+            return Ok(None);
         };
         self.items.borrow_mut().clear();
         self.parent_stack.borrow_mut().clear();
         self.root.set_visible(false)?;
-        (self.on_result)(popup_id, None);
-        Ok(true)
+        Ok(Some(popup_id))
     }
 }
 
@@ -1431,7 +1431,6 @@ pub struct ExternalHandoffCard {
     detail: TextBlock,
     open_button: Button,
     pending: Rc<RefCell<Option<(u32, NowBrowserExternalKind, String)>>>,
-    on_decision: Rc<dyn Fn(u32, NowBrowserExternalKind, String, bool)>,
 }
 
 impl ExternalHandoffCard {
@@ -1501,7 +1500,6 @@ impl ExternalHandoffCard {
             detail,
             open_button: open,
             pending,
-            on_decision,
         })
     }
 
@@ -1516,11 +1514,9 @@ impl ExternalHandoffCard {
         apply_card_theme(&self.root, &self.theme_scope, theme)
     }
 
-    pub fn show(&self, request: &NowBrowserOpenExternalReqMsg, top_dip: f64) -> rustolonia::Result<()> {
-        // Deny any previously pending handoff before replacing it.
-        if let Some((prev_id, prev_kind, prev_url)) = self.pending.borrow_mut().take() {
-            (self.on_decision)(prev_id, prev_kind, prev_url, false);
-        }
+    /// Shows a handoff confirmation card; returns any replaced pending `request_id` without invoking `on_decision`.
+    pub fn show(&self, request: &NowBrowserOpenExternalReqMsg, top_dip: f64) -> rustolonia::Result<Option<u32>> {
+        let replaced = self.pending.borrow_mut().take().map(|(id, _, _)| id);
         let site = if request.origin.display.is_empty() {
             "This page"
         } else {
@@ -1544,7 +1540,8 @@ impl ExternalHandoffCard {
         }
         self.root.set_margin(Thickness::new(16.0, top_dip + 12.0, 16.0, 16.0))?;
         *self.pending.borrow_mut() = Some((request.request_id, request.kind, request.url.clone()));
-        self.root.set_visible(true)
+        self.root.set_visible(true)?;
+        Ok(replaced)
     }
 
     pub fn clear(&self) -> rustolonia::Result<()> {
@@ -1552,13 +1549,13 @@ impl ExternalHandoffCard {
         self.root.set_visible(false)
     }
 
-    pub fn cancel(&self) -> rustolonia::Result<bool> {
-        let Some((request_id, kind, url)) = self.pending.borrow_mut().take() else {
-            return Ok(false);
+    /// Dismisses an active handoff card without invoking `on_decision`; returns the dismissed `request_id`.
+    pub fn dismiss(&self) -> rustolonia::Result<Option<u32>> {
+        let Some((request_id, _, _)) = self.pending.borrow_mut().take() else {
+            return Ok(None);
         };
         self.root.set_visible(false)?;
-        (self.on_decision)(request_id, kind, url, false);
-        Ok(true)
+        Ok(Some(request_id))
     }
 }
 
