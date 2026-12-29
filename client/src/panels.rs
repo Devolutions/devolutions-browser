@@ -891,11 +891,17 @@ pub fn history_entries(response: &NowBrowserTabHistoryRspMsg, button: HistoryBut
             .take(HISTORY_ENTRIES)
             .map(label)
             .collect(),
-        HistoryButton::Forward => (current + 1..entries.len())
-            .filter(is_visible_entry)
-            .take(HISTORY_ENTRIES)
-            .map(label)
-            .collect(),
+        HistoryButton::Forward => {
+            if entries.is_empty() {
+                Vec::new()
+            } else {
+                (current.saturating_add(1)..entries.len())
+                    .filter(is_visible_entry)
+                    .take(HISTORY_ENTRIES)
+                    .map(label)
+                    .collect()
+            }
+        }
     }
 }
 

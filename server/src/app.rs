@@ -1789,12 +1789,12 @@ fn run_browser(
                 }
             }
         }
-        let channel_gen = prompts.channel.generation();
+        let channel_gen = prompts.channel.negotiated_generation();
         if channel_gen != last_channel_gen {
             last_channel_gen = channel_gen;
             if channel_gen != 0 {
-                // Replay cached favicons into newly joined / reconnected clients so startup and existing tabs keep
-                // their real PNG icons without waiting for a reload.
+                // Replay cached favicons after Capset negotiation so startup and existing tabs keep their real PNG
+                // icons without racing ahead of negotiated `TransferCaps::IMAGES` / `max_image_cache_size`.
                 for (&tab_id, (width, height, png)) in &tab_favicons {
                     if let Ok(tab_u32) = u32::try_from(tab_id) {
                         prompts.channel.put_tab_favicon(tab_u32, *width, *height, png.clone());

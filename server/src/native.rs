@@ -576,6 +576,7 @@ fn is_critical_event(event: &Event) -> bool {
         event,
         Event::Closed(_)
             | Event::Crashed(_)
+            | Event::DocumentCommit(_)
             | Event::FileChooser(_)
             | Event::Prompt(_)
             | Event::PromptGone(_)
@@ -966,7 +967,7 @@ fn drain_cef_string_list(list: Option<&mut CefStringList>) -> Vec<String> {
 wrap_display_handler! {
     struct DisplayHandlerImpl {
         bridge: Bridge,
-        last_favicon_url: RefCell<Option<String>>,
+        last_favicon_url: Rc<RefCell<Option<String>>>,
     }
     impl DisplayHandler {
         fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
@@ -1075,7 +1076,10 @@ wrap_navigation_entry_visitor! {
 }
 
 wrap_load_handler! {
-    struct LoadHandlerImpl { bridge: Bridge }
+    struct LoadHandlerImpl {
+        bridge: Bridge,
+        last_favicon_url: Rc<RefCell<Option<String>>>,
+    }
     impl LoadHandler {
         fn on_load_start(
             &self,
@@ -1084,6 +1088,7 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             if frame.is_some_and(|frame| frame.is_main() != 0) {
+                *self.last_favicon_url.borrow_mut() = None;
                 self.bridge.emit(Event::DocumentCommit(self.bridge.tab));
             }
         }
@@ -2141,14 +2146,15 @@ struct Handlers {
 
 impl Handlers {
     fn new(bridge: &Bridge) -> Self {
+        let last_favicon_url = Rc::new(RefCell::new(None));
         Self {
             audio: bridge
                 .sound
                 .is_enabled()
                 .then(|| SoundCapture::new(bridge.tab, bridge.sound.clone(), Arc::clone(&bridge.audio_channels))),
             render: PaintHandler::new(bridge.clone()),
-            display: DisplayHandlerImpl::new(bridge.clone(), RefCell::new(None)),
-            load: LoadHandlerImpl::new(bridge.clone()),
+            display: DisplayHandlerImpl::new(bridge.clone(), Rc::clone(&last_favicon_url)),
+            load: LoadHandlerImpl::new(bridge.clone(), last_favicon_url),
             life_span: LifeHandler::new(bridge.clone()),
             download: DownloadHandlerImpl::new(bridge.clone()),
             dialog: DialogPolicy::new(bridge.clone()),
@@ -4188,10 +4194,12 @@ fn apply_site_permission_override(
         | NowBrowserPermission::STORAGE_ACCESS => {}
         _ => return false,
     }
-    if update.setting == NowBrowserSitePermissionSetting::ASK {
-        overrides.remove(&(canonical, perm.0)).is_some()
-    } else {
-        overrides.insert((canonical, perm.0), update.setting) != Some(update.setting)
+    match update.setting {
+        NowBrowserSitePermissionSetting::ASK => overrides.remove(&(canonical, perm.0)).is_some(),
+        NowBrowserSitePermissionSetting::ALLOW | NowBrowserSitePermissionSetting::BLOCK => {
+            overrides.insert((canonical, perm.0), update.setting) != Some(update.setting)
+        }
+        _ => false,
     }
 }
 

@@ -3292,6 +3292,7 @@ pub fn build(
                                 host.detach();
                             }
                             window.prompts.clear();
+                            state.refresh_prompt(window)?;
                             window.picker_host.clear();
                             window.active_picker = None;
                             window.page_context_menu.hide()?;

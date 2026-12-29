@@ -137,6 +137,8 @@ pub(crate) struct PromptChannel {
     shared: Arc<Mutex<Shared>>,
     /// The generation of the open channel, or 0, which the RDP server checks before a write.
     current: Arc<AtomicU64>,
+    /// Generation of the most recently negotiated `Capset`, or `0` before negotiation / after close.
+    negotiated: Arc<AtomicU64>,
     permits: Arc<Semaphore>,
     /// The writes the RDP server has not finished; it discards a write nobody awaits.
     writes: Arc<Mutex<Vec<oneshot::Receiver<()>>>>,
@@ -312,6 +314,7 @@ impl PromptChannel {
                 next_request: 0,
             })),
             current: Arc::new(AtomicU64::new(0)),
+            negotiated: Arc::new(AtomicU64::new(0)),
             permits: Arc::new(Semaphore::new(QUEUED_WRITES)),
             writes: Arc::new(Mutex::new(Vec::new())),
             pump,
@@ -926,7 +929,7 @@ impl PromptChannel {
                     "NOW-BROWSER client missed heartbeats; closing browser channel"
                 );
                 if let Ok(close) = NowChannelCloseMsg::from_error(NowProtoError::Aborted) {
-                    let _ = self.send_or_queue(sender, open, NowBrowserMessage::Close(close));
+                    let _ = self.send_close_immediate(sender, open.channel_id, close);
                 }
                 true
             } else {
@@ -944,6 +947,7 @@ impl PromptChannel {
         };
         if timed_out && let Some(open) = shared.open.take() {
             self.current.store(0, Ordering::Release);
+            self.negotiated.store(0, Ordering::Release);
             shared.clear_inbound();
             let Shared {
                 outcomes,
@@ -957,8 +961,14 @@ impl PromptChannel {
     }
 
     /// Returns the active channel generation, or `0` when no browser channel is open.
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.current.load(Ordering::Acquire)
+    }
+
+    /// Returns the post-`Capset` negotiated generation, or `0` before negotiation or after close.
+    pub(crate) fn negotiated_generation(&self) -> u64 {
+        self.negotiated.load(Ordering::Acquire)
     }
 
     /// Flushes any queued reliable outbound control messages whose permits have become available.
@@ -1090,7 +1100,6 @@ impl PromptChannel {
         );
     }
 
-    #[allow(dead_code)]
     pub(crate) fn take_notification_events(&self) -> Vec<NowBrowserNotificationEventMsg> {
         core::mem::take(&mut self.lock().notification_events)
     }
@@ -1125,7 +1134,6 @@ impl PromptChannel {
         );
     }
 
-    #[allow(dead_code)]
     pub(crate) fn take_media_actions(&self) -> Vec<NowBrowserMediaActionMsg> {
         core::mem::take(&mut self.lock().media_actions)
     }
@@ -1249,6 +1257,7 @@ impl PromptChannel {
         shared.clear_inbound();
         if let Some(open) = shared.open.take() {
             self.current.store(0, Ordering::Release);
+            self.negotiated.store(0, Ordering::Release);
             let Shared {
                 outcomes,
                 context_menu_answers,
@@ -1258,6 +1267,36 @@ impl PromptChannel {
             drop(shared);
             self.pump.wake();
         }
+    }
+
+    /// Sends a final `NOW_CHANNEL_CLOSE_MSG` directly to the RDP task without gating on `current == generation` or
+    /// `QUEUED_WRITES`, so teardown immediately afterward does not drop the close frame before it reaches the wire.
+    fn send_close_immediate(
+        &self,
+        sender: &UnboundedSender<ServerEvent>,
+        channel_id: u32,
+        close: NowChannelCloseMsg<'static>,
+    ) -> anyhow::Result<()> {
+        let bytes = now_core::encode_vec(&NowBrowserMessage::Close(close))
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let messages = encode_dvc_messages(channel_id, vec![Box::new(Raw(bytes))], ChannelFlags::SHOW_PROTOCOL)?;
+        let batch = DvcMessageBatch::try_new(channel_id, messages)?;
+        let (completion, written) = oneshot::channel();
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("fresh semaphore has one permit");
+        sender
+            .send(ServerEvent::DynamicChannelWithCompletion {
+                batch,
+                completion,
+                permit,
+                is_current: Box::new(|| true),
+            })
+            .map_err(|_| anyhow::anyhow!("the RDP server stopped"))?;
+        let mut writes = self.writes.lock().expect("prompt writes poisoned");
+        writes.retain_mut(|write| matches!(write.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        writes.push(written);
+        Ok(())
     }
 
     /// Drains previously buffered reliable control messages while permits are available.
@@ -1510,6 +1549,7 @@ impl Processor {
                 open.last_rx = Instant::now();
                 open.tab_images.clear();
                 open.image_cache_bytes = 0;
+                self.channel.negotiated.store(open.generation, Ordering::Release);
                 if !client.languages.is_empty() {
                     env_changes.push(EnvChange::Languages(client.languages.clone()));
                 }
@@ -1842,6 +1882,7 @@ impl DvcProcessor for Processor {
             closed: false,
         });
         self.channel.current.store(self.generation, Ordering::Release);
+        self.channel.negotiated.store(0, Ordering::Release);
         tracing::debug!(channel_id, "Browser channel opened");
         Ok(Vec::new())
     }
@@ -1966,6 +2007,7 @@ impl DvcProcessor for Processor {
             if closed {
                 shared.open.take();
                 self.channel.current.store(0, Ordering::Release);
+                self.channel.negotiated.store(0, Ordering::Release);
                 shared.clear_inbound();
             }
             changed || closed
@@ -1993,6 +2035,7 @@ impl DvcProcessor for Processor {
             shared.clear_inbound();
             let open = shared.open.take().expect("checked");
             self.channel.current.store(0, Ordering::Release);
+            self.channel.negotiated.store(0, Ordering::Release);
             let Shared {
                 outcomes,
                 context_menu_answers,

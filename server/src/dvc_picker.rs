@@ -5,6 +5,7 @@
 //! dialog and pulls the selected files over positioned 64 KiB `NOW_BROWSER_TRANSFER_READ_REQ_MSG` chunks without
 //! requiring RDPDR drive redirection.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -66,8 +67,9 @@ struct ActivePicker {
     tab: i32,
     kind: NowBrowserPickerKind,
     overflow_files: Vec<NowBrowserPickedFile>,
-    /// Tracks every stream ID ever seen in `PickerFiles` (even beyond `limits.files`) so rejection closes them all.
-    seen_stream_ids: Vec<u32>,
+    /// Deduplicated, bounded set of stream IDs seen in `PickerFiles` so rejection closes them without duplicates or
+    /// unbounded memory growth.
+    seen_stream_ids: BTreeSet<u32>,
     overflow_truncated: bool,
     staging: Option<StagingTransfer>,
 }
@@ -188,7 +190,7 @@ impl DvcPickerManager {
             tab: request.tab,
             kind,
             overflow_files: Vec::new(),
-            seen_stream_ids: Vec::new(),
+            seen_stream_ids: BTreeSet::new(),
             overflow_truncated: false,
             staging: None,
         });
@@ -209,9 +211,13 @@ impl DvcPickerManager {
         let Some(active) = self.active.as_mut().filter(|a| a.picker_id == msg.picker_id) else {
             return;
         };
+        let max_tracked_streams = limits.files.saturating_mul(4).max(256);
         for file in msg.files {
-            if file.delivery == NowBrowserFileDelivery::STREAM && file.stream_id != 0 {
-                active.seen_stream_ids.push(file.stream_id);
+            if file.delivery == NowBrowserFileDelivery::STREAM
+                && file.stream_id != 0
+                && active.seen_stream_ids.len() < max_tracked_streams
+            {
+                active.seen_stream_ids.insert(file.stream_id);
             }
             if active.overflow_files.len() < limits.files {
                 active.overflow_files.push(file);
@@ -235,11 +241,15 @@ impl DvcPickerManager {
         let mut picked = core::mem::take(&mut active.overflow_files);
         let mut all_stream_ids = core::mem::take(&mut active.seen_stream_ids);
         let overflow_truncated = active.overflow_truncated;
+        let max_tracked_streams = limits.files.saturating_mul(4).max(256);
         match rsp.answer(active.kind) {
             Ok(NowBrowserPickerAnswer::Files(more)) => {
                 for f in &more {
-                    if f.delivery == NowBrowserFileDelivery::STREAM && f.stream_id != 0 {
-                        all_stream_ids.push(f.stream_id);
+                    if f.delivery == NowBrowserFileDelivery::STREAM
+                        && f.stream_id != 0
+                        && all_stream_ids.len() < max_tracked_streams
+                    {
+                        all_stream_ids.insert(f.stream_id);
                     }
                 }
                 picked.extend(more);
@@ -536,9 +546,9 @@ fn cleanup_staging(staging: Option<StagingTransfer>) -> Vec<NowBrowserTransferCl
     close_all(&remaining, false)
 }
 
-fn close_all(stream_ids: &[u32], commit: bool) -> Vec<NowBrowserTransferCloseMsg> {
+fn close_all<'a>(stream_ids: impl IntoIterator<Item = &'a u32>, commit: bool) -> Vec<NowBrowserTransferCloseMsg> {
     stream_ids
-        .iter()
+        .into_iter()
         .map(|&id| NowBrowserTransferCloseMsg::new(id, commit))
         .collect()
 }
