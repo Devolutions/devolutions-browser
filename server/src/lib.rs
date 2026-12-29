@@ -23,6 +23,8 @@ mod app;
 #[cfg(feature = "device-simulator")]
 mod device_simulator;
 #[cfg(feature = "runtime")]
+mod dvc_picker;
+#[cfg(feature = "runtime")]
 mod egfx;
 #[cfg(feature = "runtime")]
 mod frames;

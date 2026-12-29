@@ -262,6 +262,25 @@ impl Chrome {
         self.toolbar.set_caption_inset(inset);
     }
 
+    /// Stores a decoded server-sent PNG favicon under `image_id` and refreshes the tab strip.
+    pub fn put_favicon_image(&mut self, image_id: u32, png: &[u8]) {
+        if self.favicons.put_image(image_id, png) {
+            self.sync();
+        }
+    }
+
+    /// Evicts a cached server-sent favicon and refreshes the tab strip.
+    pub fn delete_favicon_image(&mut self, image_id: u32) {
+        self.favicons.delete_image(image_id);
+        self.sync();
+    }
+
+    /// Clears all server-sent favicons (e.g. on channel close or resync) and refreshes the tab strip.
+    pub fn clear_favicon_images(&mut self) {
+        self.favicons.clear_images();
+        self.sync();
+    }
+
     fn allocate(&mut self) {
         let (width, height) = self.size();
         self.pixels = vec![0; usize::try_from(u64::from(width) * u64::from(height) * 4).expect("fits memory")];
@@ -415,6 +434,12 @@ impl Chrome {
     pub fn active_is_blank(&self) -> bool {
         self.active()
             .is_some_and(|tab| tab.url.is_empty() || tab.url == BLANK_PAGE)
+    }
+
+    /// Whether the active tab's renderer process has crashed.
+    pub fn active_crashed(&self) -> bool {
+        self.active()
+            .is_some_and(|tab| tab.state.contains(NowBrowserTabFlags::CRASHED))
     }
 
     /// Number of currently open tabs.
@@ -636,7 +661,7 @@ impl Chrome {
                 loading: tab.state.contains(NowBrowserTabFlags::LOADING),
                 active: tab.state.contains(NowBrowserTabFlags::ACTIVE),
                 pinned: tab.state.contains(NowBrowserTabFlags::PINNED),
-                favicon: self.favicons.for_url(&tab.url),
+                favicon: self.favicons.for_tab(tab.favicon, &tab.url),
                 audio: if tab.state.contains(NowBrowserTabFlags::MUTED) {
                     TabAudio::Muted
                 } else if tab.state.contains(NowBrowserTabFlags::AUDIBLE) {

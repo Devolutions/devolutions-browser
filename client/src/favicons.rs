@@ -26,13 +26,49 @@ const PALETTE: [[u8; 3]; 12] = [
     [0x88, 0x17, 0x98], // plum
 ];
 
-/// Caches generated per-host [`Favicon`] bitmaps so unchanged tabs incur zero allocation or redraw.
+/// Caches server-sent PNG favicons (from `NOW_BROWSER_IMAGE_PUT_MSG`) and falls back to generated per-host monogram
+/// [`Favicon`] bitmaps when a tab has no cached favicon.
 #[derive(Default)]
 pub struct FaviconCache {
     by_host: HashMap<String, Favicon>,
+    by_image_id: HashMap<u32, Favicon>,
 }
 
 impl FaviconCache {
+    /// Decodes a server-sent PNG image and stores it under `image_id`.
+    pub fn put_image(&mut self, image_id: u32, png: &[u8]) -> bool {
+        let Some(icon) = decode_png_favicon(image_id, png) else {
+            return false;
+        };
+        if self.by_image_id.len() >= MAX_ENTRIES && !self.by_image_id.contains_key(&image_id) {
+            let remove_count = MAX_ENTRIES / 2;
+            let keys: Vec<u32> = self.by_image_id.keys().take(remove_count).copied().collect();
+            for key in keys {
+                self.by_image_id.remove(&key);
+            }
+        }
+        self.by_image_id.insert(image_id, icon);
+        true
+    }
+
+    pub fn delete_image(&mut self, image_id: u32) {
+        self.by_image_id.remove(&image_id);
+    }
+
+    pub fn clear_images(&mut self) {
+        self.by_image_id.clear();
+    }
+
+    /// Returns the real server-sent favicon for `image_id` when present, else falls back to a host monogram.
+    pub fn for_tab(&mut self, image_id: u32, url: &str) -> Option<Favicon> {
+        if image_id != 0
+            && let Some(icon) = self.by_image_id.get(&image_id)
+        {
+            return Some(icon.clone());
+        }
+        self.for_url(url)
+    }
+
     /// Returns a favicon for `url`, or `None` for internal/blank URLs that should keep the default icon.
     pub fn for_url(&mut self, url: &str) -> Option<Favicon> {
         let host = normalized_host(url)?;
@@ -151,6 +187,40 @@ fn build_monogram_favicon(host: &str) -> Option<Favicon> {
     Favicon::from_rgba(hash, SIZE, SIZE, &rgba)
 }
 
+/// Decodes a re-encoded PNG sent via `NOW_BROWSER_IMAGE_PUT_MSG` into a [`Favicon`] RGBA bitmap.
+fn decode_png_favicon(image_id: u32, bytes: &[u8]) -> Option<Favicon> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::STRIP_16 | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let buffer_size = reader.output_buffer_size()?;
+    if buffer_size == 0 || buffer_size > 1024 * 1024 {
+        return None;
+    }
+    let mut raw = vec![0u8; buffer_size];
+    let info = reader.next_frame(&mut raw).ok()?;
+    if info.width == 0 || info.height == 0 || info.width > 1024 || info.height > 1024 {
+        return None;
+    }
+    let data = &raw[..info.buffer_size()];
+    let rgba: Vec<u8> = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .chunks_exact(3)
+            .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 0xFF])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => data
+            .chunks_exact(2)
+            .flat_map(|ga| [ga[0], ga[0], ga[0], ga[1]])
+            .collect(),
+        png::ColorType::Grayscale => data.iter().flat_map(|&g| [g, g, g, 0xFF]).collect(),
+        png::ColorType::Indexed => return None,
+    };
+    let key = (1u64 << 63) | u64::from(image_id);
+    Favicon::from_rgba(key, info.width, info.height, &rgba)
+}
+
 /// 5x7 bitmap glyphs for uppercase ASCII letters and digits.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
@@ -230,5 +300,27 @@ mod tests {
             assert!(cache.for_url(&format!("https://site-{i}.example")).is_some());
         }
         assert!(cache.by_host.len() <= MAX_ENTRIES);
+    }
+
+    #[test]
+    fn cache_decodes_server_png_favicons_and_falls_back_when_deleted() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255])
+                .expect("pixels");
+        }
+        let mut cache = FaviconCache::default();
+        assert!(cache.put_image(7, &png_bytes));
+        assert!(!cache.put_image(8, b"not a png"));
+        let from_image = cache.for_tab(7, "https://example.com").expect("server favicon");
+        let monogram = cache.for_tab(0, "https://example.com").expect("monogram");
+        assert_ne!(from_image, monogram);
+        cache.delete_image(7);
+        assert_eq!(cache.for_tab(7, "https://example.com"), Some(monogram));
     }
 }

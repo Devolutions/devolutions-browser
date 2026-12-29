@@ -17,6 +17,7 @@ mod now;
 mod omnibox;
 mod overlays;
 mod panels;
+mod picker;
 mod prompts;
 mod session;
 mod settings;

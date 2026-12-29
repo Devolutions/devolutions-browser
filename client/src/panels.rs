@@ -8,13 +8,16 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use devolutions_browser_chrome::{HistoryButton, Theme};
+use now_browser_pdu::now_proto_pdu::NowGuid;
 use now_browser_pdu::{
-    NowBrowserDownloadAction, NowBrowserDownloadState, NowBrowserDownloadStateMsg, NowBrowserTabHistoryRspMsg,
+    NowBrowserDownloadAction, NowBrowserDownloadState, NowBrowserDownloadStateMsg, NowBrowserExternalKind,
+    NowBrowserIndicators, NowBrowserNotificationShowMsg, NowBrowserOpenExternalReqMsg, NowBrowserPopupItem,
+    NowBrowserPopupItemFlags, NowBrowserPopupItemType, NowBrowserPopupShowMsg, NowBrowserTabHistoryRspMsg,
 };
 use rustolonia::{
     AppScope, AsControl, Border, Button, Color, CornerRadius, FontWeight, HorizontalAlignment, Key, KeyModifiers,
-    MenuFlyout, MenuItem, NavigationMethod, Orientation, Paint, PlacementMode, ProgressBar, ScrollViewer, StackPanel,
-    TextBlock, TextBox, TextWrapping, ThemeVariantScope, Thickness, VerticalAlignment,
+    MenuFlyout, MenuItem, NavigationMethod, Orientation, Paint, Panel, PlacementMode, ProgressBar, ScrollViewer,
+    StackPanel, TextBlock, TextBox, TextWrapping, ThemeVariantScope, Thickness, VerticalAlignment,
 };
 
 use crate::storage::DownloadRecord;
@@ -984,6 +987,772 @@ impl HistoryMenu {
     }
 }
 
+/// Maximum number of items rendered per level in a native page context menu.
+const CONTEXT_MENU_SLOTS: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContextMenuAction {
+    Select(u32),
+    EnterSubmenu(u32),
+    Back,
+}
+
+struct ContextMenuSlot {
+    separator: Border,
+    button: Button,
+    label: TextBlock,
+    action: Rc<Cell<Option<ContextMenuAction>>>,
+}
+
+/// Items belonging to `parent_id` (`0` for root) in display order.
+fn menu_level_items(items: &[NowBrowserPopupItem], parent_id: u32) -> Vec<&NowBrowserPopupItem> {
+    items.iter().filter(|item| item.parent_id == parent_id).collect()
+}
+
+fn render_context_menu_level(
+    slots: &[ContextMenuSlot],
+    items: &[NowBrowserPopupItem],
+    parent_id: u32,
+) -> rustolonia::Result<usize> {
+    let mut shown = 0usize;
+    if parent_id != 0
+        && let Some(slot) = slots.get(shown)
+    {
+        slot.separator.set_visible(false)?;
+        slot.label.set_text("\u{2039} Back")?;
+        slot.button.set_opacity(1.0)?;
+        slot.button.set_hit_test_visible(true)?;
+        slot.button.set_visible(true)?;
+        slot.action.set(Some(ContextMenuAction::Back));
+        shown += 1;
+    }
+    for item in menu_level_items(items, parent_id) {
+        let Some(slot) = slots.get(shown) else {
+            break;
+        };
+        if item.item_type == NowBrowserPopupItemType::SEPARATOR {
+            slot.separator.set_visible(true)?;
+            slot.button.set_visible(false)?;
+            slot.action.set(None);
+        } else {
+            let checked = item.flags.contains(NowBrowserPopupItemFlags::CHECKED);
+            let enabled = item.flags.contains(NowBrowserPopupItemFlags::ENABLED);
+            let is_submenu = item.item_type == NowBrowserPopupItemType::SUBMENU;
+            let prefix = if checked { "\u{2713} " } else { "" };
+            let suffix = if is_submenu { "  \u{25B8}" } else { "" };
+            let text = if item.accelerator.is_empty() {
+                format!("{prefix}{}{suffix}", item.label)
+            } else {
+                format!("{prefix}{}    {}{suffix}", item.label, item.accelerator)
+            };
+            slot.separator.set_visible(false)?;
+            slot.label.set_text(&text)?;
+            slot.button.set_opacity(if enabled { 1.0 } else { 0.45 })?;
+            slot.button.set_hit_test_visible(enabled)?;
+            slot.button.set_visible(true)?;
+            let action = if !enabled {
+                None
+            } else if is_submenu {
+                Some(ContextMenuAction::EnterSubmenu(item.item_id))
+            } else {
+                Some(ContextMenuAction::Select(item.item_id))
+            };
+            slot.action.set(action);
+        }
+        shown += 1;
+    }
+    for slot in &slots[shown..] {
+        slot.separator.set_visible(false)?;
+        slot.button.set_visible(false)?;
+        slot.action.set(None);
+    }
+    Ok(shown)
+}
+
+/// Native page context menu rendered for `NOW_BROWSER_POPUP_SHOW_MSG` (`CONTEXT_MENU`), including nested submenus.
+///
+/// Always reports either `Some(item_id)` on selection or `None` on backdrop click / Escape so the server's CEF
+/// context-menu callback is never left dangling.
+pub struct PageContextMenu {
+    root: Panel,
+    menu: Border,
+    theme_scope: ThemeVariantScope,
+    slots: Rc<Vec<ContextMenuSlot>>,
+    items: Rc<RefCell<Vec<NowBrowserPopupItem>>>,
+    parent_stack: Rc<RefCell<Vec<u32>>>,
+    active_popup: Rc<Cell<Option<u32>>>,
+    on_result: Rc<dyn Fn(u32, Option<u32>)>,
+}
+
+impl PageContextMenu {
+    pub fn new(scope: &AppScope, on_result: Rc<dyn Fn(u32, Option<u32>)>) -> rustolonia::Result<Self> {
+        let root = Panel::new()?;
+        root.set_visible(false)?;
+        let active_popup: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
+        let items: Rc<RefCell<Vec<NowBrowserPopupItem>>> = Rc::new(RefCell::new(Vec::new()));
+        let parent_stack: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let backdrop = Button::new()?;
+        backdrop.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
+        backdrop.set_vertical_alignment(VerticalAlignment::Stretch)?;
+        backdrop.set_background(Some(Paint::from(Color::argb(0, 0, 0, 0))))?;
+        backdrop.set_border_thickness(Thickness::uniform(0.0))?;
+        backdrop.set_corner_radius(CornerRadius::uniform(0.0))?;
+        {
+            let root_ref = root.clone();
+            let active = Rc::clone(&active_popup);
+            let items = Rc::clone(&items);
+            let parent_stack = Rc::clone(&parent_stack);
+            let on_result = Rc::clone(&on_result);
+            backdrop.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                items.borrow_mut().clear();
+                parent_stack.borrow_mut().clear();
+                if let Some(popup_id) = active.take() {
+                    on_result(popup_id, None);
+                }
+            })?;
+        }
+        root.children()?.add(backdrop)?;
+
+        let list = StackPanel::new()?;
+        list.set_orientation(Orientation::Vertical)?;
+        list.set_spacing(2.0)?;
+        list.set_min_width(180.0)?;
+        list.set_max_width(320.0)?;
+
+        let mut raw_slots = Vec::with_capacity(CONTEXT_MENU_SLOTS);
+        for _ in 0..CONTEXT_MENU_SLOTS {
+            let separator = Border::new()?;
+            separator.set_height(1.0)?;
+            separator.set_margin(Thickness::new(6.0, 4.0, 6.0, 4.0))?;
+            separator.set_background(Some(Paint::from(Color::rgb(0xD0, 0xD0, 0xD0))))?;
+            separator.set_visible(false)?;
+
+            let label = text(13.0, INK)?;
+            label.set_horizontal_alignment(HorizontalAlignment::Left)?;
+
+            let button = Button::new()?;
+            button.set_content(&label)?;
+            button.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
+            button.set_padding(Thickness::new(10.0, 5.0, 10.0, 5.0))?;
+            button.set_background(Some(Paint::from(Color::argb(0, 0, 0, 0))))?;
+            button.set_border_thickness(Thickness::uniform(0.0))?;
+            button.set_visible(false)?;
+
+            list.children()?.add(separator.clone())?;
+            list.children()?.add(button.clone())?;
+            raw_slots.push(ContextMenuSlot {
+                separator,
+                button,
+                label,
+                action: Rc::new(Cell::new(None)),
+            });
+        }
+        let slots = Rc::new(raw_slots);
+        for slot in slots.iter() {
+            let root_ref = root.clone();
+            let active = Rc::clone(&active_popup);
+            let slots_ref = Rc::clone(&slots);
+            let items_ref = Rc::clone(&items);
+            let stack_ref = Rc::clone(&parent_stack);
+            let action_cell = Rc::clone(&slot.action);
+            let on_result = Rc::clone(&on_result);
+            slot.button.on_click(scope, move |()| match action_cell.get() {
+                Some(ContextMenuAction::Select(item_id)) => {
+                    if let Some(popup_id) = active.take() {
+                        let _ = root_ref.set_visible(false);
+                        items_ref.borrow_mut().clear();
+                        stack_ref.borrow_mut().clear();
+                        on_result(popup_id, Some(item_id));
+                    }
+                }
+                Some(ContextMenuAction::EnterSubmenu(submenu_id)) => {
+                    stack_ref.borrow_mut().push(submenu_id);
+                    let _ = render_context_menu_level(&slots_ref, &items_ref.borrow(), submenu_id);
+                }
+                Some(ContextMenuAction::Back) => {
+                    let parent = {
+                        let mut stack = stack_ref.borrow_mut();
+                        stack.pop();
+                        stack.last().copied().unwrap_or(0)
+                    };
+                    let _ = render_context_menu_level(&slots_ref, &items_ref.borrow(), parent);
+                }
+                None => {}
+            })?;
+        }
+
+        let (menu, theme_scope) = card(&list, Thickness::uniform(6.0))?;
+        menu.set_horizontal_alignment(HorizontalAlignment::Left)?;
+        menu.set_vertical_alignment(VerticalAlignment::Top)?;
+        menu.set_visible(true)?;
+        root.children()?.add(menu.clone())?;
+
+        Ok(Self {
+            root,
+            menu,
+            theme_scope,
+            slots,
+            items,
+            parent_stack,
+            active_popup,
+            on_result,
+        })
+    }
+
+    pub fn root(&self) -> &Panel {
+        &self.root
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, _, _, _, border, _) = theme_palette(theme);
+        for slot in self.slots.iter() {
+            slot.label.set_foreground(Some(Paint::from(ink)))?;
+            slot.separator.set_background(Some(Paint::from(border)))?;
+        }
+        apply_card_theme(&self.menu, &self.theme_scope, theme)
+    }
+
+    pub fn show(
+        &self,
+        popup: &NowBrowserPopupShowMsg,
+        x_dip: f64,
+        y_dip: f64,
+        window_w_dip: f64,
+        window_h_dip: f64,
+    ) -> rustolonia::Result<()> {
+        *self.items.borrow_mut() = popup.items.clone();
+        self.parent_stack.borrow_mut().clear();
+        let shown = render_context_menu_level(&self.slots, &popup.items, 0)?;
+        if shown == 0 {
+            self.hide()?;
+            (self.on_result)(popup.popup_id, None);
+            return Ok(());
+        }
+        #[expect(clippy::cast_precision_loss, reason = "menu item count is <= 32")]
+        let est_height = (shown as f64 * 30.0 + 16.0).min(window_h_dip - 16.0).max(40.0);
+        let left = x_dip.clamp(8.0, (window_w_dip - 220.0).max(8.0));
+        let top = y_dip.clamp(8.0, (window_h_dip - est_height).max(8.0));
+        self.menu.set_margin(Thickness::new(left, top, 8.0, 8.0))?;
+        self.active_popup.set(Some(popup.popup_id));
+        self.root.set_visible(true)
+    }
+
+    pub fn hide(&self) -> rustolonia::Result<()> {
+        self.active_popup.set(None);
+        self.items.borrow_mut().clear();
+        self.parent_stack.borrow_mut().clear();
+        self.root.set_visible(false)
+    }
+
+    pub fn hide_if(&self, popup_id: u32) -> rustolonia::Result<()> {
+        if self.active_popup.get() == Some(popup_id) {
+            self.hide()?;
+        }
+        Ok(())
+    }
+
+    /// Cancels an active menu (e.g. on Escape) and notifies the server.
+    pub fn cancel(&self) -> rustolonia::Result<bool> {
+        let Some(popup_id) = self.active_popup.take() else {
+            return Ok(false);
+        };
+        self.items.borrow_mut().clear();
+        self.parent_stack.borrow_mut().clear();
+        self.root.set_visible(false)?;
+        (self.on_result)(popup_id, None);
+        Ok(true)
+    }
+}
+
+/// Formats active media/sensor indicators for the trusted chrome badge.
+pub fn indicator_summary(indicators: NowBrowserIndicators, origin: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    if indicators.contains(NowBrowserIndicators::CAMERA) {
+        parts.push("Camera");
+    }
+    if indicators.contains(NowBrowserIndicators::MICROPHONE) {
+        parts.push("Microphone");
+    }
+    if indicators.contains(NowBrowserIndicators::SCREEN_CAPTURE) {
+        parts.push("Screen");
+    }
+    if indicators.contains(NowBrowserIndicators::LOCATION) {
+        parts.push("Location");
+    }
+    if indicators.contains(NowBrowserIndicators::DEVICE) {
+        parts.push("Device");
+    }
+    if indicators.contains(NowBrowserIndicators::MIDI) {
+        parts.push("MIDI");
+    }
+    if indicators.contains(NowBrowserIndicators::CAPTURED) {
+        parts.push("Captured");
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let joined = parts.join(" \u{00B7} ");
+    if origin.is_empty() {
+        Some(format!("{joined} active"))
+    } else {
+        Some(format!("{joined} active \u{2014} {origin}"))
+    }
+}
+
+/// Non-interactive trusted indicator pill showing active camera, microphone, or location access for the active tab.
+pub struct IndicatorBadge {
+    root: Border,
+    text: TextBlock,
+}
+
+impl IndicatorBadge {
+    pub fn new() -> rustolonia::Result<Self> {
+        let text = text(12.0, Color::rgb(0xFF, 0xFF, 0xFF))?;
+        text.set_font_weight(FontWeight::DemiBold)?;
+        let root = Border::new()?;
+        root.set_child(&text)?;
+        root.set_padding(Thickness::new(10.0, 4.0, 10.0, 4.0))?;
+        root.set_corner_radius(CornerRadius::uniform(12.0))?;
+        root.set_background(Some(Paint::from(Color::argb(0xE8, 0xC5, 0x22, 0x1F))))?;
+        root.set_box_shadow("0 2 8 0 #40000000")?;
+        root.set_horizontal_alignment(HorizontalAlignment::Left)?;
+        root.set_vertical_alignment(VerticalAlignment::Top)?;
+        root.set_hit_test_visible(false)?;
+        root.set_visible(false)?;
+        Ok(Self { root, text })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    pub fn show(&self, summary: Option<&str>, top_dip: f64) -> rustolonia::Result<()> {
+        self.root.set_margin(Thickness::new(16.0, top_dip + 8.0, 16.0, 8.0))?;
+        if let Some(summary) = summary {
+            self.text.set_text(summary)?;
+        }
+        self.root.set_visible(summary.is_some())
+    }
+}
+
+/// Schemes forbidden for `NOW_BROWSER_OPEN_EXTERNAL_REQ_MSG` handoff per the NOW-BROWSER specification.
+const FORBIDDEN_EXTERNAL_SCHEMES: &[&str] = &[
+    "http",
+    "https",
+    "javascript",
+    "data",
+    "blob",
+    "filesystem",
+    "file",
+    "vbscript",
+    "ms-msdt",
+    "search-ms",
+    "ms-appinstaller",
+    "chrome",
+    "devtools",
+    "about",
+    "view-source",
+    "ws",
+    "wss",
+];
+
+/// Validates that `url` uses a syntactically valid custom external scheme allowed for local OS handoff.
+pub fn is_safe_external_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.is_empty() || rest.is_empty() {
+        return false;
+    }
+    let mut bytes = scheme.bytes();
+    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')) {
+        return false;
+    }
+    let lower = scheme.to_ascii_lowercase();
+    !FORBIDDEN_EXTERNAL_SCHEMES.contains(&lower.as_str())
+}
+
+/// Validates that `url` is safe for local OS handoff of `kind`:
+/// - `EXTERNAL_PROTOCOL`: custom non-web protocol scheme (rejecting `http`, `https`, `file`, `javascript`, etc.).
+/// - `CLIENT_BROWSER`: strictly `http://` or `https://` with no control characters.
+pub fn is_safe_handoff_url(kind: NowBrowserExternalKind, url: &str) -> bool {
+    if kind == NowBrowserExternalKind::CLIENT_BROWSER {
+        if url.is_empty() || url.chars().any(char::is_control) {
+            return false;
+        }
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return false;
+        };
+        return !rest.is_empty() && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"));
+    }
+    is_safe_external_url(url)
+}
+
+/// Launches a validated handoff URL with the local OS handler or default browser.
+pub fn launch_handoff_url(kind: NowBrowserExternalKind, url: &str) -> bool {
+    if !is_safe_handoff_url(kind, url) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{PCWSTR, w};
+
+        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `wide` is NUL-terminated for the duration of `ShellExecuteW`, and `url` was validated by
+        // `is_safe_handoff_url` for the negotiated `kind`.
+        let result = unsafe { ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL) };
+        (result.0 as isize) > 32
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
+    }
+}
+
+/// Confirmation card for `NOW_BROWSER_OPEN_EXTERNAL_REQ_MSG` before handing a link to a local application or browser.
+pub struct ExternalHandoffCard {
+    root: Border,
+    theme_scope: ThemeVariantScope,
+    title: TextBlock,
+    detail: TextBlock,
+    open_button: Button,
+    pending: Rc<RefCell<Option<(u32, NowBrowserExternalKind, String)>>>,
+    on_decision: Rc<dyn Fn(u32, NowBrowserExternalKind, String, bool)>,
+}
+
+impl ExternalHandoffCard {
+    pub fn new(
+        scope: &AppScope,
+        on_decision: Rc<dyn Fn(u32, NowBrowserExternalKind, String, bool)>,
+    ) -> rustolonia::Result<Self> {
+        let title = text(14.0, INK)?;
+        title.set_font_weight(FontWeight::DemiBold)?;
+        let detail = text(12.0, MUTED)?;
+        detail.set_text_wrapping(TextWrapping::Wrap)?;
+        detail.set_max_width(420.0)?;
+
+        let pending: Rc<RefCell<Option<(u32, NowBrowserExternalKind, String)>>> = Rc::new(RefCell::new(None));
+
+        let cancel = Button::new()?;
+        cancel.set_content_text("Cancel")?;
+        let open = Button::new()?;
+        open.set_content_text("Open application")?;
+
+        let buttons = StackPanel::new()?;
+        buttons.set_orientation(Orientation::Horizontal)?;
+        buttons.set_spacing(8.0)?;
+        buttons.set_horizontal_alignment(HorizontalAlignment::Right)?;
+        buttons.children()?.add(cancel.clone())?;
+        buttons.children()?.add(open.clone())?;
+
+        let column = StackPanel::new()?;
+        column.set_orientation(Orientation::Vertical)?;
+        column.set_spacing(8.0)?;
+        column.set_max_width(440.0)?;
+        column.children()?.add(title.clone())?;
+        column.children()?.add(detail.clone())?;
+        column.children()?.add(buttons)?;
+
+        let (root, theme_scope) = card(&column, Thickness::uniform(14.0))?;
+        root.set_horizontal_alignment(HorizontalAlignment::Center)?;
+        root.set_vertical_alignment(VerticalAlignment::Top)?;
+
+        {
+            let root_ref = root.clone();
+            let pending = Rc::clone(&pending);
+            let on_decision = Rc::clone(&on_decision);
+            cancel.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some((request_id, kind, url)) = pending.borrow_mut().take() {
+                    on_decision(request_id, kind, url, false);
+                }
+            })?;
+        }
+        {
+            let root_ref = root.clone();
+            let pending = Rc::clone(&pending);
+            let on_decision = Rc::clone(&on_decision);
+            open.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some((request_id, kind, url)) = pending.borrow_mut().take() {
+                    on_decision(request_id, kind, url, true);
+                }
+            })?;
+        }
+
+        Ok(Self {
+            root,
+            theme_scope,
+            title,
+            detail,
+            open_button: open,
+            pending,
+            on_decision,
+        })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, muted, _, _, _, _) = theme_palette(theme);
+        self.title.set_foreground(Some(Paint::from(ink)))?;
+        self.detail.set_foreground(Some(Paint::from(muted)))?;
+        apply_card_theme(&self.root, &self.theme_scope, theme)
+    }
+
+    pub fn show(&self, request: &NowBrowserOpenExternalReqMsg, top_dip: f64) -> rustolonia::Result<()> {
+        // Deny any previously pending handoff before replacing it.
+        if let Some((prev_id, prev_kind, prev_url)) = self.pending.borrow_mut().take() {
+            (self.on_decision)(prev_id, prev_kind, prev_url, false);
+        }
+        let site = if request.origin.display.is_empty() {
+            "This page"
+        } else {
+            &request.origin.display
+        };
+        if request.kind == NowBrowserExternalKind::CLIENT_BROWSER {
+            self.title.set_text("Open link in local browser?")?;
+            self.detail.set_text(format!(
+                "Open this link from {site} in your local browser:\n{}",
+                request.url
+            ))?;
+            self.open_button.set_content_text("Open in browser")?;
+        } else {
+            let scheme = request.url.split(':').next().unwrap_or("external");
+            self.title.set_text(format!("Open {scheme}: link?"))?;
+            self.detail.set_text(format!(
+                "{site} wants to open an external application:\n{}",
+                request.url
+            ))?;
+            self.open_button.set_content_text("Open application")?;
+        }
+        self.root.set_margin(Thickness::new(16.0, top_dip + 12.0, 16.0, 16.0))?;
+        *self.pending.borrow_mut() = Some((request.request_id, request.kind, request.url.clone()));
+        self.root.set_visible(true)
+    }
+
+    pub fn clear(&self) -> rustolonia::Result<()> {
+        *self.pending.borrow_mut() = None;
+        self.root.set_visible(false)
+    }
+
+    pub fn cancel(&self) -> rustolonia::Result<bool> {
+        let Some((request_id, kind, url)) = self.pending.borrow_mut().take() else {
+            return Ok(false);
+        };
+        self.root.set_visible(false)?;
+        (self.on_decision)(request_id, kind, url, false);
+        Ok(true)
+    }
+}
+
+/// Floating web notification toast shown in the bottom-right corner for `NOW_BROWSER_NOTIFICATION_SHOW_MSG`.
+pub struct NotificationToast {
+    root: Border,
+    theme_scope: ThemeVariantScope,
+    origin: TextBlock,
+    title: TextBlock,
+    body: TextBlock,
+    active: Rc<Cell<Option<(NowGuid, u32)>>>,
+}
+
+impl NotificationToast {
+    /// Builds the toast, hidden; `on_action(id, tab_id, clicked)` fires with `clicked = true` when the user clicks
+    /// the toast and `clicked = false` when the user dismisses it.
+    pub fn new(scope: &AppScope, on_action: Rc<dyn Fn(NowGuid, u32, bool)>) -> rustolonia::Result<Self> {
+        let origin = text(11.0, MUTED)?;
+        let title = text(13.0, INK)?;
+        title.set_font_weight(FontWeight::DemiBold)?;
+        let body = text(12.0, MUTED)?;
+        body.set_text_wrapping(TextWrapping::Wrap)?;
+        body.set_max_width(300.0)?;
+
+        let active: Rc<Cell<Option<(NowGuid, u32)>>> = Rc::new(Cell::new(None));
+
+        let close = Button::new()?;
+        close.set_content_text("\u{2715}")?;
+        close.set_tool_tip_tip("Dismiss")?;
+        close.set_min_width(28.0)?;
+
+        let header = StackPanel::new()?;
+        header.set_orientation(Orientation::Horizontal)?;
+        header.set_spacing(8.0)?;
+        origin.set_width(260.0)?;
+        origin.set_vertical_alignment(VerticalAlignment::Center)?;
+        header.children()?.add(origin.clone())?;
+        header.children()?.add(close.clone())?;
+
+        let content_col = StackPanel::new()?;
+        content_col.set_orientation(Orientation::Vertical)?;
+        content_col.set_spacing(3.0)?;
+        content_col.children()?.add(title.clone())?;
+        content_col.children()?.add(body.clone())?;
+
+        let click_body = Button::new()?;
+        click_body.set_content(&content_col)?;
+        click_body.set_horizontal_alignment(HorizontalAlignment::Stretch)?;
+        click_body.set_background(Some(Paint::from(Color::argb(0, 0, 0, 0))))?;
+        click_body.set_border_thickness(Thickness::uniform(0.0))?;
+        click_body.set_padding(Thickness::uniform(2.0))?;
+
+        let column = StackPanel::new()?;
+        column.set_orientation(Orientation::Vertical)?;
+        column.set_spacing(4.0)?;
+        column.set_max_width(320.0)?;
+        column.children()?.add(header)?;
+        column.children()?.add(click_body.clone())?;
+
+        let (root, theme_scope) = card(&column, Thickness::uniform(12.0))?;
+        root.set_horizontal_alignment(HorizontalAlignment::Right)?;
+        root.set_vertical_alignment(VerticalAlignment::Bottom)?;
+        root.set_margin(Thickness::new(16.0, 16.0, 16.0, 16.0))?;
+
+        {
+            let root_ref = root.clone();
+            let active = Rc::clone(&active);
+            let on_action = Rc::clone(&on_action);
+            close.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some((id, tab_id)) = active.take() {
+                    on_action(id, tab_id, false);
+                }
+            })?;
+        }
+        {
+            let root_ref = root.clone();
+            let active = Rc::clone(&active);
+            let on_action = Rc::clone(&on_action);
+            click_body.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some((id, tab_id)) = active.take() {
+                    on_action(id, tab_id, true);
+                }
+            })?;
+        }
+
+        Ok(Self {
+            root,
+            theme_scope,
+            origin,
+            title,
+            body,
+            active,
+        })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, muted, _, _, _, _) = theme_palette(theme);
+        self.origin.set_foreground(Some(Paint::from(muted)))?;
+        self.title.set_foreground(Some(Paint::from(ink)))?;
+        self.body.set_foreground(Some(Paint::from(muted)))?;
+        apply_card_theme(&self.root, &self.theme_scope, theme)
+    }
+
+    pub fn show(&self, msg: &NowBrowserNotificationShowMsg) -> rustolonia::Result<()> {
+        let site = if msg.origin.display.is_empty() {
+            "Notification"
+        } else {
+            &msg.origin.display
+        };
+        self.origin.set_text(site)?;
+        self.title.set_text(&msg.title)?;
+        self.body.set_text(&msg.body)?;
+        self.body.set_visible(!msg.body.is_empty())?;
+        self.active.set(Some((msg.notification_id, msg.tab_id)));
+        self.root.set_visible(true)
+    }
+
+    pub fn close_if(&self, id: NowGuid) -> rustolonia::Result<()> {
+        if self.active.get().is_some_and(|(shown, _)| shown == id) {
+            self.clear()?;
+        }
+        Ok(())
+    }
+
+    pub fn clear(&self) -> rustolonia::Result<()> {
+        self.active.set(None);
+        self.root.set_visible(false)
+    }
+}
+
+/// Centered recovery card displayed over the page when the active tab has `NOW_BROWSER_TAB_FLAG_CRASHED`.
+pub struct CrashedTabCard {
+    root: Border,
+    theme_scope: ThemeVariantScope,
+    title: TextBlock,
+    detail: TextBlock,
+}
+
+impl CrashedTabCard {
+    pub fn new(scope: &AppScope, on_reload: Rc<dyn Fn()>) -> rustolonia::Result<Self> {
+        let title = text(16.0, INK)?;
+        title.set_text("This tab has crashed")?;
+        title.set_font_weight(FontWeight::DemiBold)?;
+        let detail = text(13.0, MUTED)?;
+        detail.set_text("The page stopped responding unexpectedly. Reload the tab to try again.")?;
+        detail.set_text_wrapping(TextWrapping::Wrap)?;
+        detail.set_max_width(360.0)?;
+
+        let reload = Button::new()?;
+        reload.set_content_text("Reload tab")?;
+        reload.set_horizontal_alignment(HorizontalAlignment::Right)?;
+        reload.on_click(scope, move |()| on_reload())?;
+
+        let column = StackPanel::new()?;
+        column.set_orientation(Orientation::Vertical)?;
+        column.set_spacing(10.0)?;
+        column.set_max_width(380.0)?;
+        column.children()?.add(title.clone())?;
+        column.children()?.add(detail.clone())?;
+        column.children()?.add(reload)?;
+
+        let (root, theme_scope) = card(&column, Thickness::uniform(20.0))?;
+        root.set_horizontal_alignment(HorizontalAlignment::Center)?;
+        root.set_vertical_alignment(VerticalAlignment::Center)?;
+        Ok(Self {
+            root,
+            theme_scope,
+            title,
+            detail,
+        })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, muted, _, _, _, _) = theme_palette(theme);
+        self.title.set_foreground(Some(Paint::from(ink)))?;
+        self.detail.set_foreground(Some(Paint::from(muted)))?;
+        apply_card_theme(&self.root, &self.theme_scope, theme)
+    }
+
+    pub fn show(&self, visible: bool) -> rustolonia::Result<()> {
+        self.root.set_visible(visible)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use now_browser_pdu::{NowBrowserHistoryEntry, NowBrowserOrigin};
@@ -1137,5 +1906,94 @@ mod tests {
         assert_eq!(match_count(7, 3), "3/7");
         assert_eq!(match_count(7, 0), "7 matches", "nothing selected yet");
         assert_eq!(match_count(1, 0), "1 match");
+    }
+
+    #[test]
+    fn safe_external_url_filters_dangerous_and_http_schemes() {
+        assert!(is_safe_external_url("mailto:support@devolutions.net"));
+        assert!(is_safe_external_url("rdm://open?id=42"));
+        assert!(is_safe_external_url("vscode+insiders://file/foo"));
+        assert!(!is_safe_external_url("https://example.com"));
+        assert!(!is_safe_external_url("http://example.com"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("file:///etc/passwd"));
+        assert!(!is_safe_external_url("ms-msdt:/id/PCWDiagnostic"));
+        assert!(!is_safe_external_url("search-ms:query=foo"));
+        assert!(!is_safe_external_url("ms-appinstaller:?source=evil"));
+        assert!(!is_safe_external_url("mailto:a@b\r\nc"));
+        assert!(!is_safe_external_url("123bad:foo"));
+        assert!(!is_safe_external_url("mailto:"));
+        assert!(is_safe_handoff_url(
+            NowBrowserExternalKind::CLIENT_BROWSER,
+            "https://devolutions.net/docs"
+        ));
+        assert!(is_safe_handoff_url(
+            NowBrowserExternalKind::CLIENT_BROWSER,
+            "http://example.com"
+        ));
+        assert!(!is_safe_handoff_url(
+            NowBrowserExternalKind::CLIENT_BROWSER,
+            "file:///etc/passwd"
+        ));
+        assert!(!is_safe_handoff_url(
+            NowBrowserExternalKind::CLIENT_BROWSER,
+            "mailto:a@b.com"
+        ));
+    }
+
+    #[test]
+    fn indicator_summary_formats_active_resources() {
+        assert_eq!(indicator_summary(NowBrowserIndicators::empty(), "meet.test"), None);
+        assert_eq!(
+            indicator_summary(
+                NowBrowserIndicators::CAMERA | NowBrowserIndicators::MICROPHONE,
+                "meet.test",
+            ),
+            Some("Camera \u{00B7} Microphone active \u{2014} meet.test".to_owned())
+        );
+        assert_eq!(
+            indicator_summary(NowBrowserIndicators::LOCATION, ""),
+            Some("Location active".to_owned())
+        );
+    }
+
+    #[test]
+    fn context_menu_level_items_filters_by_parent_submenu() {
+        let items = vec![
+            NowBrowserPopupItem {
+                item_id: 1,
+                parent_id: 0,
+                item_type: NowBrowserPopupItemType::COMMAND,
+                flags: NowBrowserPopupItemFlags::ENABLED,
+                icon: 0,
+                label: "Back".to_owned(),
+                sublabel: String::new(),
+                accelerator: String::new(),
+            },
+            NowBrowserPopupItem {
+                item_id: 2,
+                parent_id: 0,
+                item_type: NowBrowserPopupItemType::SUBMENU,
+                flags: NowBrowserPopupItemFlags::ENABLED,
+                icon: 0,
+                label: "More tools".to_owned(),
+                sublabel: String::new(),
+                accelerator: String::new(),
+            },
+            NowBrowserPopupItem {
+                item_id: 3,
+                parent_id: 2,
+                item_type: NowBrowserPopupItemType::COMMAND,
+                flags: NowBrowserPopupItemFlags::ENABLED,
+                icon: 0,
+                label: "Inspect".to_owned(),
+                sublabel: String::new(),
+                accelerator: String::new(),
+            },
+        ];
+        let root_ids: Vec<u32> = menu_level_items(&items, 0).iter().map(|i| i.item_id).collect();
+        let sub_ids: Vec<u32> = menu_level_items(&items, 2).iter().map(|i| i.item_id).collect();
+        assert_eq!(root_ids, [1, 2]);
+        assert_eq!(sub_ids, [3]);
     }
 }

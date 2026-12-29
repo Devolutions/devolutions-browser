@@ -115,6 +115,7 @@ fn inferred_scheme(trimmed: &str) -> Option<&'static str> {
 /// Kind of autocomplete suggestion displayed under the address bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuggestionKind {
+    OpenTab,
     Bookmark,
     History,
     Url,
@@ -124,6 +125,7 @@ pub enum SuggestionKind {
 impl SuggestionKind {
     pub const fn badge(self) -> &'static str {
         match self {
+            Self::OpenTab => "Open tab",
             Self::Bookmark => "Bookmark",
             Self::History => "History",
             Self::Url => "Open",
@@ -227,6 +229,55 @@ pub fn suggest(
         out.push(suggestion);
     }
     out
+}
+
+/// Merges server-provided `NOW_BROWSER_OMNIBOX_RESULT_MSG` suggestions (such as matching open tabs or server history)
+/// into client-ranked suggestions without duplicating URLs.
+pub fn merge_server_suggestions(
+    mut local: Vec<Suggestion>,
+    server: &[now_browser_pdu::NowBrowserOmniboxSuggestion],
+    limit: usize,
+) -> Vec<Suggestion> {
+    use now_browser_pdu::NowBrowserOmniboxKind;
+
+    let mut seen: HashSet<String> = local.iter().map(|s| s.url.clone()).collect();
+    let mut open_tabs = Vec::new();
+    let mut extras = Vec::new();
+    for entry in server {
+        if entry.navigate_text.is_empty() || !seen.insert(entry.navigate_text.clone()) {
+            continue;
+        }
+        let kind = match entry.kind {
+            NowBrowserOmniboxKind::OPEN_TAB => SuggestionKind::OpenTab,
+            NowBrowserOmniboxKind::BOOKMARK => SuggestionKind::Bookmark,
+            NowBrowserOmniboxKind::HISTORY => SuggestionKind::History,
+            NowBrowserOmniboxKind::SEARCH => SuggestionKind::Search,
+            _ => SuggestionKind::Url,
+        };
+        let title = if entry.description.is_empty() {
+            entry.contents.clone()
+        } else {
+            entry.description.clone()
+        };
+        let suggestion = Suggestion {
+            kind,
+            title,
+            url: entry.navigate_text.clone(),
+        };
+        if kind == SuggestionKind::OpenTab {
+            open_tabs.push(suggestion);
+        } else {
+            extras.push(suggestion);
+        }
+    }
+    // Insert open-tab matches directly after the primary typed URL/search entry (index 1) so switching tabs is easy.
+    let insert_at = usize::from(!local.is_empty());
+    for (offset, tab_suggestion) in open_tabs.into_iter().enumerate() {
+        local.insert(insert_at + offset, tab_suggestion);
+    }
+    local.extend(extras);
+    local.truncate(limit);
+    local
 }
 
 fn match_score(needle: &str, url: &str, title: &str, bonus: u64) -> Option<u64> {

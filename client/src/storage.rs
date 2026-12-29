@@ -644,6 +644,19 @@ pub fn permission_key(permission: NowBrowserPermission) -> Option<&'static str> 
     }
 }
 
+/// Maps a stored permission key back to its NOW-BROWSER permission code.
+pub fn permission_from_key(key: &str) -> Option<NowBrowserPermission> {
+    match key {
+        "camera" => Some(NowBrowserPermission::CAMERA),
+        "microphone" => Some(NowBrowserPermission::MICROPHONE),
+        "location" => Some(NowBrowserPermission::LOCATION),
+        "notifications" => Some(NowBrowserPermission::NOTIFICATIONS),
+        "automatic_downloads" => Some(NowBrowserPermission::AUTOMATIC_DOWNLOADS),
+        "storage_access" => Some(NowBrowserPermission::STORAGE_ACCESS),
+        _ => None,
+    }
+}
+
 pub fn permission_display_label(key: &str) -> &str {
     match key {
         "camera" => "Camera",

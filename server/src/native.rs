@@ -91,6 +91,35 @@ pub enum Event {
     CopyText(String),
     /// Open the print dialog/offer for a tab from a context menu action.
     PrintTab(i32),
+    /// A tab's renderer process terminated.
+    Crashed(i32),
+    /// A tab's hovered tooltip text changed; empty hides it.
+    Tooltip(i32, String),
+    /// A tab's favicon was downloaded and re-encoded as PNG by CEF.
+    Favicon {
+        tab: i32,
+        width: u16,
+        height: u16,
+        png: Vec<u8>,
+    },
+    /// A page attempted to navigate to an external protocol scheme (such as `mailto:` or `tel:`).
+    ExternalProtocol {
+        tab: i32,
+        url: String,
+    },
+    /// The user chose "Open link in local browser" from the page context menu.
+    OpenInClientBrowser {
+        tab: i32,
+        url: String,
+    },
+    /// A tab began using a sensitive resource (camera, microphone, or location).
+    ResourceUsed {
+        tab: i32,
+        origin: String,
+        resource: now_browser_pdu::NowBrowserIndicators,
+    },
+    /// A tab's IME composition / caret bounding rectangle changed in view coordinates.
+    CaretRect(i32, now_browser_pdu::NowBrowserRect),
 }
 
 /// How find in page goes: the matches so far, which one is selected, and where it is in the view.
@@ -131,6 +160,10 @@ struct Bridge {
     geolocation_ready: Rc<Cell<bool>>,
     closing: Rc<Cell<bool>>,
     permissions: Rc<Permissions>,
+    /// Runtime per-origin permission overrides set via `NOW_BROWSER_SITE_PERMISSION_SET_MSG` (never weakens host policy).
+    site_permission_overrides: Rc<RefCell<BTreeMap<(String, u16), now_browser_pdu::NowBrowserSitePermissionSetting>>>,
+    /// Whether the connected client supports `NOW_BROWSER_CAP_HANDOFF_CLIENT_BROWSER`.
+    client_browser_handoff: Rc<Cell<bool>>,
     sound: AudioOutput,
     /// The channels of the tab's playing audio stream, or 0 when it plays none.
     audio_channels: Arc<AtomicUsize>,
@@ -156,6 +189,7 @@ const MENU_COPY_LINK: i32 = 26_501;
 const MENU_OPEN_IMAGE_NEW_TAB: i32 = 26_502;
 const MENU_COPY_IMAGE_URL: i32 = 26_503;
 const MENU_PRINT: i32 = 26_504;
+const MENU_OPEN_LINK_LOCAL_BROWSER: i32 = 26_505;
 
 fn menu_type_bits(flags: ContextMenuTypeFlags) -> u32 {
     u32::from_ne_bytes(flags.as_ref().0.to_ne_bytes())
@@ -173,6 +207,7 @@ fn menu_id_int(id: MenuId) -> i32 {
 fn build_context_menu(
     browser: Option<&Browser>,
     params: Option<&ContextMenuParams>,
+    client_browser_handoff: bool,
 ) -> Vec<crate::chrome::ContextMenuItem> {
     use cef::sys::cef_context_menu_edit_state_flags_t as EditFlags;
     use cef::sys::cef_context_menu_type_flags_t as TypeFlags;
@@ -226,6 +261,15 @@ fn build_context_menu(
     let is_link = type_bits & link_flag != 0 && safe_link;
     if is_link {
         push_item(&mut items, MENU_OPEN_LINK_NEW_TAB, "Open link in new tab", true, false);
+        if client_browser_handoff && (link_url.starts_with("http://") || link_url.starts_with("https://")) {
+            push_item(
+                &mut items,
+                MENU_OPEN_LINK_LOCAL_BROWSER,
+                "Open link in local browser",
+                true,
+                false,
+            );
+        }
         push_item(&mut items, MENU_COPY_LINK, "Copy link address", true, false);
     }
 
@@ -511,6 +555,13 @@ fn event_kind(event: &Event) -> &'static str {
         Event::ContextMenuDismissed(_) => "context_menu_dismissed",
         Event::CopyText(_) => "copy_text",
         Event::PrintTab(_) => "print_tab",
+        Event::Crashed(_) => "crashed",
+        Event::Tooltip(..) => "tooltip",
+        Event::Favicon { .. } => "favicon",
+        Event::ExternalProtocol { .. } => "external_protocol",
+        Event::OpenInClientBrowser { .. } => "open_in_client_browser",
+        Event::ResourceUsed { .. } => "resource_used",
+        Event::CaretRect(..) => "caret_rect",
     }
 }
 
@@ -518,12 +569,16 @@ fn is_critical_event(event: &Event) -> bool {
     matches!(
         event,
         Event::Closed(_)
+            | Event::Crashed(_)
             | Event::FileChooser(_)
             | Event::Prompt(_)
             | Event::PromptGone(_)
             | Event::PrinterPdf { .. }
             | Event::ContextMenu(_)
             | Event::ContextMenuDismissed(_)
+            | Event::ExternalProtocol { .. }
+            | Event::OpenInClientBrowser { .. }
+            | Event::ResourceUsed { .. }
     )
 }
 
@@ -533,11 +588,14 @@ fn coalesces_with(old: &Event, new: &Event) -> bool {
         | (Event::Url(a, _), Event::Url(b, _))
         | (Event::Title(a, _), Event::Title(b, _))
         | (Event::StatusText(a, _), Event::StatusText(b, _))
+        | (Event::Tooltip(a, _), Event::Tooltip(b, _))
+        | (Event::Favicon { tab: a, .. }, Event::Favicon { tab: b, .. })
         | (Event::LoadProgress(a, _), Event::LoadProgress(b, _))
         | (Event::Found(a, _), Event::Found(b, _))
         | (Event::Loading(a, ..), Event::Loading(b, ..))
         | (Event::Popup { tab: a, .. }, Event::Popup { tab: b, .. })
-        | (Event::Fullscreen(a, _), Event::Fullscreen(b, _)) => a == b,
+        | (Event::Fullscreen(a, _), Event::Fullscreen(b, _))
+        | (Event::CaretRect(a, _), Event::CaretRect(b, _)) => a == b,
         _ => false,
     }
 }
@@ -582,6 +640,7 @@ fn enqueue_event(events: &mut VecDeque<Event>, buffers: &mut Vec<Vec<u8>>, mut e
             | Event::Loading(..)
             | Event::Popup { .. }
             | Event::Fullscreen(..)
+            | Event::CaretRect(..)
     ) {
         events.retain(|old| !coalesces_with(old, &event));
     }
@@ -819,6 +878,73 @@ wrap_render_handler! {
                 self.bridge.emit(Event::HidePopup(self.bridge.tab));
             }
         }
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            _selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            let rect = character_bounds
+                .and_then(|bounds| bounds.last())
+                .map(|r| {
+                    now_browser_pdu::NowBrowserRect::new(
+                        r.x,
+                        r.y,
+                        u32::try_from(r.width.max(0)).unwrap_or(0),
+                        u32::try_from(r.height.max(0)).unwrap_or(0),
+                    )
+                })
+                .unwrap_or_default();
+            self.bridge.emit(Event::CaretRect(self.bridge.tab, rect));
+        }
+    }
+}
+
+wrap_download_image_callback! {
+    struct FaviconCallback {
+        bridge: Bridge,
+    }
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            http_status_code: i32,
+            image: Option<&mut Image>,
+        ) {
+            if http_status_code != 0 && !(200..300).contains(&http_status_code) {
+                return;
+            }
+            let Some(image) = image else { return };
+            if image.is_empty() != 0 {
+                return;
+            }
+            let mut width = 0;
+            let mut height = 0;
+            let Some(png_val) = image.as_png(1.0, 1, Some(&mut width), Some(&mut height)) else {
+                return;
+            };
+            let size = png_val.size();
+            if size == 0 || size > 64 * 1024 || width <= 0 || height <= 0 {
+                return;
+            }
+            let (Ok(w), Ok(h)) = (u16::try_from(width), u16::try_from(height)) else {
+                return;
+            };
+            if w > now_browser_pdu::MAX_IMAGE_DIMENSION || h > now_browser_pdu::MAX_IMAGE_DIMENSION {
+                return;
+            }
+            let mut png = vec![0u8; size];
+            let copied = png_val.data(Some(&mut png), 0);
+            png.truncate(copied);
+            if !png.is_empty() {
+                self.bridge.emit(Event::Favicon {
+                    tab: self.bridge.tab,
+                    width: w,
+                    height: h,
+                    png,
+                });
+            }
+        }
     }
 }
 
@@ -832,6 +958,28 @@ wrap_display_handler! {
         }
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             self.bridge.emit(Event::Title(self.bridge.tab, title.map(ToString::to_string).unwrap_or_default()));
+        }
+        fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, icon_urls: Option<&mut CefStringList>) {
+            let Some(host) = browser.and_then(|browser| browser.host()) else {
+                return;
+            };
+            let urls: Vec<String> = icon_urls
+                .map(|list| list.clone().into_iter().collect())
+                .unwrap_or_default();
+            if let Some(url) = urls
+                .into_iter()
+                .find(|u| u.starts_with("https://") || u.starts_with("http://") || u.starts_with("data:image/"))
+            {
+                let mut callback = FaviconCallback::new(self.bridge.clone());
+                host.download_image(Some(&url.as_str().into()), 1, 64, 0, Some(&mut callback));
+            }
+        }
+        fn on_tooltip(&self, _browser: Option<&mut Browser>, text: Option<&mut CefString>) -> i32 {
+            self.bridge.emit(Event::Tooltip(
+                self.bridge.tab,
+                text.map(|value| value.to_string()).unwrap_or_default(),
+            ));
+            1
         }
         fn on_status_message(&self, _browser: Option<&mut Browser>, value: Option<&CefString>) {
             self.bridge.emit(Event::StatusText(self.bridge.tab, value.map(ToString::to_string).unwrap_or_default()));
@@ -1209,10 +1357,17 @@ wrap_request_handler! {
                 let is_main = frame.is_none_or(|frame| frame.is_main() != 0);
                 if is_main {
                     if !allowed_url(&url) {
-                        self.bridge.emit(Event::Error(
-                            self.bridge.tab,
-                            "only HTTP, HTTPS, and about:blank navigation is supported".to_owned(),
-                        ));
+                        if is_external_protocol_url(&url) {
+                            self.bridge.emit(Event::ExternalProtocol {
+                                tab: self.bridge.tab,
+                                url,
+                            });
+                        } else {
+                            self.bridge.emit(Event::Error(
+                                self.bridge.tab,
+                                "only HTTP, HTTPS, and about:blank navigation is supported".to_owned(),
+                            ));
+                        }
                         return 1;
                     }
                 } else if !allowed_subframe_url(&url) {
@@ -1227,6 +1382,7 @@ wrap_request_handler! {
             // Isolate renderer crashes to the affected tab instead of terminating the entire browser server and
             // wiping every other tab's volatile cookies/session state in a disposable container.
             tracing::error!(tab = self.tab, ?status, code, "CEF renderer terminated");
+            self.bridge.emit(Event::Crashed(self.tab));
             self.bridge.emit(Event::Error(
                 self.bridge.tab,
                 format!("Tab crashed ({status:?}, code {code}); reload to recover"),
@@ -1288,7 +1444,11 @@ wrap_context_menu_handler! {
                                   params: Option<&mut ContextMenuParams>, menu: Option<&mut MenuModel>) {
             let Some(menu) = menu else { return };
             menu.clear();
-            let items = build_context_menu(browser.as_deref(), params.as_deref());
+            let items = build_context_menu(
+                browser.as_deref(),
+                params.as_deref(),
+                self.bridge.client_browser_handoff.get(),
+            );
             for (index, item) in items.iter().enumerate() {
                 if index > 0 && item.separator_before {
                     menu.add_separator();
@@ -1301,7 +1461,11 @@ wrap_context_menu_handler! {
                             params: Option<&mut ContextMenuParams>, _model: Option<&mut MenuModel>,
                             callback: Option<&mut RunContextMenuCallback>) -> std::ffi::c_int {
             let Some(callback) = callback else { return 0 };
-            let items = build_context_menu(browser.as_deref(), params.as_deref());
+            let items = build_context_menu(
+                browser.as_deref(),
+                params.as_deref(),
+                self.bridge.client_browser_handoff.get(),
+            );
             if items.is_empty() {
                 callback.cancel();
                 return 1;
@@ -1342,6 +1506,15 @@ wrap_context_menu_handler! {
             match command_id {
                 MENU_OPEN_LINK_NEW_TAB if allowed_url(&link_url) => {
                     self.bridge.emit(Event::Open(link_url));
+                    1
+                }
+                MENU_OPEN_LINK_LOCAL_BROWSER
+                    if link_url.starts_with("http://") || link_url.starts_with("https://") =>
+                {
+                    self.bridge.emit(Event::OpenInClientBrowser {
+                        tab: self.bridge.tab,
+                        url: link_url,
+                    });
                     1
                 }
                 MENU_COPY_LINK if !link_url.is_empty() => {
@@ -1394,12 +1567,57 @@ wrap_permission_handler! {
             let Some(callback) = callback else { return 1 };
             let devices_only = requested != 0 && requested & !DEVICES == 0;
             if devices_only && self.permissions.media.allows(&origin) {
+                let mut resource = now_browser_pdu::NowBrowserIndicators::empty();
+                if requested & Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32 != 0 {
+                    resource |= now_browser_pdu::NowBrowserIndicators::CAMERA;
+                }
+                if requested & Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32 != 0 {
+                    resource |= now_browser_pdu::NowBrowserIndicators::MICROPHONE;
+                }
+                if !resource.is_empty() {
+                    self.bridge.emit(Event::ResourceUsed {
+                        tab: self.bridge.tab,
+                        origin: origin_of(&origin),
+                        resource,
+                    });
+                }
                 callback.cont(requested);
                 return 1;
             }
             if devices_only && self.permissions.prompt_media {
                 let permissions = media_permissions(requested);
                 if !permissions.is_empty() {
+                    if let Some(setting) = effective_override(
+                        &self.bridge.site_permission_overrides.borrow(),
+                        &origin,
+                        &permissions,
+                    ) {
+                        match setting {
+                            now_browser_pdu::NowBrowserSitePermissionSetting::BLOCK => {
+                                callback.cont(0);
+                                return 1;
+                            }
+                            now_browser_pdu::NowBrowserSitePermissionSetting::ALLOW => {
+                                let mut resource = now_browser_pdu::NowBrowserIndicators::empty();
+                                if requested & Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32 != 0 {
+                                    resource |= now_browser_pdu::NowBrowserIndicators::CAMERA;
+                                }
+                                if requested & Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32 != 0 {
+                                    resource |= now_browser_pdu::NowBrowserIndicators::MICROPHONE;
+                                }
+                                if !resource.is_empty() {
+                                    self.bridge.emit(Event::ResourceUsed {
+                                        tab: self.bridge.tab,
+                                        origin: origin_of(&origin),
+                                        resource,
+                                    });
+                                }
+                                callback.cont(requested);
+                                return 1;
+                            }
+                            _ => {}
+                        }
+                    }
                     self.bridge.ask(
                         origin_of(&origin),
                         crate::prompt::Kind::Permission { permissions },
@@ -1431,17 +1649,51 @@ wrap_permission_handler! {
                 return 1;
             };
             if self.permissions.location.allows(&origin) && ready && requested == geolocation {
+                self.bridge.emit(Event::ResourceUsed {
+                    tab: self.bridge.tab,
+                    origin: origin_of(&origin),
+                    resource: now_browser_pdu::NowBrowserIndicators::LOCATION,
+                });
                 callback.cont(PermissionRequestResult::ACCEPT);
                 return 1;
             }
             // UNTESTED: asking for the client's location, which needs a client that redirects it over MS-RDPEL.
             let location_ready = ready && (self.permissions.prompt_location || self.permissions.location.allows(&origin));
             match askable_permissions(requested, location_ready) {
-                Some(permissions) => self.bridge.ask(
-                    origin_of(&origin),
-                    crate::prompt::Kind::Permission { permissions },
-                    PromptCallback::Permission { callback: callback.clone(), prompt: prompt_id },
-                ),
+                Some(permissions) => {
+                    if let Some(setting) = effective_override(
+                        &self.bridge.site_permission_overrides.borrow(),
+                        &origin,
+                        &permissions,
+                    ) {
+                        match setting {
+                            now_browser_pdu::NowBrowserSitePermissionSetting::BLOCK => {
+                                callback.cont(PermissionRequestResult::DENY);
+                                return 1;
+                            }
+                            now_browser_pdu::NowBrowserSitePermissionSetting::ALLOW => {
+                                if permissions.contains(&crate::prompt::Permission::Location) {
+                                    self.bridge.emit(Event::ResourceUsed {
+                                        tab: self.bridge.tab,
+                                        origin: origin_of(&origin),
+                                        resource: now_browser_pdu::NowBrowserIndicators::LOCATION,
+                                    });
+                                }
+                                callback.cont(PermissionRequestResult::ACCEPT);
+                                return 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.bridge.ask(
+                        origin_of(&origin),
+                        crate::prompt::Kind::Permission { permissions },
+                        PromptCallback::Permission {
+                            callback: callback.clone(),
+                            prompt: prompt_id,
+                        },
+                    );
+                }
                 None => {
                     tracing::info!(%origin, requested, ready, "Denied permission request");
                     callback.cont(PermissionRequestResult::DENY);
@@ -1990,6 +2242,20 @@ struct Tab {
     close_started: Cell<bool>,
 }
 
+/// Emulated CSS media appearance properties pushed by the client over `NOW_BROWSER_ENV_UPDATE_MSG`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct EmulatedAppearance {
+    color_scheme_dark: Option<bool>,
+    reduced_motion: Option<bool>,
+    contrast: Option<now_browser_pdu::NowBrowserContrast>,
+}
+
+impl EmulatedAppearance {
+    fn is_empty(&self) -> bool {
+        self.color_scheme_dark.is_none() && self.reduced_motion.is_none() && self.contrast.is_none()
+    }
+}
+
 pub struct Engine {
     tabs: BTreeMap<i32, Tab>,
     events: Rc<RefCell<VecDeque<Event>>>,
@@ -2004,9 +2270,13 @@ pub struct Engine {
     context_menus: ContextMenus,
     devtools_mail: Rc<RefCell<DevToolsMail>>,
     permissions: Rc<Permissions>,
+    site_permission_overrides: Rc<RefCell<BTreeMap<(String, u16), now_browser_pdu::NowBrowserSitePermissionSetting>>>,
+    client_browser_handoff: Rc<Cell<bool>>,
     sound: AudioOutput,
     location: Option<LocationFix>,
     session_view: SessionViewConfig,
+    appearance: EmulatedAppearance,
+    accept_language: Option<String>,
     applied_timezone_id: String,
     timezone_targets_dirty: bool,
     /// The location override has yet to be confirmed for every open tab.
@@ -2027,6 +2297,34 @@ pub struct Engine {
 
 pub fn allowed_url(url: &str) -> bool {
     url.starts_with("http://") || url.starts_with("https://") || url == "about:blank"
+}
+
+/// Whether `url` uses a non-web external protocol scheme (such as `mailto:` or `tel:`) that may be handed off to the
+/// client over `NOW_BROWSER_OPEN_EXTERNAL_REQ_MSG` rather than rejected outright.
+pub fn is_external_protocol_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    let lower = scheme.to_ascii_lowercase();
+    let valid_syntax = lower.starts_with(|c: char| c.is_ascii_alphabetic())
+        && lower
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid_syntax
+        && !matches!(
+            lower.as_str(),
+            "http"
+                | "https"
+                | "javascript"
+                | "data"
+                | "blob"
+                | "filesystem"
+                | "file"
+                | "vbscript"
+                | "about"
+                | "chrome"
+                | "devtools"
+        )
 }
 
 pub fn allowed_subframe_url(url: &str) -> bool {
@@ -2124,9 +2422,13 @@ impl Engine {
             save_downloads,
             devtools_mail: Rc::new(RefCell::new(DevToolsMail::default())),
             permissions: Rc::new(permissions),
+            site_permission_overrides: Rc::new(RefCell::new(BTreeMap::new())),
+            client_browser_handoff: Rc::new(Cell::new(false)),
             sound,
             location: None,
             session_view: SessionViewConfig::default(),
+            appearance: EmulatedAppearance::default(),
+            accept_language: None,
             applied_timezone_id: "UTC".to_owned(),
             timezone_targets_dirty: false,
             location_dirty: false,
@@ -2169,6 +2471,8 @@ impl Engine {
             geolocation_ready: Rc::clone(&geolocation_ready),
             closing: Rc::clone(&closing),
             permissions: Rc::clone(&self.permissions),
+            site_permission_overrides: Rc::clone(&self.site_permission_overrides),
+            client_browser_handoff: Rc::clone(&self.client_browser_handoff),
             sound: self.sound.clone(),
             audio_channels: Arc::clone(&audio_channels),
             file_choosers: self.file_choosers.clone(),
@@ -2240,6 +2544,12 @@ impl Engine {
             && let Some(frame) = browser.main_frame()
         {
             frame.load_url(Some(&url.into()));
+        }
+        if !self.appearance.is_empty() {
+            self.apply_appearance_to_tab(tab);
+        }
+        if self.accept_language.is_some() {
+            self.apply_accept_language_to_tab(tab);
         }
         Ok(())
     }
@@ -2362,11 +2672,39 @@ impl Engine {
                 Answer::Allow(_) | Answer::Deny | Answer::Dismiss => callback.cancel(),
             },
             PromptCallback::MediaAccess { callback, requested } => {
-                callback.cont(if matches!(answer, Answer::Allow(_)) {
+                use cef::sys::cef_media_access_permission_types_t as Types;
+                let granted = if matches!(answer, Answer::Allow(_)) {
                     requested
                 } else {
                     0
-                });
+                };
+                if granted != 0 {
+                    let mut resource = now_browser_pdu::NowBrowserIndicators::empty();
+                    if granted & Types::CEF_MEDIA_PERMISSION_DEVICE_VIDEO_CAPTURE as u32 != 0 {
+                        resource |= now_browser_pdu::NowBrowserIndicators::CAMERA;
+                    }
+                    if granted & Types::CEF_MEDIA_PERMISSION_DEVICE_AUDIO_CAPTURE as u32 != 0 {
+                        resource |= now_browser_pdu::NowBrowserIndicators::MICROPHONE;
+                    }
+                    if !resource.is_empty() {
+                        let url = self
+                            .tabs
+                            .get(&prompt.tab)
+                            .and_then(|t| t.browser.main_frame())
+                            .map(|f| CefString::from(&f.url()).to_string())
+                            .unwrap_or_default();
+                        enqueue_event(
+                            &mut self.events.borrow_mut(),
+                            &mut self.buffers.borrow_mut(),
+                            Event::ResourceUsed {
+                                tab: prompt.tab,
+                                origin: origin_of(&url),
+                                resource,
+                            },
+                        );
+                    }
+                }
+                callback.cont(granted);
             }
         }
     }
@@ -2608,6 +2946,8 @@ impl Engine {
             geolocation_ready: Rc::clone(&entry.geolocation_ready),
             closing: Rc::clone(&entry.closing),
             permissions: Rc::clone(&self.permissions),
+            site_permission_overrides: Rc::clone(&self.site_permission_overrides),
+            client_browser_handoff: Rc::clone(&self.client_browser_handoff),
             sound: self.sound.clone(),
             audio_channels: Arc::clone(&entry.audio_channels),
             file_choosers: self.file_choosers.clone(),
@@ -2640,9 +2980,139 @@ impl Engine {
         Ok(())
     }
 
+    pub fn set_client_browser_handoff(&self, enabled: bool) {
+        self.client_browser_handoff.set(enabled);
+    }
+
+    /// Returns stored / policy-enforced site permissions for `origin_filter` (or all known origins when empty).
+    pub fn site_permissions(&self, origin_filter: &str) -> Vec<now_browser_pdu::NowBrowserSitePermissionEntry> {
+        collect_site_permissions(
+            &self.permissions,
+            &self.site_permission_overrides.borrow(),
+            origin_filter,
+        )
+    }
+
+    /// Updates a runtime per-origin permission override when allowed by server policy.
+    pub fn set_site_permission(&self, update: &now_browser_pdu::NowBrowserSitePermissionSetMsg) -> bool {
+        apply_site_permission_override(
+            &self.permissions,
+            &mut self.site_permission_overrides.borrow_mut(),
+            update,
+        )
+    }
+
+    pub fn set_color_scheme(&mut self, dark: Option<bool>) {
+        if self.appearance.color_scheme_dark == dark {
+            return;
+        }
+        self.appearance.color_scheme_dark = dark;
+        for id in self.active_tab_ids() {
+            self.apply_appearance_to_tab(id);
+        }
+    }
+
+    pub fn set_reduced_motion(&mut self, reduce: Option<bool>) {
+        if self.appearance.reduced_motion == reduce {
+            return;
+        }
+        self.appearance.reduced_motion = reduce;
+        for id in self.active_tab_ids() {
+            self.apply_appearance_to_tab(id);
+        }
+    }
+
+    pub fn set_contrast(&mut self, contrast: Option<now_browser_pdu::NowBrowserContrast>) {
+        if self.appearance.contrast == contrast {
+            return;
+        }
+        self.appearance.contrast = contrast;
+        for id in self.active_tab_ids() {
+            self.apply_appearance_to_tab(id);
+        }
+    }
+
+    pub fn set_accept_languages(&mut self, languages: Option<&str>) {
+        let sanitized = languages.and_then(sanitize_accept_language);
+        if self.accept_language == sanitized {
+            return;
+        }
+        self.accept_language = sanitized;
+        for id in self.active_tab_ids() {
+            self.apply_accept_language_to_tab(id);
+        }
+    }
+
+    fn apply_appearance_to_tab(&self, tab: i32) {
+        let params = emulated_media_params(&self.appearance);
+        if let Err(error) = self.send_cdp_command(tab, None, "Emulation.setEmulatedMedia", &params) {
+            tracing::debug!(tab, %error, "Could not apply Emulation.setEmulatedMedia");
+        }
+    }
+
+    fn apply_accept_language_to_tab(&self, tab: i32) {
+        let params = match self.accept_language.as_deref() {
+            Some(lang) => format!("{{\"headers\":{{\"Accept-Language\":\"{lang}\"}}}}"),
+            None => r#"{"headers":{}}"#.to_owned(),
+        };
+        if let Err(error) = self.send_cdp_command(tab, None, "Network.setExtraHTTPHeaders", &params) {
+            tracing::debug!(tab, %error, "Could not apply Network.setExtraHTTPHeaders");
+        }
+    }
+
+    /// Commits IME or composed Unicode text directly into `tab` via CEF's IME interface.
+    pub fn ime_commit_text(&self, tab: i32, text: &str) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) {
+            let cef_text = CefString::from(text);
+            host.ime_commit_text(Some(&cef_text), None, 0);
+        }
+    }
+
+    /// Updates the active IME composition in `tab`, or cancels it when `cancel` is true.
+    pub fn ime_set_composition(
+        &self,
+        tab: i32,
+        text: &str,
+        cursor: u32,
+        spans: &[now_browser_pdu::NowBrowserCompositionSpan],
+        cancel: bool,
+    ) {
+        let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) else {
+            return;
+        };
+        if cancel {
+            host.ime_cancel_composition();
+            return;
+        }
+        let cef_text = CefString::from(text);
+        let underlines: Vec<cef::CompositionUnderline> = spans
+            .iter()
+            .map(|span| {
+                let thick = i32::from(span.style == now_browser_pdu::NowBrowserUnderlineStyle::THICK);
+                cef::CompositionUnderline {
+                    range: cef::Range {
+                        from: span.start,
+                        to: span.end,
+                    },
+                    color: 0xFF00_0000,
+                    background_color: 0,
+                    thick,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let selection = cef::Range {
+            from: cursor,
+            to: cursor,
+        };
+        host.ime_set_composition(Some(&cef_text), Some(&underlines), None, Some(&selection));
+    }
+
     pub fn reset_session_overrides(&mut self) -> anyhow::Result<()> {
         self.location = None;
         self.session_view = SessionViewConfig::default();
+        self.appearance = EmulatedAppearance::default();
+        self.accept_language = None;
         self.last_timezone_check = Instant::now();
         for entry in self.tabs.values() {
             entry.geolocation_ready.set(false);
@@ -2651,6 +3121,8 @@ impl Engine {
         self.refresh_timezone()?;
         for id in self.active_tab_ids() {
             self.apply_tab_zoom(id);
+            self.apply_appearance_to_tab(id);
+            self.apply_accept_language_to_tab(id);
         }
         Ok(())
     }
@@ -3514,6 +3986,196 @@ fn history_entry_id(reply: &str, offset: i32) -> anyhow::Result<i64> {
         .context("the tab's history has no such entry")
 }
 
+fn prompt_permission_code(permission: crate::prompt::Permission) -> now_browser_pdu::NowBrowserPermission {
+    use crate::prompt::Permission;
+    use now_browser_pdu::NowBrowserPermission;
+
+    match permission {
+        Permission::Camera => NowBrowserPermission::CAMERA,
+        Permission::Microphone => NowBrowserPermission::MICROPHONE,
+        Permission::Location => NowBrowserPermission::LOCATION,
+        Permission::Notifications => NowBrowserPermission::NOTIFICATIONS,
+        Permission::AutomaticDownloads => NowBrowserPermission::AUTOMATIC_DOWNLOADS,
+        Permission::StorageAccess => NowBrowserPermission::STORAGE_ACCESS,
+    }
+}
+
+fn permission_label(permission: now_browser_pdu::NowBrowserPermission) -> &'static str {
+    use now_browser_pdu::NowBrowserPermission;
+
+    match permission {
+        NowBrowserPermission::CAMERA => "Camera",
+        NowBrowserPermission::MICROPHONE => "Microphone",
+        NowBrowserPermission::LOCATION => "Location",
+        NowBrowserPermission::NOTIFICATIONS => "Notifications",
+        NowBrowserPermission::AUTOMATIC_DOWNLOADS => "Automatic downloads",
+        NowBrowserPermission::STORAGE_ACCESS => "Storage access",
+        _ => "Permission",
+    }
+}
+
+fn effective_override(
+    overrides: &BTreeMap<(String, u16), now_browser_pdu::NowBrowserSitePermissionSetting>,
+    origin: &str,
+    permissions: &[crate::prompt::Permission],
+) -> Option<now_browser_pdu::NowBrowserSitePermissionSetting> {
+    use now_browser_pdu::NowBrowserSitePermissionSetting;
+
+    let canonical = crate::origin::OriginPolicy::canonicalize(origin)?;
+    let mut all_allowed = true;
+    for &perm in permissions {
+        match overrides.get(&(canonical.clone(), prompt_permission_code(perm).0)) {
+            Some(&NowBrowserSitePermissionSetting::BLOCK) => return Some(NowBrowserSitePermissionSetting::BLOCK),
+            Some(&NowBrowserSitePermissionSetting::ALLOW) => {}
+            _ => all_allowed = false,
+        }
+    }
+    all_allowed.then_some(NowBrowserSitePermissionSetting::ALLOW)
+}
+
+fn collect_site_permissions(
+    permissions: &Permissions,
+    overrides: &BTreeMap<(String, u16), now_browser_pdu::NowBrowserSitePermissionSetting>,
+    origin_filter: &str,
+) -> Vec<now_browser_pdu::NowBrowserSitePermissionEntry> {
+    use now_browser_pdu::{
+        NowBrowserOrigin, NowBrowserPermission, NowBrowserSitePermissionEntry, NowBrowserSitePermissionFlags,
+        NowBrowserSitePermissionSetting,
+    };
+
+    let mut origins = BTreeSet::new();
+    if !origin_filter.is_empty() {
+        if let Some(canonical) = crate::origin::OriginPolicy::canonicalize(origin_filter) {
+            origins.insert(canonical);
+        }
+    } else {
+        for allowed in permissions.media.origins().iter().chain(permissions.location.origins()) {
+            if let crate::origin::AllowedOrigin::Origin(origin) = allowed {
+                origins.insert(origin.clone());
+            }
+        }
+        for (origin, _) in overrides.keys() {
+            origins.insert(origin.clone());
+        }
+    }
+
+    let mut entries = Vec::new();
+    for origin in origins {
+        let origin_pdu = NowBrowserOrigin::new(origin.as_str(), crate::prompt::display_origin(&origin));
+        let mut emitted = BTreeSet::new();
+        if permissions.media.allows(&origin) {
+            for perm in [NowBrowserPermission::CAMERA, NowBrowserPermission::MICROPHONE] {
+                emitted.insert(perm.0);
+                entries.push(NowBrowserSitePermissionEntry::new(
+                    origin_pdu.clone(),
+                    perm,
+                    NowBrowserSitePermissionSetting::ALLOW,
+                    NowBrowserSitePermissionFlags::POLICY,
+                    permission_label(perm),
+                ));
+            }
+        }
+        if permissions.location.allows(&origin) {
+            let perm = NowBrowserPermission::LOCATION;
+            emitted.insert(perm.0);
+            entries.push(NowBrowserSitePermissionEntry::new(
+                origin_pdu.clone(),
+                perm,
+                NowBrowserSitePermissionSetting::ALLOW,
+                NowBrowserSitePermissionFlags::POLICY,
+                permission_label(perm),
+            ));
+        }
+        for ((ov_origin, perm_code), setting) in overrides {
+            if *ov_origin == origin && !emitted.contains(perm_code) {
+                let perm = NowBrowserPermission(*perm_code);
+                entries.push(NowBrowserSitePermissionEntry::new(
+                    origin_pdu.clone(),
+                    perm,
+                    *setting,
+                    NowBrowserSitePermissionFlags::empty(),
+                    permission_label(perm),
+                ));
+            }
+        }
+    }
+    entries
+}
+
+fn apply_site_permission_override(
+    permissions: &Permissions,
+    overrides: &mut BTreeMap<(String, u16), now_browser_pdu::NowBrowserSitePermissionSetting>,
+    update: &now_browser_pdu::NowBrowserSitePermissionSetMsg,
+) -> bool {
+    use now_browser_pdu::{NowBrowserPermission, NowBrowserSitePermissionSetting};
+
+    let Some(canonical) = crate::origin::OriginPolicy::canonicalize(&update.origin) else {
+        return false;
+    };
+    let perm = update.permission;
+    // Policy-enforced grants are immutable and host-disabled devices cannot be force-allowed by the client.
+    match perm {
+        NowBrowserPermission::CAMERA | NowBrowserPermission::MICROPHONE => {
+            if permissions.media.allows(&canonical) || !permissions.prompt_media {
+                return false;
+            }
+        }
+        NowBrowserPermission::LOCATION => {
+            if permissions.location.allows(&canonical) || !permissions.prompt_location {
+                return false;
+            }
+        }
+        NowBrowserPermission::NOTIFICATIONS
+        | NowBrowserPermission::AUTOMATIC_DOWNLOADS
+        | NowBrowserPermission::STORAGE_ACCESS => {}
+        _ => return false,
+    }
+    if update.setting == NowBrowserSitePermissionSetting::ASK {
+        overrides.remove(&(canonical, perm.0)).is_some()
+    } else {
+        overrides.insert((canonical, perm.0), update.setting) != Some(update.setting)
+    }
+}
+
+fn emulated_media_params(appearance: &EmulatedAppearance) -> String {
+    use now_browser_pdu::NowBrowserContrast;
+
+    let mut features: Vec<(&'static str, &'static str)> = Vec::with_capacity(4);
+    if let Some(dark) = appearance.color_scheme_dark {
+        features.push(("prefers-color-scheme", if dark { "dark" } else { "light" }));
+    }
+    if let Some(reduce) = appearance.reduced_motion {
+        features.push((
+            "prefers-reduced-motion",
+            if reduce { "reduce" } else { "no-preference" },
+        ));
+    }
+    if let Some(contrast) = appearance.contrast {
+        match contrast {
+            NowBrowserContrast::MORE => features.push(("prefers-contrast", "more")),
+            NowBrowserContrast::LESS => features.push(("prefers-contrast", "less")),
+            NowBrowserContrast::FORCED_COLORS => features.push(("forced-colors", "active")),
+            _ => features.push(("prefers-contrast", "no-preference")),
+        }
+    }
+    let body: Vec<String> = features
+        .into_iter()
+        .map(|(name, value)| format!("{{\"name\":\"{name}\",\"value\":\"{value}\"}}"))
+        .collect();
+    format!("{{\"features\":[{}]}}", body.join(","))
+}
+
+fn sanitize_accept_language(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    let safe = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b',' | b';' | b'=' | b'.' | b' ' | b'*'));
+    safe.then(|| trimmed.to_owned())
+}
+
 fn is_safe_timezone_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
@@ -3825,5 +4487,109 @@ mod tests {
         let geo = Types::CEF_PERMISSION_TYPE_GEOLOCATION as u32;
         assert_eq!(askable_permissions(geo, false), None);
         assert_eq!(askable_permissions(geo, true), Some(vec![Permission::Location]));
+    }
+
+    #[test]
+    fn emulated_media_and_accept_language_format_safely() {
+        use now_browser_pdu::NowBrowserContrast;
+
+        let appearance = EmulatedAppearance {
+            color_scheme_dark: Some(true),
+            reduced_motion: Some(true),
+            contrast: Some(NowBrowserContrast::MORE),
+        };
+        assert_eq!(
+            emulated_media_params(&appearance),
+            r#"{"features":[{"name":"prefers-color-scheme","value":"dark"},{"name":"prefers-reduced-motion","value":"reduce"},{"name":"prefers-contrast","value":"more"}]}"#
+        );
+        assert_eq!(
+            emulated_media_params(&EmulatedAppearance::default()),
+            r#"{"features":[]}"#
+        );
+        assert_eq!(
+            sanitize_accept_language("fr-CA, en-US;q=0.9"),
+            Some("fr-CA, en-US;q=0.9".to_owned())
+        );
+        assert_eq!(sanitize_accept_language("en-US\r\nX-Evil: 1"), None);
+        assert_eq!(sanitize_accept_language("en-US\""), None);
+        assert_eq!(sanitize_accept_language("   "), None);
+    }
+
+    #[test]
+    fn site_permissions_respect_policy_and_apply_runtime_overrides() {
+        use now_browser_pdu::{
+            NowBrowserPermission, NowBrowserSitePermissionFlags, NowBrowserSitePermissionSetMsg,
+            NowBrowserSitePermissionSetting,
+        };
+
+        let policy_origin: crate::origin::AllowedOrigin = "https://policy.test".parse().unwrap();
+        let perms = Permissions {
+            media: crate::origin::OriginPolicy::new(vec![policy_origin]),
+            location: crate::origin::OriginPolicy::default(),
+            prompt_media: true,
+            prompt_location: false,
+        };
+        let mut overrides = BTreeMap::new();
+
+        // Policy-enforced media origins cannot be overridden by the client.
+        let try_override_policy = NowBrowserSitePermissionSetMsg::new(
+            "https://policy.test",
+            NowBrowserPermission::CAMERA,
+            NowBrowserSitePermissionSetting::BLOCK,
+        )
+        .unwrap();
+        assert!(!apply_site_permission_override(
+            &perms,
+            &mut overrides,
+            &try_override_policy
+        ));
+
+        // Host-disabled location (prompt_location == false) cannot be force-allowed by the client.
+        let try_force_location = NowBrowserSitePermissionSetMsg::new(
+            "https://app.test",
+            NowBrowserPermission::LOCATION,
+            NowBrowserSitePermissionSetting::ALLOW,
+        )
+        .unwrap();
+        assert!(!apply_site_permission_override(
+            &perms,
+            &mut overrides,
+            &try_force_location
+        ));
+
+        // Promptable media and non-host permissions can be overridden and reset to ASK.
+        let allow_cam = NowBrowserSitePermissionSetMsg::new(
+            "https://app.test",
+            NowBrowserPermission::CAMERA,
+            NowBrowserSitePermissionSetting::ALLOW,
+        )
+        .unwrap();
+        assert!(apply_site_permission_override(&perms, &mut overrides, &allow_cam));
+        assert_eq!(
+            effective_override(&overrides, "https://app.test/", &[crate::prompt::Permission::Camera]),
+            Some(NowBrowserSitePermissionSetting::ALLOW)
+        );
+
+        let policy_entries = collect_site_permissions(&perms, &overrides, "https://policy.test");
+        assert_eq!(policy_entries.len(), 2);
+        assert!(
+            policy_entries
+                .iter()
+                .all(|e| e.flags.contains(NowBrowserSitePermissionFlags::POLICY))
+        );
+
+        let app_entries = collect_site_permissions(&perms, &overrides, "https://app.test");
+        assert_eq!(app_entries.len(), 1);
+        assert_eq!(app_entries[0].permission, NowBrowserPermission::CAMERA);
+        assert!(!app_entries[0].flags.contains(NowBrowserSitePermissionFlags::POLICY));
+
+        let reset_cam = NowBrowserSitePermissionSetMsg::new(
+            "https://app.test",
+            NowBrowserPermission::CAMERA,
+            NowBrowserSitePermissionSetting::ASK,
+        )
+        .unwrap();
+        assert!(apply_site_permission_override(&perms, &mut overrides, &reset_cam));
+        assert!(collect_site_permissions(&perms, &overrides, "https://app.test").is_empty());
     }
 }

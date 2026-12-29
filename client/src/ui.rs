@@ -39,8 +39,9 @@ use crate::overlays::{
     BOOKMARKS_BAR_HEIGHT, MenuCommand, OverlayEvent, Overlays, PanelKind, ProfileRowInfo, SettingsScope,
 };
 use crate::panels::{
-    BROWSER_FULLSCREEN_HINT, Corner, DownloadPanelAction, DownloadsPanel, FindBar, FindEvent, FullscreenHint,
-    HistoryMenu, StatusBubble, history_entries,
+    BROWSER_FULLSCREEN_HINT, Corner, CrashedTabCard, DownloadPanelAction, DownloadsPanel, ExternalHandoffCard, FindBar,
+    FindEvent, FullscreenHint, HistoryMenu, IndicatorBadge, NotificationToast, PageContextMenu, StatusBubble,
+    history_entries, indicator_summary, is_safe_handoff_url, launch_handoff_url,
 };
 use crate::prompts::{self, Card, Choice, PermissionPersistence, Pick, Prompts, Typed};
 use crate::session::{self, DriveAccess, Event, Pointer};
@@ -98,6 +99,12 @@ enum Message {
     SystemThemeChanged,
     /// Closes the window outside the window-state lock (for closing the last tab).
     CloseWindow,
+    /// Native OS file/folder picker completed for a `NOW_BROWSER_PICKER_REQ_MSG`.
+    PickerDone {
+        picker_id: u32,
+        folder_mode: bool,
+        paths: Option<Vec<PathBuf>>,
+    },
     /// Applies clipboard text fetched asynchronously for the address bar on non-Windows platforms.
     #[cfg(not(windows))]
     PasteAddress {
@@ -221,7 +228,6 @@ thread_local! {
 struct WindowChrome {
     chrome: Chrome,
     window: Option<Window>,
-    #[cfg(not(windows))]
     scope: AppScope,
     #[cfg(windows)]
     clipboard_host: Option<crate::devices::ClipboardHost>,
@@ -252,6 +258,23 @@ struct WindowChrome {
     granted: now::Granted,
     /// Each tab's status text.
     status: BTreeMap<u32, String>,
+    /// Each tab's active media/sensor indicators and origin display name.
+    indicators: BTreeMap<u32, (now_browser_pdu::NowBrowserIndicators, String)>,
+    indicator_badge: IndicatorBadge,
+    page_context_menu: PageContextMenu,
+    external_handoff: ExternalHandoffCard,
+    notification_toast: NotificationToast,
+    crashed_tab: CrashedTabCard,
+    /// Last appearance tuple `(dark, reduced_motion, contrast)` sent over `NOW_BROWSER_ENV_UPDATE_MSG`.
+    last_sent_appearance: Option<(bool, bool, now_browser_pdu::NowBrowserContrast)>,
+    /// Pending site-permissions query `(request_id, base_connection_summary)` opened from the lock icon.
+    site_permissions_request: Option<(u32, String)>,
+    /// Latest omnibox query `(request_id, text)` sent to the server.
+    omnibox_request: Option<(u32, String)>,
+    /// Client-owned open file streams backing DVC file picker transfers.
+    picker_host: crate::picker::PickerTransferHost,
+    /// Currently open native OS picker request ID, if any.
+    active_picker: Option<u32>,
     bubble: StatusBubble,
     find: FindBar,
     downloads: crate::panels::Downloads,
@@ -699,8 +722,22 @@ impl State {
         window.bubble.set_theme(theme)?;
         window.find.set_theme(theme)?;
         window.downloads_panel.set_theme(theme)?;
+        window.page_context_menu.set_theme(theme)?;
+        window.external_handoff.set_theme(theme)?;
+        window.notification_toast.set_theme(theme)?;
+        window.crashed_tab.set_theme(theme)?;
         if let Some(card) = &window.card {
             card.set_theme(theme)?;
+        }
+        let dark = theme == Theme::Dark;
+        let (reduced_motion, contrast) = now::detect_host_accessibility();
+        let appearance = (dark, reduced_motion, contrast);
+        if window.granted.env_appearance
+            && window.last_sent_appearance != Some(appearance)
+            && let Some(input) = &self.input
+        {
+            self.link.env_appearance(input, dark, reduced_motion, contrast);
+            window.last_sent_appearance = Some(appearance);
         }
         let bg = match theme {
             Theme::Dark => 0xFF20_2124,
@@ -785,14 +822,27 @@ impl State {
     /// Refreshes the omnibox autocomplete dropdown while the address field has keyboard focus.
     fn refresh_omnibox(&self, window: &mut WindowChrome) -> rustolonia::Result<()> {
         if !window.chrome.shown() || !window.chrome.takes_keys() {
+            window.omnibox_request = None;
             return window.overlays.omnibox.hide();
         }
         let query = window.chrome.address_text().to_owned();
         if query.trim().is_empty() && window.bookmarks.items().is_empty() && window.history_store.items().is_empty() {
+            window.omnibox_request = None;
             return window.overlays.omnibox.hide();
         }
         let suggestions = omnibox::suggest(&query, &window.bookmarks, &window.history_store, &window.settings, 8);
-        window.overlays.omnibox.show(&suggestions, self.chrome_top_dips())
+        window.overlays.omnibox.show(&suggestions, self.chrome_top_dips())?;
+        if window.granted.omnibox
+            && let Some(input) = &self.input
+        {
+            let tab_id = window.chrome.active_tab().unwrap_or(0);
+            let cursor = u32::try_from(query.encode_utf16().count()).unwrap_or(0);
+            window.last_request = window.last_request.wrapping_add(1).max(1);
+            let req_id = window.last_request;
+            window.omnibox_request = Some((req_id, query.clone()));
+            self.link.omnibox_query(input, req_id, tab_id, cursor, &query);
+        }
+        Ok(())
     }
 
     /// Records visited HTTP(S) URLs into profile history and saves open tabs for session restore.
@@ -1346,6 +1396,17 @@ impl State {
             }
             OverlayEvent::RevokeSitePermission { origin, permission } => {
                 if window.site_prefs.remove_permission(&origin, &permission) {
+                    if window.granted.site_permissions
+                        && let Some(input) = &self.input
+                        && let Some(code) = crate::storage::permission_from_key(&permission)
+                    {
+                        self.link.site_permission_set(
+                            input,
+                            &origin,
+                            code,
+                            now_browser_pdu::NowBrowserSitePermissionSetting::ASK,
+                        );
+                    }
                     let note = if !window.profile.guest
                         && let Some(dir) = window.profile.profile_dir.as_deref()
                     {
@@ -1748,6 +1809,14 @@ impl State {
             .and_then(|tab| window.status.get(&tab))
             .map_or("", String::as_str);
         window.bubble.show(text)?;
+        let indicator = active
+            .filter(|_| window.granted.indicators)
+            .and_then(|tab| window.indicators.get(&tab))
+            .and_then(|(flags, origin)| indicator_summary(*flags, origin));
+        window.indicator_badge.show(indicator.as_deref(), self.page_top())?;
+        window
+            .crashed_tab
+            .show(window.chrome.shown() && window.chrome.active_crashed())?;
         if let Some(tab) = window.find.tab()
             && Some(tab) != active
         {
@@ -1883,9 +1952,22 @@ impl State {
                     && window
                         .site_prefs
                         .record_permissions(&request.origin.serialized, permissions, decision)
-                    && let Err(error) = window.site_prefs.save(&SitePrefsStore::path(dir))
                 {
-                    tracing::warn!(%error, "Failed to save remembered site permission");
+                    if window.granted.site_permissions
+                        && let Some(input) = &self.input
+                    {
+                        let setting = match decision {
+                            SitePermissionDecision::Allow => now_browser_pdu::NowBrowserSitePermissionSetting::ALLOW,
+                            SitePermissionDecision::Deny => now_browser_pdu::NowBrowserSitePermissionSetting::BLOCK,
+                        };
+                        for perm in permissions {
+                            self.link
+                                .site_permission_set(input, &request.origin.serialized, perm.permission, setting);
+                        }
+                    }
+                    if let Err(error) = window.site_prefs.save(&SitePrefsStore::path(dir)) {
+                        tracing::warn!(%error, "Failed to save remembered site permission");
+                    }
                 }
             }
             let (decision, answer) = prompts::answer(&request, choice, typed);
@@ -2253,10 +2335,91 @@ pub fn build(
     };
     // The connection summary is only read.
     let site_info = HistoryMenu::new(scope, Rc::new(|_| {}))?;
+    let indicator_badge = IndicatorBadge::new()?;
+    let page_context_menu = {
+        let state = Arc::clone(&state);
+        let on_result: Rc<dyn Fn(u32, Option<u32>)> = Rc::new(move |popup_id, item_id| {
+            let state = state.lock().expect("window state lock poisoned");
+            if let Some(input) = &state.input {
+                match item_id {
+                    Some(item_id) => state.link.popup_select(input, popup_id, item_id),
+                    None => state.link.popup_cancel(input, popup_id),
+                }
+            }
+        });
+        PageContextMenu::new(scope, on_result)?
+    };
+    let external_handoff = {
+        let state = Arc::clone(&state);
+        let on_decision: Rc<dyn Fn(u32, now_browser_pdu::NowBrowserExternalKind, String, bool)> =
+            Rc::new(move |request_id, kind, url, accepted| {
+                let decision = if accepted && launch_handoff_url(kind, &url) {
+                    now_browser_pdu::NowBrowserDecision::Allow
+                } else {
+                    now_browser_pdu::NowBrowserDecision::Deny
+                };
+                let state = state.lock().expect("window state lock poisoned");
+                if let Some(input) = &state.input {
+                    state.link.open_external_rsp(input, request_id, decision);
+                }
+            });
+        ExternalHandoffCard::new(scope, on_decision)?
+    };
+    let notification_toast = {
+        let state = Arc::clone(&state);
+        let on_action: Rc<dyn Fn(now_browser_pdu::now_proto_pdu::NowGuid, u32, bool)> =
+            Rc::new(move |id, tab_id, clicked| {
+                let state = state.lock().expect("window state lock poisoned");
+                if let Some(input) = &state.input {
+                    let event = if clicked {
+                        now_browser_pdu::NowBrowserNotificationEventKind::CLICKED
+                    } else {
+                        now_browser_pdu::NowBrowserNotificationEventKind::CLOSED
+                    };
+                    state.link.notification_event(input, id, event);
+                    if clicked && tab_id != 0 {
+                        state
+                            .link
+                            .send(input, NowBrowserTabCommandMsg::new(tab_id, Command::ACTIVATE));
+                    }
+                }
+            });
+        NotificationToast::new(scope, on_action)?
+    };
+    let crashed_tab = {
+        let state = Arc::clone(&state);
+        let on_reload: Rc<dyn Fn()> = Rc::new(move || {
+            let state = state.lock().expect("window state lock poisoned");
+            with_chrome(|window| {
+                if let Some(tab) = window.chrome.active_tab() {
+                    state.send_commands(vec![NowBrowserTabCommandMsg::new(tab, Command::RELOAD_CRASHED)]);
+                }
+            });
+        });
+        CrashedTabCard::new(scope, on_reload)?
+    };
     let hint = FullscreenHint::new()?;
     let bubble = StatusBubble::new()?;
     let corner = Corner::new(&find, &downloads_panel)?;
-    let (bubble_root, corner_root, hint_root) = (bubble.root().clone(), corner.root().clone(), hint.root().clone());
+    let (
+        bubble_root,
+        corner_root,
+        hint_root,
+        indicator_badge_root,
+        external_handoff_root,
+        notification_toast_root,
+        crashed_tab_root,
+        page_context_menu_root,
+    ) = (
+        bubble.root().clone(),
+        corner.root().clone(),
+        hint.root().clone(),
+        indicator_badge.root().clone(),
+        external_handoff.root().clone(),
+        notification_toast.root().clone(),
+        crashed_tab.root().clone(),
+        page_context_menu.root().clone(),
+    );
     let initial_bounds = profile.window_bounds;
     #[cfg(windows)]
     let clipboard_host = crate::devices::ClipboardHost::new()
@@ -2265,7 +2428,6 @@ pub fn build(
     WINDOW_CHROME.set(Some(WindowChrome {
         chrome,
         window: None,
-        #[cfg(not(windows))]
         scope: scope.clone(),
         #[cfg(windows)]
         clipboard_host,
@@ -2288,6 +2450,17 @@ pub fn build(
         card: Some(card),
         granted: now::Granted::default(),
         status: BTreeMap::new(),
+        indicators: BTreeMap::new(),
+        indicator_badge,
+        page_context_menu,
+        external_handoff,
+        notification_toast,
+        crashed_tab,
+        last_sent_appearance: None,
+        site_permissions_request: None,
+        omnibox_request: None,
+        picker_host: crate::picker::PickerTransferHost::default(),
+        active_picker: None,
         bubble,
         find,
         downloads: crate::panels::Downloads::default(),
@@ -2462,8 +2635,43 @@ pub fn build(
                             now::Update::Joined(granted) => {
                                 state.chrome_wait_gen = state.chrome_wait_gen.wrapping_add(1);
                                 window.granted = granted;
+                                window.last_sent_appearance = None;
+                                window.site_permissions_request = None;
                                 let mode = if granted.chrome { Mode::Client } else { Mode::Server };
                                 state.set_mode(&surface, window, mode)?;
+                                if granted.env_appearance
+                                    && let Some(input) = &state.input
+                                {
+                                    let dark =
+                                        resolve_theme(window.settings.theme, window.window.as_ref()) == Theme::Dark;
+                                    let (reduced_motion, contrast) = now::detect_host_accessibility();
+                                    state.link.env_appearance(input, dark, reduced_motion, contrast);
+                                    window.last_sent_appearance = Some((dark, reduced_motion, contrast));
+                                }
+                                if let Some(input) = &state.input {
+                                    let battery = granted.env_power.then(now::detect_host_battery).flatten();
+                                    let idle = granted
+                                        .env_idle
+                                        .then(|| now::detect_host_idle(60_000))
+                                        .flatten();
+                                    let screens = granted.env_screens.then(|| {
+                                        let (phys_w, phys_h) = state.metrics.physical_size();
+                                        #[expect(
+                                            clippy::cast_possible_truncation,
+                                            clippy::cast_sign_loss,
+                                            reason = "scaling is 1 to 4"
+                                        )]
+                                        let scale_percent = (state.metrics.scaling * 100.0).round() as u32;
+                                        vec![now_browser_pdu::NowBrowserScreenInfo {
+                                            bounds: now_browser_pdu::NowBrowserRect::new(0, 0, phys_w, phys_h),
+                                            work_area: now_browser_pdu::NowBrowserRect::new(0, 0, phys_w, phys_h),
+                                            scale_percent,
+                                            flags: now_browser_pdu::NowBrowserScreenFlags::PRIMARY,
+                                            label: "Primary".to_owned(),
+                                        }]
+                                    });
+                                    state.link.env_telemetry(input, battery, idle, screens.as_deref());
+                                }
                                 state.maybe_apply_startup(window);
                             }
                             now::Update::Gone => {
@@ -2471,8 +2679,20 @@ pub fn build(
                                 window.prompts.clear();
                                 window.granted = now::Granted::default();
                                 window.status.clear();
+                                window.indicators.clear();
+                                window.last_sent_appearance = None;
+                                window.site_permissions_request = None;
+                                window.omnibox_request = None;
+                                window.picker_host.clear();
+                                window.active_picker = None;
                                 window.tab_zoom.clear();
                                 window.seen_downloads.clear();
+                                window.chrome.clear_favicon_images();
+                                window.page_context_menu.hide()?;
+                                window.external_handoff.clear()?;
+                                window.notification_toast.clear()?;
+                                window.crashed_tab.show(false)?;
+                                window.overlays.tooltip.hide()?;
                                 window.find.close()?;
                                 window.downloads.clear();
                                 window.downloads_panel.close()?;
@@ -2590,6 +2810,7 @@ pub fn build(
                             }
                             now::Update::Closed(id) => {
                                 window.status.remove(&id);
+                                window.indicators.remove(&id);
                                 window.last_recorded.remove(&id);
                                 window.tab_zoom.remove(&id);
                                 window.chrome.closed(id);
@@ -2607,8 +2828,274 @@ pub fn build(
                                     state.leave_fullscreen(&surface, window)?;
                                 }
                             }
+                            now::Update::Indicators(indicators) => {
+                                if indicators.in_use.is_empty() {
+                                    window.indicators.remove(&indicators.context.tab_id);
+                                } else {
+                                    window.indicators.insert(
+                                        indicators.context.tab_id,
+                                        (indicators.in_use, indicators.origin.display),
+                                    );
+                                }
+                            }
+                            now::Update::PopupShow(popup) => {
+                                if !window.granted.context_menu
+                                    || popup.kind != now_browser_pdu::NowBrowserPopupKind::CONTEXT_MENU
+                                {
+                                    if let Some(input) = &state.input {
+                                        state.link.popup_cancel(input, popup.popup_id);
+                                    }
+                                } else {
+                                    let scaling = state.metrics.scaling.max(0.1);
+                                    let (area_w, area_h) = state.desktop_area();
+                                    let x_dip = if state.desktop.0 > 0 {
+                                        f64::from(popup.anchor.x) * f64::from(area_w)
+                                            / f64::from(state.desktop.0)
+                                            / scaling
+                                    } else {
+                                        f64::from(popup.anchor.x) / scaling
+                                    };
+                                    let y_dip = state.page_top()
+                                        + if state.desktop.1 > 0 {
+                                            f64::from(popup.anchor.y) * f64::from(area_h)
+                                                / f64::from(state.desktop.1)
+                                                / scaling
+                                        } else {
+                                            f64::from(popup.anchor.y) / scaling
+                                        };
+                                    window.page_context_menu.show(
+                                        &popup,
+                                        x_dip,
+                                        y_dip,
+                                        state.metrics.width,
+                                        state.metrics.height,
+                                    )?;
+                                }
+                            }
+                            now::Update::PopupHide(popup_id) => {
+                                window.page_context_menu.hide_if(popup_id)?;
+                            }
+                            now::Update::Tooltip { tab, text, anchor } => {
+                                if window.granted.tooltip
+                                    && window.chrome.active_tab() == Some(tab)
+                                    && !state.over_chrome
+                                {
+                                    if text.is_empty() {
+                                        window.overlays.tooltip.hide()?;
+                                    } else {
+                                        let scaling = state.metrics.scaling.max(0.1);
+                                        let (area_w, area_h) = state.desktop_area();
+                                        let (x_dip, y_dip) = if anchor.x == 0 && anchor.y == 0 {
+                                            state.mouse
+                                        } else {
+                                            let x = if state.desktop.0 > 0 {
+                                                f64::from(anchor.x) * f64::from(area_w)
+                                                    / f64::from(state.desktop.0)
+                                                    / scaling
+                                            } else {
+                                                f64::from(anchor.x) / scaling
+                                            };
+                                            let y = state.page_top()
+                                                + if state.desktop.1 > 0 {
+                                                    f64::from(anchor.y) * f64::from(area_h)
+                                                        / f64::from(state.desktop.1)
+                                                        / scaling
+                                                } else {
+                                                    f64::from(anchor.y) / scaling
+                                                };
+                                            (x, y)
+                                        };
+                                        window.overlays.tooltip.show(
+                                            Some(&text),
+                                            x_dip,
+                                            y_dip,
+                                            state.metrics.width,
+                                        )?;
+                                    }
+                                }
+                            }
+                            now::Update::ImagePut(image) => {
+                                if window.granted.images {
+                                    window.chrome.put_favicon_image(image.image_id, &image.data);
+                                }
+                            }
+                            now::Update::ImageDelete(image_id) => {
+                                window.chrome.delete_favicon_image(image_id);
+                            }
+                            now::Update::OpenExternal(request) => {
+                                let allowed_kind = if request.kind == now_browser_pdu::NowBrowserExternalKind::CLIENT_BROWSER {
+                                    window.granted.client_browser_handoff
+                                } else {
+                                    window.granted.external_handoff
+                                };
+                                if !allowed_kind || !is_safe_handoff_url(request.kind, &request.url) {
+                                    if let Some(input) = &state.input {
+                                        state.link.open_external_rsp(
+                                            input,
+                                            request.request_id,
+                                            now_browser_pdu::NowBrowserDecision::Deny,
+                                        );
+                                    }
+                                } else {
+                                    window.external_handoff.show(&request, state.page_top())?;
+                                }
+                            }
+                            now::Update::NotificationShow(notification) => {
+                                if window.granted.notifications {
+                                    window.notification_toast.show(&notification)?;
+                                }
+                            }
+                            now::Update::NotificationClose(id) => {
+                                window.notification_toast.close_if(id)?;
+                            }
+                            now::Update::TextState(text_state) => {
+                                tracing::trace!(
+                                    tab = text_state.context.tab_id,
+                                    focused = text_state.flags.contains(now_browser_pdu::NowBrowserTextFlags::FOCUSED),
+                                    caret = ?text_state.caret_rect,
+                                    "Received IME text state"
+                                );
+                            }
+                            now::Update::SitePermissions(response) => {
+                                if let Some((id, base_summary)) = window.site_permissions_request.as_ref()
+                                    && *id == response.request_id()
+                                {
+                                    let base = base_summary.clone();
+                                    window.site_permissions_request = None;
+                                    if response.to_result().is_ok() && !response.entries().is_empty() {
+                                        let mut lines = vec![base, String::new(), "Site permissions:".to_owned()];
+                                        for entry in response.entries() {
+                                            let state_label = match entry.setting {
+                                                now_browser_pdu::NowBrowserSitePermissionSetting::ALLOW => "Allowed",
+                                                now_browser_pdu::NowBrowserSitePermissionSetting::BLOCK => "Blocked",
+                                                _ => "Ask",
+                                            };
+                                            let suffix = if entry
+                                                .flags
+                                                .contains(now_browser_pdu::NowBrowserSitePermissionFlags::POLICY)
+                                            {
+                                                " (policy)"
+                                            } else {
+                                                ""
+                                            };
+                                            lines.push(format!("• {}: {state_label}{suffix}", entry.label));
+                                        }
+                                        let full = lines.join("\n");
+                                        window.site_info.open_wrapped(surface.control(), &full, 420.0)?;
+                                    }
+                                }
+                            }
+                            now::Update::Omnibox(result) => {
+                                if let Some((req_id, query)) = window.omnibox_request.as_ref()
+                                    && *req_id == result.request_id
+                                    && window.chrome.shown()
+                                    && window.chrome.takes_keys()
+                                {
+                                    let local = omnibox::suggest(
+                                        query,
+                                        &window.bookmarks,
+                                        &window.history_store,
+                                        &window.settings,
+                                        8,
+                                    );
+                                    let merged = omnibox::merge_server_suggestions(local, &result.suggestions, 8);
+                                    if !merged.is_empty() {
+                                        window.overlays.omnibox.show(&merged, state.chrome_top_dips())?;
+                                    }
+                                }
+                            }
+                            now::Update::PickerReq(req) => {
+                                let picker_id = req.picker_id;
+                                let Some(frame) = window.window.clone() else {
+                                    if let Some(input) = &state.input
+                                        && let Ok(rsp) = now_browser_pdu::NowBrowserPickerRspMsg::new(
+                                            picker_id,
+                                            now_browser_pdu::NowBrowserDecision::Dismiss,
+                                            &now_browser_pdu::NowBrowserPickerAnswer::Empty,
+                                        )
+                                    {
+                                        state.link.picker_rsp(input, rsp);
+                                    }
+                                    return Ok(());
+                                };
+                                let Some(messages) = state.messages.clone() else {
+                                    return Ok(());
+                                };
+                                let started = match &req.payload {
+                                    now_browser_pdu::NowBrowserPickerReqPayload::FileOpen(file_req)
+                                        if window.granted.file_picker =>
+                                    {
+                                        let opts = crate::picker::open_file_options(file_req);
+                                        window.scope.open_file_picker(&frame, &opts).ok().map(|op| (op, false))
+                                    }
+                                    now_browser_pdu::NowBrowserPickerReqPayload::FolderOpen(file_req)
+                                        if window.granted.folder_picker =>
+                                    {
+                                        let opts = crate::picker::open_folder_options(file_req);
+                                        window.scope.open_folder_picker(&frame, &opts).ok().map(|op| (op, true))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((op, folder_mode)) = started {
+                                    window.active_picker = Some(picker_id);
+                                    let _ = window.scope.spawn_local(async move {
+                                        let paths = match op.await {
+                                            Ok(rustolonia::storage::PickerOutcome::Selected(items)) => {
+                                                let local: Vec<PathBuf> = items
+                                                    .into_iter()
+                                                    .filter_map(|item| item.local_path().map(Path::to_path_buf))
+                                                    .collect();
+                                                (!local.is_empty()).then_some(local)
+                                            }
+                                            Ok(rustolonia::storage::PickerOutcome::Cancelled) | Err(_) => None,
+                                        };
+                                        let _ = messages.send(Message::PickerDone {
+                                            picker_id,
+                                            folder_mode,
+                                            paths,
+                                        });
+                                    });
+                                } else if let Some(input) = &state.input
+                                    && let Ok(rsp) = now_browser_pdu::NowBrowserPickerRspMsg::new(
+                                        picker_id,
+                                        now_browser_pdu::NowBrowserDecision::Dismiss,
+                                        &now_browser_pdu::NowBrowserPickerAnswer::Empty,
+                                    )
+                                {
+                                    state.link.picker_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::PickerCancel(picker_id) => {
+                                if window.active_picker == Some(picker_id) {
+                                    window.active_picker = None;
+                                }
+                            }
+                            now::Update::TransferReadReq(req) => {
+                                let rsp = window.picker_host.handle_read_req(&req);
+                                if let Some(input) = &state.input {
+                                    state.link.transfer_read_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::TransferClose(stream_id) => {
+                                window.picker_host.close_stream(stream_id);
+                            }
+                            now::Update::MediaSession(session) => {
+                                tracing::debug!(
+                                    tab = session.tab_id,
+                                    title = %session.title,
+                                    playback = session.playback.0,
+                                    "Received media session update"
+                                );
+                            }
+                            now::Update::MediaCleared(tab_id) => {
+                                tracing::debug!(tab = tab_id, "Media session cleared");
+                            }
                             now::Update::Resync => {
                                 window.chrome.forget_tabs();
+                                window.chrome.clear_favicon_images();
+                                window.indicators.clear();
+                                window.page_context_menu.hide()?;
+                                window.crashed_tab.show(false)?;
                                 window.tab_zoom.clear();
                             }
                             now::Update::Prompt(request) => {
@@ -2680,6 +3167,45 @@ pub fn build(
                     .transpose()?;
                 }
                 Message::WindowState(_) | Message::CloseWindow => {}
+                Message::PickerDone {
+                    picker_id,
+                    folder_mode,
+                    paths,
+                } => {
+                    with_chrome(|window| {
+                        if window.active_picker != Some(picker_id) {
+                            return;
+                        }
+                        window.active_picker = None;
+                        let Some(input) = &state.input else {
+                            return;
+                        };
+                        match paths {
+                            Some(paths) => {
+                                let (opens, batches, rsp) =
+                                    window
+                                        .picker_host
+                                        .register_picked_paths(picker_id, &paths, folder_mode);
+                                for open_msg in opens {
+                                    state.link.transfer_open(input, open_msg);
+                                }
+                                for batch in batches {
+                                    state.link.picker_files(input, batch);
+                                }
+                                state.link.picker_rsp(input, rsp);
+                            }
+                            None => {
+                                if let Ok(rsp) = now_browser_pdu::NowBrowserPickerRspMsg::new(
+                                    picker_id,
+                                    now_browser_pdu::NowBrowserDecision::Dismiss,
+                                    &now_browser_pdu::NowBrowserPickerAnswer::Empty,
+                                ) {
+                                    state.link.picker_rsp(input, rsp);
+                                }
+                            }
+                        }
+                    });
+                }
                 #[cfg(not(windows))]
                 Message::PasteAddress { text, go } => {
                     with_chrome(|window| -> rustolonia::Result<()> {
@@ -2877,6 +3403,12 @@ pub fn build(
                         *key == Some(rustolonia::Key::Escape) || *physical_key == Some(rustolonia::PhysicalKey::Escape);
                     if *down && is_escape {
                         let handled = with_chrome(|window| -> rustolonia::Result<bool> {
+                            if window.page_context_menu.cancel()? {
+                                return Ok(true);
+                            }
+                            if window.external_handoff.cancel()? {
+                                return Ok(true);
+                            }
                             if window.overlays.close_panel()? {
                                 state.sync_new_tab(window)?;
                                 return Ok(true);
@@ -2949,11 +3481,17 @@ pub fn build(
                 // Physical keys with hardware scancodes are already handled above, so `SurfaceInput::Text` only fires
                 // here for the focused address field, IME commits, or Unicode text injection without a scancode.
                 SurfaceInput::Text(text) => {
-                    let chrome_took_text = with_chrome(|window| {
+                    let text_handled = with_chrome(|window| {
                         if window.chrome.takes_keys() {
                             window.chrome.text(text);
                             state.refresh_omnibox(window)?;
                             state.draw(&surface, window)?;
+                            rustolonia::Result::Ok(true)
+                        } else if window.granted.text_composition
+                            && let Some(tab) = window.chrome.active_tab()
+                            && let Some(input) = &state.input
+                        {
+                            state.link.text_commit(input, tab, text);
                             rustolonia::Result::Ok(true)
                         } else {
                             rustolonia::Result::Ok(false)
@@ -2961,7 +3499,7 @@ pub fn build(
                     })
                     .transpose()?
                     .unwrap_or(false);
-                    if !chrome_took_text {
+                    if !text_handled {
                         let operations = unicode_text_operations(text);
                         if !operations.is_empty() {
                             let events = state.keyboard.apply(operations);
@@ -2981,9 +3519,14 @@ pub fn build(
     layers.children()?.add(overlays_root)?;
     layers.children()?.add(banner)?;
     layers.children()?.add(bubble_root)?;
+    layers.children()?.add(indicator_badge_root)?;
     layers.children()?.add(corner_root)?;
     layers.children()?.add(hint_root)?;
     layers.children()?.add(card_root)?;
+    layers.children()?.add(external_handoff_root)?;
+    layers.children()?.add(notification_toast_root)?;
+    layers.children()?.add(crashed_tab_root)?;
+    layers.children()?.add(page_context_menu_root)?;
 
     let window = Window::new()?;
     // Window-wide fallback so F11, Esc, and global zoom/settings shortcuts work even when no child control has focus
@@ -3025,6 +3568,12 @@ pub fn build(
                     return Ok(true);
                 }
                 if is_escape {
+                    if window.page_context_menu.cancel()? {
+                        return Ok(true);
+                    }
+                    if window.external_handoff.cancel()? {
+                        return Ok(true);
+                    }
                     if window.overlays.close_panel()? {
                         state.sync_new_tab(window)?;
                         return Ok(true);
@@ -3335,6 +3884,16 @@ fn chrome_pointer(
     state.handle_chrome_actions(surface, window, result.actions)?;
     if let Some(summary) = window.chrome.take_site_info() {
         window.site_info.open_wrapped(surface.control(), &summary, 420.0)?;
+        if window.granted.site_permissions
+            && let Some(url) = window.chrome.active_url()
+            && let Some(origin) = canonical_origin(url)
+            && let Some(input) = &state.input
+        {
+            window.last_request = window.last_request.wrapping_add(1).max(1);
+            let request_id = window.last_request;
+            window.site_permissions_request = Some((request_id, summary));
+            state.link.site_permissions_req(input, request_id, origin);
+        }
     }
     state.draw(surface, window)?;
     Ok(ChromePointer::Handled)

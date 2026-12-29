@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -28,7 +28,7 @@ use crate::origin::{AllowedOrigin, OriginPolicy};
 use crate::print::runtime::Printers;
 use crate::private_clipboard::PrivateClipboard;
 use crate::prompt::Request;
-use crate::prompt_channel::{DownloadAction, Outcome as PromptOutcome, PromptChannel};
+use crate::prompt_channel::{DownloadAction, EnvChange, Outcome as PromptOutcome, PromptChannel};
 use crate::pump::Pump;
 use crate::remote_devices::{RemoteAuthenticator, RemoteMedia};
 use crate::save::Saves;
@@ -770,8 +770,8 @@ struct Prompts {
 
 impl Prompts {
     /// Puts `request` to the client, or else keeps it for the bottom bar.
-    fn ask(&mut self, engine: &native::Engine, request: Request) {
-        let client = self.channel.offer(&request);
+    fn ask(&mut self, engine: &native::Engine, request: Request, document_id: u32) {
+        let client = self.channel.offer(&request, document_id);
         if !client {
             if needs_client(&request) {
                 // The bar has no field for a user name and password.
@@ -782,6 +782,20 @@ impl Prompts {
             tracing::info!(id = request.id, "Prompt shown in the bottom bar");
         }
         self.pending.push((request, client));
+    }
+
+    /// Whether a tab-modal JavaScript dialog currently blocks `tab`.
+    fn is_tab_blocked(&self, tab: i32) -> bool {
+        self.pending.iter().any(|(request, _)| {
+            request.tab == tab
+                && matches!(
+                    request.kind,
+                    crate::prompt::Kind::Alert { .. }
+                        | crate::prompt::Kind::Confirm { .. }
+                        | crate::prompt::Kind::Prompt { .. }
+                        | crate::prompt::Kind::LeavePage { .. }
+                )
+        })
     }
 
     /// Forgets question `id`, and takes it back from the client for `reason`.
@@ -809,13 +823,20 @@ impl Prompts {
         }
     }
 
-    /// Applies what the client did with its questions.
-    fn exchange(&mut self, engine: &native::Engine) {
+    /// Applies what the client did with its questions, returning any tabs newly granted location access.
+    fn exchange(&mut self, engine: &native::Engine) -> Vec<(i32, String)> {
+        let mut granted_location = Vec::new();
         for (id, outcome) in self.channel.take_outcomes() {
             match outcome {
                 PromptOutcome::Answered(answer) => {
                     if let Some(index) = self.pending.iter().position(|(request, _)| request.id == id) {
-                        self.pending.remove(index);
+                        let (request, _) = self.pending.remove(index);
+                        if matches!(answer, crate::prompt::Answer::Allow(_))
+                            && let crate::prompt::Kind::Permission { permissions } = &request.kind
+                            && permissions.contains(&crate::prompt::Permission::Location)
+                        {
+                            granted_location.push((request.tab, request.origin));
+                        }
                         engine.finish_prompt(id, &answer);
                     }
                 }
@@ -834,6 +855,7 @@ impl Prompts {
                 }
             }
         }
+        granted_location
     }
 
     /// The question the bottom bar shows: the oldest the client does not hold, of the active tab.
@@ -896,6 +918,10 @@ struct FileChoosers {
     job: Option<u64>,
     /// The upload progress last shown.
     progress: Option<(u64, u64)>,
+    /// DVC-native file picker & chunked Transfer pull state (when negotiated by the client).
+    dvc_picker: crate::dvc_picker::DvcPickerManager,
+    /// Upload limits shared with DVC-native transfers.
+    upload_limits: crate::upload::Limits,
 }
 
 /// The browser's private clipboard, owned by the CEF UI thread, and its redirection to the client when enabled.
@@ -1106,11 +1132,17 @@ fn run_browser(
         answered: false,
         job: None,
         progress: None,
+        dvc_picker: crate::dvc_picker::DvcPickerManager::default(),
+        upload_limits: crate::upload::Limits::default(),
     };
     let mut popup_positions = BTreeMap::new();
     // How far each loading tab got, in thousandths.
     let mut load_progress: BTreeMap<i32, u16> = BTreeMap::new();
     let mut tab_cursors: BTreeMap<i32, CursorShape> = BTreeMap::new();
+    let mut next_document: u32 = 1;
+    let mut tab_documents: BTreeMap<i32, u32> = BTreeMap::from([(model.active_id(), next_document)]);
+    let mut crashed_tabs: BTreeSet<i32> = BTreeSet::new();
+    let mut tab_indicators: BTreeMap<i32, (now_browser_pdu::NowBrowserIndicators, String)> = BTreeMap::new();
     let mut dirty = true;
     let start = Instant::now();
     // IRONRDP_BROWSER_CHROME_STATS logs what composition did every few seconds, to check that an idle desktop sends
@@ -1268,6 +1300,33 @@ fn run_browser(
                 }
                 native::Event::Url(tab, url) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
+                        let url_changed = model
+                            .tabs()
+                            .iter()
+                            .find(|entry| entry.id == tab)
+                            .is_some_and(|entry| entry.url != url);
+                        if url_changed {
+                            next_document = next_document.wrapping_add(1) % now_browser_pdu::CLIENT_ALLOCATED_ID;
+                            if next_document == 0 {
+                                next_document = 1;
+                            }
+                            tab_documents.insert(tab, next_document);
+                            if tab_indicators.remove(&tab).is_some()
+                                && let Ok(tab_u32) = u32::try_from(tab)
+                            {
+                                prompts.channel.publish_indicators(
+                                    tab_u32,
+                                    next_document,
+                                    now_browser_pdu::NowBrowserIndicators::empty(),
+                                    now_browser_pdu::NowBrowserOrigin::default(),
+                                );
+                            }
+                            if (url.is_empty() || url == BLANK_PAGE)
+                                && let Ok(tab_u32) = u32::try_from(tab)
+                            {
+                                prompts.channel.delete_tab_favicon(tab_u32);
+                            }
+                        }
                         engine.note_url(tab, &url);
                         model.update_tab(tab, None, Some(&url), None, None)?;
                         engine.refresh_security(tab);
@@ -1282,6 +1341,9 @@ fn run_browser(
                 }
                 native::Event::Loading(tab, loading, back, forward) => {
                     if model.tabs().iter().any(|entry| entry.id == tab) {
+                        if loading {
+                            crashed_tabs.remove(&tab);
+                        }
                         model.update_tab(tab, None, None, Some(loading), None)?;
                         model.set_history(tab, back, forward)?;
                         engine.refresh_tab_zoom(tab);
@@ -1307,6 +1369,10 @@ fn run_browser(
                 }
                 native::Event::Closed(tab) => {
                     engine.dismiss_tab_context_menus(tab);
+                    prompts.channel.hide_context_menu(tab);
+                    if let Ok(tab_u32) = u32::try_from(tab) {
+                        prompts.channel.delete_tab_favicon(tab_u32);
+                    }
                     if model.context_menu_tab() == Some(tab) {
                         model.close_context_menu();
                         dirty = true;
@@ -1314,6 +1380,9 @@ fn run_browser(
                     popup_positions.remove(&tab);
                     load_progress.remove(&tab);
                     tab_cursors.remove(&tab);
+                    tab_documents.remove(&tab);
+                    crashed_tabs.remove(&tab);
+                    tab_indicators.remove(&tab);
                     let closed: Vec<u64> = prompts
                         .pending
                         .iter()
@@ -1323,6 +1392,15 @@ fn run_browser(
                     for id in closed {
                         engine.forget_prompt(id);
                         prompts.forget(id, now_browser_pdu::NowBrowserCancelReason::TAB_CLOSED);
+                    }
+                    if let Some((picker_id, cef_id, closes)) = choosers.dvc_picker.cancel_tab(tab) {
+                        prompts
+                            .channel
+                            .send_picker_cancel(picker_id, now_browser_pdu::NowBrowserCancelReason::TAB_CLOSED);
+                        for close in closes {
+                            prompts.channel.send_transfer_close(close);
+                        }
+                        engine.finish_file_chooser(cef_id, None);
                     }
                     // A download or PDF outlives its tab, so the panel asking where it goes stays.
                     let saves = &choosers.saves.saves;
@@ -1342,9 +1420,47 @@ fn run_browser(
                         dirty = true;
                     }
                 }
-                native::Event::FileChooser(request) => choosers.opened.push(request),
+                native::Event::FileChooser(request) => {
+                    let is_save = request.mode == files::Mode::Save;
+                    let folder = request.mode == files::Mode::Folder;
+                    if !is_save
+                        && choosers.uploads.enabled()
+                        && prompts.channel.supports_file_picker(folder)
+                        && !choosers.dvc_picker.is_busy()
+                    {
+                        let origin = model
+                            .tabs()
+                            .iter()
+                            .find(|entry| entry.id == request.tab)
+                            .map(|entry| url_origin(&entry.url))
+                            .unwrap_or_else(|| {
+                                now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, "")
+                            });
+                        let doc_id = tab_documents.get(&request.tab).copied().unwrap_or(0);
+                        if let Some(wire_req) = choosers.dvc_picker.start(&request, doc_id, origin) {
+                            if prompts.channel.send_picker_req(wire_req) {
+                                tracing::info!(mode = ?request.mode, "File chooser delegated over NOW-BROWSER Picker");
+                            } else {
+                                if let Some((cef_id, _)) = choosers.dvc_picker.cancel_all() {
+                                    engine.finish_file_chooser(cef_id, None);
+                                }
+                            }
+                        } else {
+                            choosers.opened.push(request);
+                        }
+                    } else {
+                        choosers.opened.push(request);
+                    }
+                }
                 native::Event::Prompt(request) => {
-                    prompts.ask(engine, request);
+                    let doc_id = *tab_documents.entry(request.tab).or_insert_with(|| {
+                        next_document = next_document.wrapping_add(1) % now_browser_pdu::CLIENT_ALLOCATED_ID;
+                        if next_document == 0 {
+                            next_document = 1;
+                        }
+                        next_document
+                    });
+                    prompts.ask(engine, request, doc_id);
                     dirty = true;
                 }
                 native::Event::PromptGone(id) => {
@@ -1366,8 +1482,9 @@ fn run_browser(
                         .unwrap_or_else(|| {
                             now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, "")
                         });
+                    let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
                     if let Ok(tab) = u32::try_from(tab) {
-                        prompts.channel.fullscreen(tab, entered, origin);
+                        prompts.channel.fullscreen(tab, doc_id, entered, origin);
                     }
                 }
                 native::Event::StatusText(tab, text) => {
@@ -1377,16 +1494,127 @@ fn run_browser(
                 }
                 native::Event::ContextMenu(request) => {
                     if request.tab == model.active_id() {
-                        model.open_context_menu(request);
-                        dirty = true;
+                        let doc_id = tab_documents.get(&request.tab).copied().unwrap_or(0);
+                        if !prompts.channel.open_context_menu(&request, doc_id) {
+                            model.open_context_menu(request);
+                            dirty = true;
+                        }
                     } else {
                         engine.finish_context_menu(request.id, None);
                     }
                 }
                 native::Event::ContextMenuDismissed(tab) => {
+                    prompts.channel.hide_context_menu(tab);
                     if model.context_menu_tab() == Some(tab) {
                         model.close_context_menu();
                         dirty = true;
+                    }
+                }
+                native::Event::Crashed(tab) => {
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        crashed_tabs.insert(tab);
+                        dirty = true;
+                    }
+                }
+                native::Event::Tooltip(tab, text) => {
+                    if let Ok(tab_u32) = u32::try_from(tab) {
+                        let (x, y) = input.position().unwrap_or((0, 0));
+                        prompts
+                            .channel
+                            .tooltip(tab_u32, now_browser_pdu::NowBrowserRect::new(x, y, 0, 0), &text);
+                    }
+                }
+                native::Event::Favicon {
+                    tab,
+                    width,
+                    height,
+                    png,
+                } => {
+                    if model.tabs().iter().any(|entry| entry.id == tab)
+                        && let Ok(tab_u32) = u32::try_from(tab)
+                    {
+                        prompts.channel.put_tab_favicon(tab_u32, width, height, png);
+                    }
+                }
+                native::Event::ExternalProtocol { tab, url } => {
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        let origin = model
+                            .tabs()
+                            .iter()
+                            .find(|entry| entry.id == tab)
+                            .map(|entry| url_origin(&entry.url))
+                            .unwrap_or_else(|| {
+                                now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, "")
+                            });
+                        let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                        let handed_off = u32::try_from(tab).ok().is_some_and(|tab_u32| {
+                            prompts.channel.open_external(
+                                tab_u32,
+                                doc_id,
+                                origin,
+                                now_browser_pdu::NowBrowserExternalKind::EXTERNAL_PROTOCOL,
+                                url,
+                            )
+                        });
+                        if !handed_off {
+                            model.set_error(tab, Some("only HTTP, HTTPS, and about:blank navigation is supported"))?;
+                            dirty = true;
+                        }
+                    }
+                }
+                native::Event::OpenInClientBrowser { tab, url } => {
+                    if model.tabs().iter().any(|entry| entry.id == tab)
+                        && let Ok(tab_u32) = u32::try_from(tab)
+                    {
+                        let origin = model
+                            .tabs()
+                            .iter()
+                            .find(|entry| entry.id == tab)
+                            .map(|entry| url_origin(&entry.url))
+                            .unwrap_or_else(|| {
+                                now_browser_pdu::NowBrowserOrigin::new(now_browser_pdu::NowBrowserOrigin::OPAQUE, "")
+                            });
+                        let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                        prompts.channel.open_external(
+                            tab_u32,
+                            doc_id,
+                            origin,
+                            now_browser_pdu::NowBrowserExternalKind::CLIENT_BROWSER,
+                            url,
+                        );
+                    }
+                }
+                native::Event::ResourceUsed { tab, origin, resource } => {
+                    if model.tabs().iter().any(|entry| entry.id == tab) {
+                        let entry = tab_indicators
+                            .entry(tab)
+                            .or_insert_with(|| (now_browser_pdu::NowBrowserIndicators::empty(), origin.clone()));
+                        entry.0 |= resource;
+                        if !origin.is_empty() {
+                            entry.1 = origin;
+                        }
+                        let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                        if let Ok(tab_u32) = u32::try_from(tab) {
+                            let origin_pdu = url_origin(&entry.1);
+                            prompts.channel.publish_indicators(tab_u32, doc_id, entry.0, origin_pdu);
+                        }
+                    }
+                }
+                native::Event::CaretRect(tab, rect) => {
+                    if model.tabs().iter().any(|entry| entry.id == tab)
+                        && let Ok(tab_u32) = u32::try_from(tab)
+                    {
+                        let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                        let mut state =
+                            now_browser_pdu::NowBrowserTextStateMsg::unfocused(now_browser_pdu::NowBrowserContext {
+                                tab_id: tab_u32,
+                                document_id: doc_id,
+                            });
+                        if rect.width > 0 || rect.height > 0 {
+                            state.flags = now_browser_pdu::NowBrowserTextFlags::FOCUSED;
+                            state.caret_rect = rect;
+                        }
+                        prompts.channel.publish_text_state(state);
                     }
                 }
                 native::Event::CopyText(text) => {
@@ -1485,7 +1713,199 @@ fn run_browser(
             .browser_id(model.active_id())
             .and_then(|browser| webauthn.passkey_offer(browser));
         dirty |= model.set_passkey_offer(offer.map(|offer| (offer.id, passkey_choice(&offer))))?;
-        prompts.exchange(engine);
+        for (tab, origin) in prompts.exchange(engine) {
+            if model.tabs().iter().any(|entry| entry.id == tab) {
+                let entry = tab_indicators
+                    .entry(tab)
+                    .or_insert_with(|| (now_browser_pdu::NowBrowserIndicators::empty(), origin.clone()));
+                entry.0 |= now_browser_pdu::NowBrowserIndicators::LOCATION;
+                if !origin.is_empty() {
+                    entry.1 = origin;
+                }
+                let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                if let Ok(tab_u32) = u32::try_from(tab) {
+                    prompts
+                        .channel
+                        .publish_indicators(tab_u32, doc_id, entry.0, url_origin(&entry.1));
+                }
+            }
+        }
+        for (id, command) in prompts.channel.take_context_menu_answers() {
+            engine.finish_context_menu(id, command);
+        }
+        engine.set_client_browser_handoff(prompts.channel.supports_client_browser());
+        for request in prompts.channel.take_site_permissions_requests() {
+            let entries = engine.site_permissions(&request.origin);
+            prompts
+                .channel
+                .answer_site_permissions(now_browser_pdu::NowBrowserSitePermissionsRspMsg::new(
+                    request.request_id,
+                    entries,
+                ));
+        }
+        for update in prompts.channel.take_site_permission_sets() {
+            engine.set_site_permission(&update);
+        }
+        for change in prompts.channel.take_env_changes() {
+            match change {
+                EnvChange::ColorScheme { dark } => engine.set_color_scheme(Some(dark)),
+                EnvChange::ReducedMotion(reduce) => engine.set_reduced_motion(Some(reduce)),
+                EnvChange::Contrast(contrast) => engine.set_contrast(Some(contrast)),
+                EnvChange::Languages(languages) => {
+                    tracing::debug!(%languages, "Applying client preferred languages");
+                    engine.set_accept_languages(Some(&languages));
+                }
+                EnvChange::Battery(battery) => {
+                    tracing::debug!(?battery, "Client reported battery telemetry");
+                }
+                EnvChange::Idle(idle) => {
+                    tracing::debug!(?idle, "Client reported idle telemetry");
+                }
+                EnvChange::Screens(screens) => {
+                    tracing::debug!(count = screens.len(), "Client reported screen geometry");
+                }
+            }
+        }
+        prompts.channel.tick_heartbeat();
+        for query in prompts.channel.take_omnibox_queries() {
+            let needle = query.text.trim().to_ascii_lowercase();
+            let mut suggestions = Vec::new();
+            for tab in model.tabs() {
+                if tab.url.is_empty() || tab.url == BLANK_PAGE {
+                    continue;
+                }
+                let matches = needle.is_empty()
+                    || tab.url.to_ascii_lowercase().contains(&needle)
+                    || tab.title.to_ascii_lowercase().contains(&needle);
+                if matches {
+                    let favicon = u32::try_from(tab.id)
+                        .ok()
+                        .map_or(0, |id| prompts.channel.tab_favicon_id(id));
+                    suggestions.push(now_browser_pdu::NowBrowserOmniboxSuggestion::new(
+                        now_browser_pdu::NowBrowserOmniboxKind::OPEN_TAB,
+                        favicon,
+                        tab.url.as_str(),
+                        tab.title.as_str(),
+                        tab.url.as_str(),
+                    ));
+                }
+            }
+            if let Ok(tab_id) = i32::try_from(query.tab_id)
+                && let Some((_current, entries)) = engine.history(tab_id)
+            {
+                for entry in entries.into_iter().rev().take(8) {
+                    if entry.url.is_empty() || entry.url == BLANK_PAGE {
+                        continue;
+                    }
+                    let matches = needle.is_empty()
+                        || entry.url.to_ascii_lowercase().contains(&needle)
+                        || entry.title.to_ascii_lowercase().contains(&needle);
+                    if matches && !suggestions.iter().any(|s| s.navigate_text == entry.url) {
+                        suggestions.push(now_browser_pdu::NowBrowserOmniboxSuggestion::new(
+                            now_browser_pdu::NowBrowserOmniboxKind::HISTORY,
+                            0,
+                            entry.url.as_str(),
+                            entry.title.as_str(),
+                            entry.url.as_str(),
+                        ));
+                    }
+                }
+            }
+            suggestions.truncate(8);
+            prompts.channel.answer_omnibox(
+                now_browser_pdu::NowBrowserOmniboxResultMsg::new(query.request_id, "", suggestions).with_final(true),
+            );
+        }
+        for files_msg in prompts.channel.take_picker_files() {
+            choosers.dvc_picker.on_picker_files(files_msg, &choosers.upload_limits);
+        }
+        for picker_rsp in prompts.channel.take_picker_rsps() {
+            if let Some(action) = choosers.dvc_picker.on_picker_rsp(picker_rsp, &choosers.upload_limits) {
+                apply_dvc_picker_action(&prompts.channel, engine, action);
+            }
+        }
+        for read_rsp in prompts.channel.take_transfer_read_rsps() {
+            if let Some(action) = choosers
+                .dvc_picker
+                .on_transfer_read_rsp(read_rsp, &choosers.upload_limits)
+            {
+                apply_dvc_picker_action(&prompts.channel, engine, action);
+            }
+        }
+        if choosers.dvc_picker.is_busy()
+            && !prompts.channel.supports_file_picker(false)
+            && let Some((cef_id, closes)) = choosers.dvc_picker.cancel_all()
+        {
+            for close in closes {
+                prompts.channel.send_transfer_close(close);
+            }
+            engine.finish_file_chooser(cef_id, None);
+        }
+        for open_url in prompts.channel.take_open_urls() {
+            let action = if open_url.disposition == 0 {
+                Action::Navigate {
+                    tab: model.active_id(),
+                    url: open_url.url,
+                }
+            } else {
+                let before = model.active_id();
+                perform(
+                    model,
+                    engine,
+                    input,
+                    &mut clipboard,
+                    Client {
+                        webauthn: &webauthn,
+                        choosers: &mut choosers,
+                        printing: &mut printing,
+                        prompts: &mut prompts,
+                    },
+                    Action::NewTab,
+                )?;
+                if model.active_id() != before {
+                    Action::Navigate {
+                        tab: model.active_id(),
+                        url: open_url.url,
+                    }
+                } else {
+                    continue;
+                }
+            };
+            perform(
+                model,
+                engine,
+                input,
+                &mut clipboard,
+                Client {
+                    webauthn: &webauthn,
+                    choosers: &mut choosers,
+                    printing: &mut printing,
+                    prompts: &mut prompts,
+                },
+                action,
+            )?;
+            dirty = true;
+        }
+        for text_input in prompts.channel.take_text_inputs() {
+            match text_input {
+                crate::prompt_channel::TextInput::Commit(commit) => {
+                    if let Ok(tab) = i32::try_from(commit.context.tab_id) {
+                        let current_doc = tab_documents.get(&tab).copied().unwrap_or(0);
+                        if commit.context.document_id == 0 || commit.context.document_id == current_doc {
+                            engine.ime_commit_text(tab, &commit.text);
+                        }
+                    }
+                }
+                crate::prompt_channel::TextInput::Composition(comp) => {
+                    if let Ok(tab) = i32::try_from(comp.context.tab_id) {
+                        let current_doc = tab_documents.get(&tab).copied().unwrap_or(0);
+                        if comp.context.document_id == 0 || comp.context.document_id == current_doc {
+                            engine.ime_set_composition(tab, &comp.text, comp.cursor, &comp.spans, comp.cancel);
+                        }
+                    }
+                }
+            }
+        }
         let client_chrome = prompts.channel.client_chrome();
         if model.set_client_chrome(client_chrome)? {
             if client_chrome {
@@ -1627,8 +2047,29 @@ fn run_browser(
             popup_positions.clear();
         }
         if prompts.channel.follows_tabs() {
+            // Ensure every open tab has a non-zero document_id.
+            for tab in model.tabs() {
+                tab_documents.entry(tab.id).or_insert_with(|| {
+                    next_document = next_document.wrapping_add(1) % now_browser_pdu::CLIENT_ALLOCATED_ID;
+                    if next_document == 0 {
+                        next_document = 1;
+                    }
+                    next_document
+                });
+            }
             prompts.channel.publish_tabs(&tab_states(model, &|id| {
-                (engine.tab_info(id), load_progress.get(&id).copied())
+                let doc_id = tab_documents.get(&id).copied().unwrap_or(0);
+                let favicon = u32::try_from(id)
+                    .ok()
+                    .map_or(0, |tab_u32| prompts.channel.tab_favicon_id(tab_u32));
+                TabExtra {
+                    info: engine.tab_info(id),
+                    progress: load_progress.get(&id).copied(),
+                    document_id: doc_id,
+                    favicon,
+                    crashed: crashed_tabs.contains(&id),
+                    blocked: prompts.is_tab_blocked(id),
+                }
             }));
         }
         dirty |= model.animate(start.elapsed());
@@ -1775,7 +2216,7 @@ fn tab_steps(model: &Model, command: &now_browser_pdu::NowBrowserTabCommandMsg) 
         (Command::BACK, Some(id)) => Some(TabStep::Act(Action::Back { id })),
         (Command::FORWARD, Some(id)) => Some(TabStep::Act(Action::Forward { id })),
         (Command::RELOAD, Some(id)) if command.value == 1 => Some(TabStep::ReloadBypassingCache { id }),
-        (Command::RELOAD, Some(id)) => Some(TabStep::Act(Action::Reload { id })),
+        (Command::RELOAD | Command::RELOAD_CRASHED, Some(id)) => Some(TabStep::Act(Action::Reload { id })),
         (Command::SET_ZOOM, Some(id)) => Some(TabStep::Zoom {
             id,
             percent: command.value,
@@ -1954,14 +2395,19 @@ fn cancel_download(
     Ok(())
 }
 
+/// Engine and channel metadata merged into each [`now_browser_pdu::NowBrowserTabStateMsg`].
+#[derive(Default)]
+struct TabExtra {
+    info: native::TabInfo,
+    progress: Option<u16>,
+    document_id: u32,
+    favicon: u32,
+    crashed: bool,
+    blocked: bool,
+}
+
 /// Every tab's state, in strip order, as the client that follows tabs receives it.
-///
-/// `extra` gives what the engine knows of a tab beside the model: its zoom, sound and connection, and how far it
-/// loaded when it is loading.
-fn tab_states(
-    model: &Model,
-    extra: &dyn Fn(i32) -> (native::TabInfo, Option<u16>),
-) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
+fn tab_states(model: &Model, extra: &dyn Fn(i32) -> TabExtra) -> Vec<now_browser_pdu::NowBrowserTabStateMsg> {
     use now_browser_pdu::{NowBrowserContext, NowBrowserTabFlags, NowBrowserTabStateMsg};
 
     model
@@ -1969,27 +2415,33 @@ fn tab_states(
         .iter()
         .enumerate()
         .map(|(index, tab)| {
+            let extra = extra(tab.id);
             let mut state = NowBrowserTabStateMsg::new(NowBrowserContext {
                 tab_id: u32::try_from(tab.id).unwrap_or(0),
-                // UNTESTED: documents are not numbered, so the client cannot tell navigations apart by them.
-                document_id: 0,
+                document_id: extra.document_id,
             });
             state.state.set(NowBrowserTabFlags::ACTIVE, tab.id == model.active_id());
             state.state.set(NowBrowserTabFlags::LOADING, tab.loading);
             state.state.set(NowBrowserTabFlags::PINNED, tab.pinned);
             state.state.set(NowBrowserTabFlags::CAN_GO_BACK, tab.can_go_back);
             state.state.set(NowBrowserTabFlags::CAN_GO_FORWARD, tab.can_go_forward);
-            let (info, progress) = extra(tab.id);
-            state.state.set(NowBrowserTabFlags::AUDIBLE, info.audible);
-            state.state.set(NowBrowserTabFlags::MUTED, info.muted);
+            state.state.set(NowBrowserTabFlags::AUDIBLE, extra.info.audible);
+            state.state.set(NowBrowserTabFlags::MUTED, extra.info.muted);
+            state.state.set(NowBrowserTabFlags::CRASHED, extra.crashed);
+            state.state.set(NowBrowserTabFlags::BLOCKED, extra.blocked);
             state.index = u32::try_from(index).unwrap_or(u32::MAX);
             state.load_progress = if tab.loading {
-                u32::from(progress.unwrap_or(0).min(999))
+                u32::from(extra.progress.unwrap_or(0).min(999))
             } else {
                 1000
             };
-            state.zoom_percent = if info.zoom_percent == 0 { 100 } else { info.zoom_percent };
-            (state.security, state.security_summary) = security(&tab.url, info.ssl.as_ref());
+            state.zoom_percent = if extra.info.zoom_percent == 0 {
+                100
+            } else {
+                extra.info.zoom_percent
+            };
+            state.favicon = extra.favicon;
+            (state.security, state.security_summary) = security(&tab.url, extra.info.ssl.as_ref());
             tab.title.clone_into(&mut state.title);
             tab.url.clone_into(&mut state.url);
             state.origin = url_origin(&tab.url);
@@ -2236,6 +2688,33 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
         changed = true;
     }
     Ok(changed)
+}
+
+fn apply_dvc_picker_action(channel: &PromptChannel, engine: &native::Engine, action: crate::dvc_picker::PickerAction) {
+    match action {
+        crate::dvc_picker::PickerAction::Send { reads, closes } => {
+            for close in closes {
+                channel.send_transfer_close(close);
+            }
+            for read in reads {
+                if !channel.send_transfer_read_req(read) {
+                    tracing::warn!("Could not send NOW_BROWSER_TRANSFER_READ_REQ_MSG");
+                }
+            }
+        }
+        crate::dvc_picker::PickerAction::Finish { cef_id, paths, closes } => {
+            for close in closes {
+                channel.send_transfer_close(close);
+            }
+            match paths {
+                Some(ref paths) => {
+                    tracing::info!(paths = paths.len(), "Finished DVC file picker transfer");
+                    engine.finish_file_chooser(cef_id, Some(paths));
+                }
+                None => engine.finish_file_chooser(cef_id, None),
+            }
+        }
+    }
 }
 
 /// Saves tab `tab` as a PDF: to the client's download drive when it offers one, else on the drive and under the name
@@ -2687,14 +3166,18 @@ mod tab_command_tests {
             .unwrap();
         model.set_history(first, true, false).unwrap();
         let second = model.new_tab("about:blank").unwrap();
-        let states = tab_states(&model, &|id| {
-            let info = crate::native::TabInfo {
+        let states = tab_states(&model, &|id| super::TabExtra {
+            info: crate::native::TabInfo {
                 zoom_percent: if id == first { 125 } else { 0 },
                 audible: id == first,
                 muted: id == first,
                 ssl: None,
-            };
-            (info, (id == first).then_some(420))
+            },
+            progress: (id == first).then_some(420),
+            document_id: if id == first { 1 } else { 2 },
+            favicon: 0,
+            crashed: false,
+            blocked: false,
         });
         assert_eq!(states.len(), 2);
         let a = &states[0];
@@ -2738,7 +3221,7 @@ mod tab_command_tests {
         assert!(model.move_tab(b, 0));
         assert_eq!(model.tabs().iter().map(|t| t.id).collect::<Vec<_>>(), [c, b, a]);
 
-        let states = tab_states(&model, &|_| (crate::native::TabInfo::default(), None));
+        let states = tab_states(&model, &|_| super::TabExtra::default());
         assert!(states[0].state.contains(NowBrowserTabFlags::PINNED));
         assert!(!states[1].state.contains(NowBrowserTabFlags::PINNED));
     }

@@ -8,8 +8,8 @@
 use std::rc::Rc;
 
 use now_browser_pdu::{
-    NowBrowserDecision, NowBrowserJsDialog, NowBrowserPromptAnswer, NowBrowserPromptPayload, NowBrowserPromptReqMsg,
-    NowBrowserScope,
+    NowBrowserDecision, NowBrowserJsDialog, NowBrowserPromptAnswer, NowBrowserPromptFlags, NowBrowserPromptPayload,
+    NowBrowserPromptReqMsg, NowBrowserScope,
 };
 use rustolonia::{
     AppScope, Border, Button, Color, CornerRadius, FontWeight, HorizontalAlignment, Key, KeyModifiers,
@@ -132,8 +132,9 @@ pub fn view_for(request: &NowBrowserPromptReqMsg, persistence: PermissionPersist
                 escape: Choice::Deny,
             },
             NowBrowserJsDialog::LeavePage => {
-                // The server's title names the action; the payload carries no text for it.
-                let reload = request.title.starts_with("Reload");
+                // NOW-BROWSER 1.1 carries RELOAD in flags; fall back to title prefix for 1.0 servers.
+                let reload =
+                    request.flags.contains(NowBrowserPromptFlags::RELOAD) || request.title.starts_with("Reload");
                 View {
                     title: if reload { "Reload site?" } else { "Leave site?" }.to_owned(),
                     message: "Changes you made may not be saved.".to_owned(),

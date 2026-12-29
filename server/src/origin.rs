@@ -51,6 +51,16 @@ impl OriginPolicy {
         !self.0.is_empty()
     }
 
+    /// Configured allowed origins.
+    pub fn origins(&self) -> &[AllowedOrigin] {
+        &self.0
+    }
+
+    /// Canonicalizes an `http` or `https` origin to `scheme://host[:port]` in lowercase.
+    pub fn canonicalize(value: &str) -> Option<String> {
+        normalize(value)
+    }
+
     /// Whether `origin`, as CEF reports a requesting origin (for example `https://example.com/`), may use the device.
     pub fn allows(&self, origin: &str) -> bool {
         let Some(origin) = normalize(origin) else {
