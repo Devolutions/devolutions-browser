@@ -37,7 +37,7 @@ ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", branch = "master
 ironrdp-input = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
 ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", branch = "master" }
-now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "5708fd4a78ddb5372074e67ee916baa94d4ed720", features = ["std"] }
+now-browser-pdu = { git = "https://github.com/Devolutions/now-libraries", rev = "e1f4344f02291463c8186a05b936b11bb595c264", features = ["std"] }
 pem = "3"
 png = "0.18"
 rustolonia = { version = "12.2.4", default-features = false, features = ["dotnet-core"] }
