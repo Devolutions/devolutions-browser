@@ -11,16 +11,21 @@ use crate::cursor::CursorShape;
 pub(crate) mod chromium;
 #[cfg(feature = "sanderling")]
 pub(crate) mod sanderling;
+#[cfg(feature = "untitled")]
+pub(crate) mod untitled;
 
-#[cfg(not(any(feature = "chromium", feature = "sanderling")))]
-compile_error!("Enable at least one browser engine feature (`chromium` / `runtime`, or `sanderling`).");
+#[cfg(not(any(feature = "chromium", feature = "sanderling", feature = "untitled")))]
+compile_error!("Enable at least one browser engine feature (`chromium` / `runtime`, `sanderling`, or `untitled`).");
 
-/// Selected browser engine backend when both backends are compiled into the same binary.
-#[cfg(all(feature = "chromium", feature = "sanderling"))]
+/// Selected browser engine backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
+    #[cfg(feature = "chromium")]
     Chromium,
+    #[cfg(feature = "sanderling")]
     Sanderling,
+    #[cfg(feature = "untitled")]
+    Untitled,
 }
 
 /// Process launch parameters forwarded from platform entry points to [`Engine::new`].
@@ -29,7 +34,6 @@ pub struct LaunchContext<'a> {
     pub(crate) cef_main_args: Option<&'a cef::MainArgs>,
     #[cfg(feature = "chromium")]
     pub(crate) cef_sandbox_info: *mut u8,
-    #[cfg(all(feature = "chromium", feature = "sanderling"))]
     pub(crate) backend: BackendKind,
     _marker: std::marker::PhantomData<&'a ()>,
 }
@@ -40,7 +44,6 @@ impl<'a> LaunchContext<'a> {
         Self {
             cef_main_args: Some(main_args),
             cef_sandbox_info: sandbox_info,
-            #[cfg(all(feature = "chromium", feature = "sanderling"))]
             backend: BackendKind::Chromium,
             _marker: std::marker::PhantomData,
         }
@@ -53,8 +56,19 @@ impl<'a> LaunchContext<'a> {
             cef_main_args: None,
             #[cfg(feature = "chromium")]
             cef_sandbox_info: std::ptr::null_mut(),
-            #[cfg(all(feature = "chromium", feature = "sanderling"))]
             backend: BackendKind::Sanderling,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(feature = "untitled")]
+    pub(crate) fn untitled() -> Self {
+        Self {
+            #[cfg(feature = "chromium")]
+            cef_main_args: None,
+            #[cfg(feature = "chromium")]
+            cef_sandbox_info: std::ptr::null_mut(),
+            backend: BackendKind::Untitled,
             _marker: std::marker::PhantomData,
         }
     }
@@ -90,6 +104,7 @@ pub struct Proxy {
 }
 
 /// Downloads saved on the client's drives through the file panel, while the client offers no download drive.
+#[allow(dead_code)]
 #[derive(Clone)]
 pub struct SaveDownloads {
     pub saves: Rc<RefCell<crate::save::Saves>>,
@@ -112,6 +127,7 @@ impl SaveDownloads {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug)]
 pub enum Event {
     Paint {
@@ -125,12 +141,10 @@ pub enum Event {
         /// Each rectangle's BGRA rows in turn, tightly packed.
         pixels: Vec<u8>,
     },
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium popup widgets"))]
     Popup {
         tab: i32,
         rect: PopupRect,
     },
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium popup widgets"))]
     HidePopup(i32),
     Cursor(i32, CursorShape),
     Url(i32, String),
@@ -153,7 +167,6 @@ pub enum Event {
     /// A page asked a question, which [`Engine::finish_prompt`] answers.
     Prompt(crate::prompt::Request),
     /// Question `id` is no longer asked, as its page navigated away or took it back.
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium prompt lifecycle"))]
     PromptGone(u64),
     /// A tab's status text changed, such as the target of a hovered link; empty when it has none.
     StatusText(i32, String),
@@ -166,7 +179,6 @@ pub enum Event {
     /// A page asked to open a context menu, which [`Engine::finish_context_menu`] answers.
     ContextMenu(crate::chrome::ContextMenuRequest),
     /// The engine dismissed the open context menu for a tab.
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium context menu lifecycle"))]
     ContextMenuDismissed(i32),
     /// Copy text to the client clipboard from a context menu action.
     CopyText(String),
@@ -325,15 +337,14 @@ pub struct TouchInput {
 }
 
 /// Backend-agnostic keyboard event constructed from the RDP client's keyboard layout.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct KeyInput {
     pub scancode: ironrdp_keyboard_layout::Scancode,
     pub down: ironrdp_keyboard_layout::KeyDown,
     pub altgr: bool,
     pub modifiers: InputModifiers,
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium keyboard events"))]
     pub system_key: bool,
-    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium keyboard events"))]
     pub typing: bool,
 }
 
@@ -433,29 +444,28 @@ pub(crate) fn http_origin_of(url: &str) -> Option<String> {
     Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
 }
 
-#[cfg(all(feature = "chromium", not(feature = "sanderling")))]
-pub use chromium::Engine;
-
-#[cfg(all(feature = "sanderling", not(feature = "chromium")))]
-pub use sanderling::Engine;
-
-#[cfg(all(feature = "chromium", feature = "sanderling"))]
 pub enum Engine {
+    #[cfg(feature = "chromium")]
     Chromium(Box<chromium::Engine>),
+    #[cfg(feature = "sanderling")]
     Sanderling(Box<sanderling::Engine>),
+    #[cfg(feature = "untitled")]
+    Untitled(Box<untitled::Engine>),
 }
 
-#[cfg(all(feature = "chromium", feature = "sanderling"))]
 macro_rules! dispatch {
     ($self:expr, $method:ident ( $($arg:expr),* $(,)? )) => {
         match $self {
+            #[cfg(feature = "chromium")]
             Self::Chromium(inner) => inner.$method($($arg),*),
+            #[cfg(feature = "sanderling")]
             Self::Sanderling(inner) => inner.$method($($arg),*),
+            #[cfg(feature = "untitled")]
+            Self::Untitled(inner) => inner.$method($($arg),*),
         }
     };
 }
 
-#[cfg(all(feature = "chromium", feature = "sanderling"))]
 impl Engine {
     #[expect(clippy::too_many_arguments, reason = "forwards Engine::new startup parameters")]
     pub fn new(
@@ -472,6 +482,7 @@ impl Engine {
         pump: std::sync::Arc<crate::pump::Pump>,
     ) -> anyhow::Result<Self> {
         match launch.backend {
+            #[cfg(feature = "chromium")]
             BackendKind::Chromium => Ok(Self::Chromium(Box::new(chromium::Engine::new(
                 launch,
                 profile,
@@ -485,7 +496,22 @@ impl Engine {
                 proxy,
                 pump,
             )?))),
+            #[cfg(feature = "sanderling")]
             BackendKind::Sanderling => Ok(Self::Sanderling(Box::new(sanderling::Engine::new(
+                launch,
+                profile,
+                persistent,
+                log_file,
+                downloads,
+                dvc_downloads,
+                save_downloads,
+                permissions,
+                sound,
+                proxy,
+                pump,
+            )?))),
+            #[cfg(feature = "untitled")]
+            BackendKind::Untitled => Ok(Self::Untitled(Box::new(untitled::Engine::new(
                 launch,
                 profile,
                 persistent,
@@ -730,8 +756,12 @@ impl Engine {
     }
     pub fn shutdown(self) -> anyhow::Result<()> {
         match self {
+            #[cfg(feature = "chromium")]
             Self::Chromium(inner) => inner.shutdown(),
+            #[cfg(feature = "sanderling")]
             Self::Sanderling(inner) => inner.shutdown(),
+            #[cfg(feature = "untitled")]
+            Self::Untitled(inner) => inner.shutdown(),
         }
     }
 }

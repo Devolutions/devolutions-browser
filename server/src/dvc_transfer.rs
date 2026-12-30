@@ -419,6 +419,7 @@ impl DvcPushDownloadManager {
     }
 
     /// Stages CEF download `download_id` on disk and returns the local staging path for CEF to write into.
+    #[allow(dead_code)]
     pub(crate) fn begin(&self, download_id: u32, raw_name: &str, origin: &str) -> anyhow::Result<PathBuf> {
         self.begin_with_purpose(download_id, raw_name, origin, NowBrowserTransferPurpose::DOWNLOAD)
     }

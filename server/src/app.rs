@@ -233,8 +233,12 @@ struct Args {
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
     simulate_devices: bool,
-    /// Browser engine backend (`chromium` or `sanderling`) when both backends are compiled in.
-    #[cfg(all(feature = "chromium", feature = "sanderling"))]
+    /// Browser engine backend (`chromium`, `sanderling`, or `untitled`) when multiple backends are compiled in.
+    #[cfg(any(
+        all(feature = "chromium", feature = "sanderling"),
+        all(feature = "chromium", feature = "untitled"),
+        all(feature = "sanderling", feature = "untitled"),
+    ))]
     #[arg(long, env = "IRONRDP_BROWSER_ENGINE", value_enum)]
     _engine: Option<CliEngine>,
     /// Prevent Chromium from auto-de-elevating on Windows when started from an elevated process.
@@ -243,11 +247,19 @@ struct Args {
     _do_not_de_elevate: bool,
 }
 
-#[cfg(all(feature = "chromium", feature = "sanderling"))]
+#[cfg(any(
+    all(feature = "chromium", feature = "sanderling"),
+    all(feature = "chromium", feature = "untitled"),
+    all(feature = "sanderling", feature = "untitled"),
+))]
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CliEngine {
+    #[cfg(feature = "chromium")]
     Chromium,
+    #[cfg(feature = "sanderling")]
     Sanderling,
+    #[cfg(feature = "untitled")]
+    Untitled,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]

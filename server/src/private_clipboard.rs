@@ -41,7 +41,7 @@ pub struct InMemoryClipboard {
     state: Arc<Mutex<InMemoryState>>,
 }
 
-#[cfg_attr(not(feature = "sanderling"), expect(dead_code, reason = "used by the Sanderling backend"))]
+#[allow(dead_code)]
 impl InMemoryClipboard {
     pub fn new() -> Self {
         Self::default()

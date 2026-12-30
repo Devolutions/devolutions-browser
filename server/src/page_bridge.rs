@@ -18,12 +18,13 @@ use now_browser_pdu::{
 use serde_json::Value;
 
 /// Name of the main-world CDP binding (Web Notifications + Media Session).
-#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium CDP binding registration"))]
+#[allow(dead_code)]
 pub(crate) const BRIDGE_BINDING: &str = "__nowBrowserBridge";
 /// Name of the isolated CDP world used exclusively for credential form observation & autofill.
+#[allow(dead_code)]
 pub(crate) const CRED_WORLD_NAME: &str = "now_browser_cred";
 /// Name of the isolated-world CDP binding (Credentials `0x2C` only).
-#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium CDP binding registration"))]
+#[allow(dead_code)]
 pub(crate) const CRED_BINDING: &str = "__nowBrowserCredBridge";
 
 /// Capabilities that the page bridge enables for a document.
@@ -174,6 +175,7 @@ window.__nowBrowserMediaAction=(action,seekMs)=>{
 ///
 /// Runs inside `CRED_WORLD_NAME` so untrusted page scripts cannot invoke `__nowBrowserCredBridge` or overwrite
 /// `__nowBrowserCredFill`.
+#[allow(dead_code)]
 pub(crate) fn build_isolated_cred_script() -> &'static str {
     r#"(function(){
 if(window.__nowBrowserCredInstalled)return;

@@ -95,10 +95,22 @@ pub fn run_sanderling() -> anyhow::Result<()> {
     app::run(native::LaunchContext::sanderling())
 }
 
-/// Runs the server when compiled exclusively with the Sanderling backend.
+/// Runs the server using the Untitled Browser backend.
+#[cfg(feature = "untitled")]
+pub fn run_untitled() -> anyhow::Result<()> {
+    app::run(native::LaunchContext::untitled())
+}
+
+/// Runs the server when compiled without Chromium (preferring Sanderling if both Sanderling and Untitled are enabled).
 #[cfg(all(feature = "sanderling", not(feature = "chromium")))]
 pub fn run() -> anyhow::Result<()> {
     run_sanderling()
+}
+
+/// Runs the server when compiled exclusively with the Untitled Browser backend.
+#[cfg(all(feature = "untitled", not(feature = "chromium"), not(feature = "sanderling")))]
+pub fn run() -> anyhow::Result<()> {
+    run_untitled()
 }
 
 #[cfg(all(feature = "chromium", windows))]

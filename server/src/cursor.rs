@@ -10,9 +10,9 @@ use cef::{CursorInfo, CursorType};
 
 use crate::lottie::Animation;
 
-#[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
+#[allow(dead_code)]
 const MAX_CUSTOM_INPUT_DIMENSION: u32 = 512;
-#[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
+#[allow(dead_code)]
 const MAX_RDP_POINTER_DIMENSION: u32 = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -33,6 +33,7 @@ pub enum CursorShape {
 }
 
 /// A standard cursor, drawn from Chromium's own cursor set at the client's scale.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum NamedCursor {
     Hand,
@@ -326,7 +327,7 @@ impl CursorShape {
         }
     }
 
-    #[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
+    #[allow(dead_code)]
     pub fn from_top_down_bgra(width: u32, height: u32, hot_x: i32, hot_y: i32, bgra: &[u8]) -> Option<Self> {
         if width == 0 || height == 0 || MAX_CUSTOM_INPUT_DIMENSION < width || MAX_CUSTOM_INPUT_DIMENSION < height {
             return None;

@@ -31,6 +31,8 @@ runtime-core = [
 chromium = ["runtime-core", "dep:cef"]
 # Sanderling (pure-Rust Servo) browser engine backend.
 sanderling = ["runtime-core", "dep:sanderling"]
+# Untitled Browser (pure-Rust engine + Lumen JS) browser engine backend.
+untitled = ["runtime-core", "dep:untitled-engine"]
 # Backwards-compatible alias selecting the Chromium (CEF) backend.
 runtime = ["chromium"]
 bundle = ["chromium", "cef/build-util"]
@@ -51,6 +53,7 @@ rustolonia-theme-fluent = "12.2.4"
 devolutions-browser-chrome = { path = "../chrome" }
 cef = { git = "https://github.com/tauri-apps/cef-rs", rev = "da1a10e485f12e3dd8af978bdfdfe1af0f850057", default-features = false, features = ["sandbox"], optional = true }
 sanderling = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend", default-features = false, features = ["webgl"], optional = true }
+untitled-engine = { package = "engine", git = "https://github.com/mamoreau-devolutions/browser", branch = "feat/embed-rdp-backend", optional = true }
 async-trait = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
 clap = { version = "4.6", features = ["derive", "env"], optional = true }
@@ -256,3 +259,5 @@ selectors = { git = "https://github.com/mamoreau-devolutions/sanderling", branch
 stylo = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
 stylo_atoms = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
 stylo_malloc_size_of = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+# Untitled Browser patches ureq to accept RFC 7230 obs-text bytes in Set-Cookie headers.
+ureq = { git = "https://github.com/mamoreau-devolutions/browser", branch = "feat/embed-rdp-backend" }
