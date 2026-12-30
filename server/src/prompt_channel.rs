@@ -23,30 +23,33 @@ use ironrdp_pdu::PduResult;
 use ironrdp_server::{DynamicChannelFactory, ServerEvent, ServerEventSender};
 use ironrdp_svc::ChannelFlags;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
-use now_browser_pdu::now_proto_pdu::{NowChannelCloseMsg, NowChannelHeartbeatMsg, NowGuid, NowProtoError};
+use now_browser_pdu::now_proto_pdu::{NowChannelCloseMsg, NowChannelHeartbeatMsg, NowGuid, NowProtoError, Uuid};
 use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, DEFAULT_MAX_MESSAGE_SIZE, NowBrowserBatteryInfo, NowBrowserCancelReason, NowBrowserCapsetMsg,
-    NowBrowserColorScheme, NowBrowserContext, NowBrowserContrast, NowBrowserDecision, NowBrowserDownloadAction,
-    NowBrowserDownloadCaps, NowBrowserDownloadRemovedMsg, NowBrowserDownloadState, NowBrowserDownloadStateMsg,
-    NowBrowserEnvCaps, NowBrowserExternalKind, NowBrowserFullscreenFlags, NowBrowserHandoffCaps,
-    NowBrowserHttpAuthFlags, NowBrowserIdleInfo, NowBrowserImageDeleteMsg, NowBrowserImagePutMsg, NowBrowserIndicators,
-    NowBrowserJsDialog, NowBrowserMediaActionMsg, NowBrowserMediaCaps, NowBrowserMediaClearedMsg,
-    NowBrowserMediaSessionMsg, NowBrowserMessage, NowBrowserNotificationCaps, NowBrowserNotificationCloseMsg,
-    NowBrowserNotificationEventKind, NowBrowserNotificationEventMsg, NowBrowserNotificationShowMsg,
-    NowBrowserOmniboxQueryMsg, NowBrowserOmniboxResultMsg, NowBrowserOpenExternalReqMsg, NowBrowserOpenUrlMsg,
-    NowBrowserOrigin, NowBrowserPermission, NowBrowserPermissionRequest, NowBrowserPickerCancelMsg,
-    NowBrowserPickerCaps, NowBrowserPickerFilesMsg, NowBrowserPickerReqMsg, NowBrowserPickerRspMsg,
-    NowBrowserPopupCaps, NowBrowserPopupHideMsg, NowBrowserPopupItem, NowBrowserPopupItemFlags,
-    NowBrowserPopupItemType, NowBrowserPopupKeyboard, NowBrowserPopupKind, NowBrowserPopupShowMsg,
-    NowBrowserPromptAnswer, NowBrowserPromptCancelMsg, NowBrowserPromptCaps, NowBrowserPromptFlags,
-    NowBrowserPromptKind, NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserRect,
-    NowBrowserResyncMsg, NowBrowserScope, NowBrowserScreenInfo, NowBrowserSitePermissionSetMsg,
-    NowBrowserSitePermissionsReqMsg, NowBrowserSitePermissionsRspMsg, NowBrowserTabCaps, NowBrowserTabChanged,
-    NowBrowserTabClosedMsg, NowBrowserTabCommand, NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg,
-    NowBrowserTabFullscreenMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabIndicatorsMsg,
-    NowBrowserTabStateMsg, NowBrowserTabStatusTextMsg, NowBrowserTextCaps, NowBrowserTextCommitMsg,
-    NowBrowserTextCompositionMsg, NowBrowserTextStateMsg, NowBrowserTooltipMsg, NowBrowserTransferCaps,
-    NowBrowserTransferCloseMsg, NowBrowserTransferReadReqMsg, NowBrowserTransferReadRspMsg,
+    NowBrowserColorScheme, NowBrowserContext, NowBrowserContrast, NowBrowserCredCaps, NowBrowserCredFillReqMsg,
+    NowBrowserCredFillRspMsg, NowBrowserCredFormMsg, NowBrowserCredSaveReqMsg, NowBrowserCredSaveRspMsg,
+    NowBrowserCredSuggestionsMsg, NowBrowserDecision, NowBrowserDownloadAction, NowBrowserDownloadCaps,
+    NowBrowserDownloadRemovedMsg, NowBrowserDownloadState, NowBrowserDownloadStateMsg, NowBrowserEnvCaps,
+    NowBrowserExternalKind, NowBrowserFullscreenFlags, NowBrowserHandoffCaps, NowBrowserHttpAuthFlags,
+    NowBrowserIdleInfo, NowBrowserImageDeleteMsg, NowBrowserImagePutMsg, NowBrowserIndicators, NowBrowserJsDialog,
+    NowBrowserMediaActionMsg, NowBrowserMediaCaps, NowBrowserMediaClearedMsg, NowBrowserMediaSessionMsg,
+    NowBrowserMessage, NowBrowserNotificationCaps, NowBrowserNotificationCloseMsg, NowBrowserNotificationEventKind,
+    NowBrowserNotificationEventMsg, NowBrowserNotificationShowMsg, NowBrowserOmniboxQueryMsg,
+    NowBrowserOmniboxResultMsg, NowBrowserOpenExternalReqMsg, NowBrowserOpenUrlMsg, NowBrowserOrigin,
+    NowBrowserPermission, NowBrowserPermissionRequest, NowBrowserPickerCancelMsg, NowBrowserPickerCaps,
+    NowBrowserPickerFilesMsg, NowBrowserPickerReqMsg, NowBrowserPickerRspMsg, NowBrowserPopupCaps,
+    NowBrowserPopupHideMsg, NowBrowserPopupItem, NowBrowserPopupItemFlags, NowBrowserPopupItemType,
+    NowBrowserPopupKeyboard, NowBrowserPopupKind, NowBrowserPopupShowMsg, NowBrowserPromptAnswer,
+    NowBrowserPromptCancelMsg, NowBrowserPromptCaps, NowBrowserPromptFlags, NowBrowserPromptKind,
+    NowBrowserPromptPayload, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserRect, NowBrowserResyncMsg,
+    NowBrowserScope, NowBrowserScreenInfo, NowBrowserSitePermissionSetMsg, NowBrowserSitePermissionsReqMsg,
+    NowBrowserSitePermissionsRspMsg, NowBrowserTabCaps, NowBrowserTabChanged, NowBrowserTabClosedMsg,
+    NowBrowserTabCommand, NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg, NowBrowserTabFullscreenMsg,
+    NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabIndicatorsMsg, NowBrowserTabStateMsg,
+    NowBrowserTabStatusTextMsg, NowBrowserTextCaps, NowBrowserTextCommitMsg, NowBrowserTextCompositionMsg,
+    NowBrowserTextStateMsg, NowBrowserTooltipMsg, NowBrowserTransferCaps, NowBrowserTransferCloseMsg,
+    NowBrowserTransferCommitRspMsg, NowBrowserTransferCreditMsg, NowBrowserTransferReadReqMsg,
+    NowBrowserTransferReadRspMsg, NowBrowserTransferWriteRspMsg,
 };
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Semaphore, oneshot};
@@ -77,22 +80,28 @@ const TAB_EXTRAS: NowBrowserTabCaps = NowBrowserTabCaps::STATE
     .union(NowBrowserTabCaps::HISTORY)
     .union(NowBrowserTabCaps::OMNIBOX);
 
-const POPUP_CAPS: NowBrowserPopupCaps = NowBrowserPopupCaps::CONTEXT_MENU.union(NowBrowserPopupCaps::TOOLTIP);
+const POPUP_CAPS: NowBrowserPopupCaps = NowBrowserPopupCaps::CONTEXT_MENU
+    .union(NowBrowserPopupCaps::AUTOFILL)
+    .union(NowBrowserPopupCaps::TOOLTIP);
 const PICKER_CAPS: NowBrowserPickerCaps = NowBrowserPickerCaps::FILE_OPEN
     .union(NowBrowserPickerCaps::FOLDER)
-    .union(NowBrowserPickerCaps::DELIVER_STREAM);
-const TRANSFER_CAPS: NowBrowserTransferCaps = NowBrowserTransferCaps::IMAGES.union(NowBrowserTransferCaps::READ);
+    .union(NowBrowserPickerCaps::FILE_SAVE)
+    .union(NowBrowserPickerCaps::DELIVER_STREAM)
+    .union(NowBrowserPickerCaps::WRITE);
+const TRANSFER_CAPS: NowBrowserTransferCaps = NowBrowserTransferCaps::IMAGES
+    .union(NowBrowserTransferCaps::READ)
+    .union(NowBrowserTransferCaps::WRITE)
+    .union(NowBrowserTransferCaps::PUSH);
 const HANDOFF_CAPS: NowBrowserHandoffCaps = NowBrowserHandoffCaps::EXTERNAL
     .union(NowBrowserHandoffCaps::CLIENT_BROWSER)
     .union(NowBrowserHandoffCaps::OPEN_URL);
 const ENV_CAPS: NowBrowserEnvCaps = NowBrowserEnvCaps::APPEARANCE
     .union(NowBrowserEnvCaps::LANGUAGES)
-    .union(NowBrowserEnvCaps::POWER)
-    .union(NowBrowserEnvCaps::IDLE)
-    .union(NowBrowserEnvCaps::SCREENS);
+    .union(NowBrowserEnvCaps::IDLE);
 const TEXT_CAPS: NowBrowserTextCaps = NowBrowserTextCaps::COMPOSITION;
 const NOTIFICATION_CAPS: NowBrowserNotificationCaps = NowBrowserNotificationCaps::SHOW;
 const MEDIA_CAPS: NowBrowserMediaCaps = NowBrowserMediaCaps::SESSION;
+const CRED_CAPS: NowBrowserCredCaps = NowBrowserCredCaps::PASSWORDS.union(NowBrowserCredCaps::SAVE);
 
 /// IME composition or commit received from the client over `NOW_BROWSER_TEXT_*_MSG`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -176,10 +185,26 @@ struct Shared {
     picker_rsps: Vec<NowBrowserPickerRspMsg>,
     /// Positioned read responses for DVC Transfer pull streams.
     transfer_read_rsps: Vec<NowBrowserTransferReadRspMsg>,
+    /// Positioned write responses for DVC Transfer save streams.
+    transfer_write_rsps: Vec<NowBrowserTransferWriteRspMsg>,
+    /// Commit responses for DVC Transfer save streams.
+    transfer_commit_rsps: Vec<NowBrowserTransferCommitRspMsg>,
+    /// Flow-control credit grants for server-pushed DVC download streams.
+    transfer_credits: Vec<NowBrowserTransferCreditMsg>,
+    /// Client-initiated Transfer stream closes.
+    transfer_closes: Vec<NowBrowserTransferCloseMsg>,
     /// Notification interactions reported by the client.
     notification_events: Vec<NowBrowserNotificationEventMsg>,
     /// Media session actions requested by the client.
     media_actions: Vec<NowBrowserMediaActionMsg>,
+    /// Credential autofill suggestions reported by the client.
+    cred_suggestions: Vec<NowBrowserCredSuggestionsMsg>,
+    /// Credential fill responses carrying secret values from the client.
+    cred_fill_rsps: Vec<NowBrowserCredFillRspMsg>,
+    /// Credential save decisions from the client.
+    cred_save_rsps: Vec<NowBrowserCredSaveRspMsg>,
+    /// Autofill popup answers `(popup_id, selected_item_id)`.
+    autofill_popup_answers: Vec<(u32, Option<u32>)>,
     sender: Option<UnboundedSender<ServerEvent>>,
     generation: u64,
     open: Option<Open>,
@@ -192,6 +217,7 @@ struct SentContextMenu {
     tab: i32,
     /// Maps NOW-BROWSER `item_id` -> CEF `command_id`.
     commands: BTreeMap<u32, i32>,
+    show: NowBrowserPopupShowMsg,
 }
 
 struct CachedImage {
@@ -218,19 +244,29 @@ struct Open {
     resync: bool,
     /// The status text the client shows for each tab.
     status: BTreeMap<u32, String>,
-    /// The tooltip text last sent for each tab.
-    tooltips: BTreeMap<u32, String>,
+    /// The active find result last sent for each tab.
+    find_results: BTreeMap<u32, NowBrowserTabFindResultMsg>,
+    /// The active fullscreen state last sent for each tab.
+    fullscreen: BTreeMap<u32, NowBrowserTabFullscreenMsg>,
+    /// The tooltip message last sent for each tab.
+    tooltips: BTreeMap<u32, NowBrowserTooltipMsg>,
     /// The active resource indicators last sent for each tab.
-    indicators: BTreeMap<u32, (NowBrowserIndicators, NowBrowserOrigin)>,
+    indicators: BTreeMap<u32, (NowBrowserIndicators, NowBrowserOrigin, u32)>,
+    /// The active media session snapshot last sent for each tab.
+    media_sessions: BTreeMap<u32, NowBrowserMediaSessionMsg>,
+    /// Active notifications currently shown on the client, keyed by GUID.
+    notifications: BTreeMap<Uuid, NowBrowserNotificationShowMsg>,
     /// The last IME text state sent for each tab.
     text_states: BTreeMap<u32, NowBrowserTextStateMsg>,
+    /// The currently outstanding picker request, if any (replayed on RESYNC).
+    active_picker: Option<NowBrowserPickerReqMsg>,
     /// The download classes both sides support, empty until the client sent its capabilities.
     download_caps: NowBrowserDownloadCaps,
     /// The download states the client holds, by download.
     downloads: BTreeMap<u32, NowBrowserDownloadStateMsg>,
     /// The finished downloads the client took off its list, which stay off it.
     removed: BTreeSet<u32>,
-    /// Negotiated popup, picker, transfer, handoff, environment, text, media and notification capabilities.
+    /// Negotiated popup, picker, transfer, handoff, environment, text, media, notification and credential capabilities.
     popup_caps: NowBrowserPopupCaps,
     picker_caps: NowBrowserPickerCaps,
     transfer_caps: NowBrowserTransferCaps,
@@ -239,12 +275,15 @@ struct Open {
     text_caps: NowBrowserTextCaps,
     notification_caps: NowBrowserNotificationCaps,
     media_caps: NowBrowserMediaCaps,
+    cred_caps: NowBrowserCredCaps,
     /// Negotiated heartbeat interval in seconds (0 disables heartbeats).
     heartbeat_interval_secs: u32,
     last_heartbeat_sent: Instant,
     last_rx: Instant,
     /// Open client-rendered context menus, keyed by `popup_id`.
     popups: BTreeMap<u32, SentContextMenu>,
+    /// Open client-rendered autofill popups, keyed by `popup_id`.
+    autofill_popups: BTreeMap<u32, NowBrowserPopupShowMsg>,
     /// Cached per-tab favicon images sent to the client, keyed by `tab_id`.
     tab_images: BTreeMap<u32, CachedImage>,
     /// Total encoded PNG bytes currently in `tab_images`.
@@ -274,14 +313,23 @@ impl Shared {
         self.picker_files.clear();
         self.picker_rsps.clear();
         self.transfer_read_rsps.clear();
+        self.transfer_write_rsps.clear();
+        self.transfer_commit_rsps.clear();
+        self.transfer_credits.clear();
+        self.transfer_closes.clear();
         self.notification_events.clear();
         self.media_actions.clear();
+        self.cred_suggestions.clear();
+        self.cred_fill_rsps.clear();
+        self.cred_save_rsps.clear();
+        self.autofill_popup_answers.clear();
     }
 }
 
 struct Sent {
     id: u64,
     kind: NowBrowserPromptKind,
+    request: NowBrowserPromptReqMsg,
 }
 
 impl PromptChannel {
@@ -305,8 +353,16 @@ impl PromptChannel {
                 picker_files: Vec::new(),
                 picker_rsps: Vec::new(),
                 transfer_read_rsps: Vec::new(),
+                transfer_write_rsps: Vec::new(),
+                transfer_commit_rsps: Vec::new(),
+                transfer_credits: Vec::new(),
+                transfer_closes: Vec::new(),
                 notification_events: Vec::new(),
                 media_actions: Vec::new(),
+                cred_suggestions: Vec::new(),
+                cred_fill_rsps: Vec::new(),
+                cred_save_rsps: Vec::new(),
+                autofill_popup_answers: Vec::new(),
                 sender: None,
                 generation: 0,
                 open: None,
@@ -352,10 +408,17 @@ impl PromptChannel {
         }
         let message = request_message(*next_request, request, document_id);
         let kind = message.kind();
-        match self.send(sender, open, NowBrowserMessage::PromptReq(message)) {
+        match self.send(sender, open, NowBrowserMessage::PromptReq(message.clone())) {
             Ok(true) => {
                 tracing::info!(id = request.id, request = *next_request, "Prompt handed to the client");
-                open.sent.insert(*next_request, Sent { id: request.id, kind });
+                open.sent.insert(
+                    *next_request,
+                    Sent {
+                        id: request.id,
+                        kind,
+                        request: message,
+                    },
+                );
                 true
             }
             Ok(false) => false,
@@ -506,27 +569,51 @@ impl PromptChannel {
 
     /// Reports how find in page goes for the client's last Find command.
     pub(crate) fn find_result(&self, result: NowBrowserTabFindResultMsg) {
-        self.send_tab(NowBrowserTabCaps::FIND, NowBrowserMessage::TabFindResult(result));
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if !open.tab_caps.contains(NowBrowserTabCaps::FIND) {
+            return;
+        }
+        if result.matches == 0 && result.active_ordinal == 0 {
+            open.find_results.remove(&result.tab_id);
+        } else {
+            open.find_results.insert(result.tab_id, result);
+        }
+        let _ = self.send_or_queue(sender, open, NowBrowserMessage::TabFindResult(result));
     }
 
     /// Tells the client that tab `tab`'s page entered or left fullscreen.
     pub(crate) fn fullscreen(&self, tab: u32, document_id: u32, entered: bool, origin: NowBrowserOrigin) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if !open.tab_caps.contains(NowBrowserTabCaps::FULLSCREEN) {
+            return;
+        }
         let flags = if entered {
             NowBrowserFullscreenFlags::ENTERED
         } else {
             NowBrowserFullscreenFlags::empty()
         };
-        self.send_tab(
-            NowBrowserTabCaps::FULLSCREEN,
-            NowBrowserMessage::TabFullscreen(NowBrowserTabFullscreenMsg::new(
-                NowBrowserContext {
-                    tab_id: tab,
-                    document_id,
-                },
-                flags,
-                origin,
-            )),
+        let msg = NowBrowserTabFullscreenMsg::new(
+            NowBrowserContext {
+                tab_id: tab,
+                document_id,
+            },
+            flags,
+            origin,
         );
+        if entered {
+            open.fullscreen.insert(tab, msg.clone());
+        } else {
+            open.fullscreen.remove(&tab);
+        }
+        let _ = self.send_or_queue(sender, open, NowBrowserMessage::TabFullscreen(msg));
     }
 
     /// Reports active camera, microphone or location usage for `tab`.
@@ -548,7 +635,7 @@ impl PromptChannel {
         if open
             .indicators
             .get(&tab)
-            .is_some_and(|(prev, prev_origin)| *prev == in_use && *prev_origin == origin)
+            .is_some_and(|(prev, prev_origin, _)| *prev == in_use && *prev_origin == origin)
         {
             return;
         }
@@ -567,7 +654,7 @@ impl PromptChannel {
             if in_use.is_empty() {
                 open.indicators.remove(&tab);
             } else {
-                open.indicators.insert(tab, (in_use, origin));
+                open.indicators.insert(tab, (in_use, origin, document_id));
             }
         }
     }
@@ -645,7 +732,7 @@ impl PromptChannel {
             NowBrowserRect::new(request.x, request.y, 0, 0),
             items,
         );
-        match self.send_or_queue(sender, open, NowBrowserMessage::PopupShow(show)) {
+        match self.send_or_queue(sender, open, NowBrowserMessage::PopupShow(show.clone())) {
             Ok(true) => {
                 open.popups.insert(
                     popup_id,
@@ -653,6 +740,7 @@ impl PromptChannel {
                         cef_id: request.id,
                         tab: request.tab,
                         commands,
+                        show,
                     },
                 );
                 true
@@ -708,19 +796,19 @@ impl PromptChannel {
             return;
         };
         if !open.popup_caps.contains(NowBrowserPopupCaps::TOOLTIP)
-            || open.tooltips.get(&tab).map_or(text.is_empty(), |shown| shown == text)
+            || open
+                .tooltips
+                .get(&tab)
+                .map_or(text.is_empty(), |shown| shown.text == text)
         {
             return;
         }
-        if let Ok(true) = self.send(
-            sender,
-            open,
-            NowBrowserMessage::Tooltip(NowBrowserTooltipMsg::new(tab, anchor, text)),
-        ) {
+        let msg = NowBrowserTooltipMsg::new(tab, anchor, text);
+        if let Ok(true) = self.send(sender, open, NowBrowserMessage::Tooltip(msg.clone())) {
             if text.is_empty() {
                 open.tooltips.remove(&tab);
             } else {
-                open.tooltips.insert(tab, text.to_owned());
+                open.tooltips.insert(tab, msg);
             }
         }
     }
@@ -1005,14 +1093,70 @@ impl PromptChannel {
         })
     }
 
-    /// Sends a `NOW_BROWSER_PICKER_REQ_MSG` to the client.
+    /// Whether the client supports DVC-native file-save pickers with Transfer WRITE streaming.
+    pub(crate) fn supports_file_save(&self) -> bool {
+        self.lock().open.as_ref().is_some_and(|open| {
+            open.picker_caps
+                .contains(NowBrowserPickerCaps::FILE_SAVE | NowBrowserPickerCaps::DELIVER_STREAM)
+                && open.transfer_caps.contains(NowBrowserTransferCaps::WRITE)
+        })
+    }
+
+    /// Whether the client accepts server-pushed downloads over Transfer PUSH + CREDIT.
+    pub(crate) fn supports_transfer_push(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.transfer_caps.contains(NowBrowserTransferCaps::PUSH))
+    }
+
+    /// Whether the client supports password autofill (`0x2C`).
+    pub(crate) fn supports_passwords(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.cred_caps.contains(NowBrowserCredCaps::PASSWORDS))
+    }
+
+    /// Whether the client supports credential save prompts (`0x2C`).
+    pub(crate) fn supports_cred_save(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.cred_caps.contains(NowBrowserCredCaps::SAVE))
+    }
+
+    /// Whether the client displays web notifications (`0x27`).
+    pub(crate) fn supports_notifications(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.notification_caps.contains(NowBrowserNotificationCaps::SHOW))
+    }
+
+    /// Whether the client follows media sessions (`0x29`).
+    pub(crate) fn supports_media_session(&self) -> bool {
+        self.lock()
+            .open
+            .as_ref()
+            .is_some_and(|open| open.media_caps.contains(NowBrowserMediaCaps::SESSION))
+    }
+
+    /// Sends a `NOW_BROWSER_PICKER_REQ_MSG` to the client and remembers it for `RESYNC`.
     pub(crate) fn send_picker_req(&self, req: NowBrowserPickerReqMsg) -> bool {
         let mut shared = self.lock();
         let Shared { sender, open, .. } = &mut *shared;
         let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return false;
         };
-        matches!(self.send_or_queue(sender, open, NowBrowserMessage::PickerReq(req)), Ok(true))
+        let sent = matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::PickerReq(req.clone())),
+            Ok(true)
+        );
+        if sent {
+            open.active_picker = Some(req);
+        }
+        sent
     }
 
     /// Sends a `NOW_BROWSER_PICKER_CANCEL_MSG` to withdraw an active picker.
@@ -1022,11 +1166,150 @@ impl PromptChannel {
         let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
+        if open.active_picker.as_ref().is_some_and(|p| p.picker_id == picker_id) {
+            open.active_picker = None;
+        }
         let _ = self.send_or_queue(
             sender,
             open,
             NowBrowserMessage::PickerCancel(NowBrowserPickerCancelMsg { picker_id, reason }),
         );
+    }
+
+    /// Sends any Transfer-class outbound message reliably via the outbound queue.
+    pub(crate) fn send_transfer_msg(&self, msg: NowBrowserMessage) -> bool {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return false;
+        };
+        matches!(self.send_or_queue(sender, open, msg), Ok(true))
+    }
+
+    pub(crate) fn take_transfer_write_rsps(&self) -> Vec<NowBrowserTransferWriteRspMsg> {
+        core::mem::take(&mut self.lock().transfer_write_rsps)
+    }
+
+    pub(crate) fn take_transfer_commit_rsps(&self) -> Vec<NowBrowserTransferCommitRspMsg> {
+        core::mem::take(&mut self.lock().transfer_commit_rsps)
+    }
+
+    pub(crate) fn take_transfer_credits(&self) -> Vec<NowBrowserTransferCreditMsg> {
+        core::mem::take(&mut self.lock().transfer_credits)
+    }
+
+    pub(crate) fn take_transfer_closes(&self) -> Vec<NowBrowserTransferCloseMsg> {
+        core::mem::take(&mut self.lock().transfer_closes)
+    }
+
+    /// Allocates a server-scoped `popup_id` for a credential autofill popup.
+    pub(crate) fn alloc_popup_id(&self) -> Option<u32> {
+        let mut shared = self.lock();
+        let open = shared.open.as_mut()?;
+        if !open.popup_caps.contains(NowBrowserPopupCaps::AUTOFILL) {
+            return None;
+        }
+        open.next_popup = open.next_popup.wrapping_add(1) % CLIENT_ALLOCATED_ID;
+        if open.next_popup == 0 {
+            open.next_popup = 1;
+        }
+        Some(open.next_popup)
+    }
+
+    /// Displays an autofill popup (`NOW_BROWSER_POPUP_SHOW_MSG`) on the client.
+    pub(crate) fn show_autofill_popup(&self, show: NowBrowserPopupShowMsg) -> bool {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return false;
+        };
+        if !open.popup_caps.contains(NowBrowserPopupCaps::AUTOFILL) {
+            return false;
+        }
+        let popup_id = show.popup_id;
+        if matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::PopupShow(show.clone())),
+            Ok(true)
+        ) {
+            open.autofill_popups.insert(popup_id, show);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Hides an open autofill popup on the client.
+    pub(crate) fn hide_autofill_popup(&self, popup_id: u32) {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return;
+        };
+        if open.autofill_popups.remove(&popup_id).is_some() {
+            let _ = self.send_or_queue(
+                sender,
+                open,
+                NowBrowserMessage::PopupHide(NowBrowserPopupHideMsg { popup_id }),
+            );
+        }
+    }
+
+    pub(crate) fn take_autofill_popup_answers(&self) -> Vec<(u32, Option<u32>)> {
+        core::mem::take(&mut self.lock().autofill_popup_answers)
+    }
+
+    pub(crate) fn send_cred_form(&self, msg: NowBrowserCredFormMsg) -> bool {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return false;
+        };
+        if !open.cred_caps.contains(NowBrowserCredCaps::PASSWORDS) {
+            return false;
+        }
+        matches!(self.send_or_queue(sender, open, NowBrowserMessage::CredForm(msg)), Ok(true))
+    }
+
+    pub(crate) fn send_cred_fill_req(&self, req: NowBrowserCredFillReqMsg) -> bool {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return false;
+        };
+        if !open.cred_caps.contains(NowBrowserCredCaps::PASSWORDS) {
+            return false;
+        }
+        matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::CredFillReq(req)),
+            Ok(true)
+        )
+    }
+
+    pub(crate) fn send_cred_save_req(&self, req: NowBrowserCredSaveReqMsg) -> bool {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
+            return false;
+        };
+        if !open.cred_caps.contains(NowBrowserCredCaps::SAVE) {
+            return false;
+        }
+        matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::CredSaveReq(req)),
+            Ok(true)
+        )
+    }
+
+    pub(crate) fn take_cred_suggestions(&self) -> Vec<NowBrowserCredSuggestionsMsg> {
+        core::mem::take(&mut self.lock().cred_suggestions)
+    }
+
+    pub(crate) fn take_cred_fill_rsps(&self) -> Vec<NowBrowserCredFillRspMsg> {
+        core::mem::take(&mut self.lock().cred_fill_rsps)
+    }
+
+    pub(crate) fn take_cred_save_rsps(&self) -> Vec<NowBrowserCredSaveRspMsg> {
+        core::mem::take(&mut self.lock().cred_save_rsps)
     }
 
     /// Sends a positioned chunk read request on a client-opened Transfer stream.
@@ -1068,32 +1351,44 @@ impl PromptChannel {
     }
 
     /// Sends a web notification toast to the client when `NotificationCaps::SHOW` is negotiated.
-    #[allow(dead_code)]
     pub(crate) fn publish_notification(&self, msg: NowBrowserNotificationShowMsg) -> bool {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return false;
         };
         if !open.notification_caps.contains(NowBrowserNotificationCaps::SHOW) {
             return false;
         }
-        matches!(
-            self.send(sender, open, NowBrowserMessage::NotificationShow(msg)),
+        let id = msg.notification_id.as_uuid();
+        let sent = matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::NotificationShow(msg.clone())),
             Ok(true)
-        )
+        );
+        if sent {
+            open.notifications.insert(id, msg);
+            while open.notifications.len() > 32 {
+                if let Some(oldest) = open.notifications.keys().next().copied() {
+                    open.notifications.remove(&oldest);
+                }
+            }
+        }
+        sent
     }
 
     /// Dismisses a previously shown web notification on the client.
     #[allow(dead_code)]
     pub(crate) fn close_notification(&self, notification_id: NowGuid) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
         if !open.notification_caps.contains(NowBrowserNotificationCaps::SHOW) {
             return;
         }
-        let _ = self.send(
+        open.notifications.remove(&notification_id.as_uuid());
+        let _ = self.send_or_queue(
             sender,
             open,
             NowBrowserMessage::NotificationClose(NowBrowserNotificationCloseMsg { notification_id }),
@@ -1105,29 +1400,38 @@ impl PromptChannel {
     }
 
     /// Publishes a tab's media session metadata when `MediaCaps::SESSION` is negotiated.
-    #[allow(dead_code)]
     pub(crate) fn publish_media_session(&self, msg: NowBrowserMediaSessionMsg) -> bool {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return false;
         };
         if !open.media_caps.contains(NowBrowserMediaCaps::SESSION) {
             return false;
         }
-        matches!(self.send(sender, open, NowBrowserMessage::MediaSession(msg)), Ok(true))
+        let tab = msg.tab_id;
+        let sent = matches!(
+            self.send_or_queue(sender, open, NowBrowserMessage::MediaSession(msg.clone())),
+            Ok(true)
+        );
+        if sent {
+            open.media_sessions.insert(tab, msg);
+        }
+        sent
     }
 
     /// Clears a tab's active media session on the client.
-    #[allow(dead_code)]
     pub(crate) fn clear_media_session(&self, tab_id: u32) {
-        let shared = self.lock();
-        let (Some(sender), Some(open)) = (shared.sender.as_ref(), shared.open.as_ref()) else {
+        let mut shared = self.lock();
+        let Shared { sender, open, .. } = &mut *shared;
+        let (Some(sender), Some(open)) = (sender.as_ref(), open.as_mut()) else {
             return;
         };
         if !open.media_caps.contains(NowBrowserMediaCaps::SESSION) {
             return;
         }
-        let _ = self.send(
+        open.media_sessions.remove(&tab_id);
+        let _ = self.send_or_queue(
             sender,
             open,
             NowBrowserMessage::MediaCleared(NowBrowserMediaClearedMsg { tab_id }),
@@ -1192,9 +1496,10 @@ impl PromptChannel {
             }
             open.resync = false;
             open.tabs.clear();
-            // Per spec, both sides treat the image cache as empty from the server's RESYNC on; resend cached images
-            // through the reliable outbound queue so none are dropped during permit bursts.
-            let puts: Vec<NowBrowserMessage> = open
+            // Per NOW-BROWSER RESYNC rules:
+            // 1. Both sides treat the image cache as empty from the server's RESYNC on; resend every referenced
+            //    image BEFORE any tab, popup, prompt, notification, or media message referencing it.
+            let mut replay: Vec<NowBrowserMessage> = open
                 .tab_images
                 .values()
                 .map(|image| {
@@ -1207,9 +1512,74 @@ impl PromptChannel {
                     ))
                 })
                 .collect();
-            for put in puts {
-                let _ = self.send_or_queue(sender, open, put);
+            // 2. Replay all current tabs (full fields) right after ImagePut.
+            for tab in tabs {
+                let mut msg = tab.clone();
+                msg.changed = NowBrowserTabChanged::all();
+                replay.push(NowBrowserMessage::TabState(msg));
+                open.tabs.insert(tab.context.tab_id, tab.clone());
             }
+            // 3. Replay active indicators, fullscreen, non-empty status text, find results, tooltips, media sessions,
+            //    downloads, notifications, focused text states, open popups, outstanding prompts, and outstanding
+            //    pickers (preserving buffered picker_files per spec).
+            for (&tab_id, (in_use, origin, doc_id)) in &open.indicators {
+                if !in_use.is_empty() {
+                    replay.push(NowBrowserMessage::TabIndicators(NowBrowserTabIndicatorsMsg::new(
+                        NowBrowserContext {
+                            tab_id,
+                            document_id: *doc_id,
+                        },
+                        *in_use,
+                        origin.clone(),
+                    )));
+                }
+            }
+            for fs in open.fullscreen.values() {
+                replay.push(NowBrowserMessage::TabFullscreen(fs.clone()));
+            }
+            for (&tab_id, text) in &open.status {
+                if !text.is_empty() {
+                    replay.push(NowBrowserMessage::TabStatusText(NowBrowserTabStatusTextMsg::new(
+                        tab_id, text,
+                    )));
+                }
+            }
+            for find in open.find_results.values() {
+                replay.push(NowBrowserMessage::TabFindResult(*find));
+            }
+            for tip in open.tooltips.values() {
+                if !tip.text.is_empty() {
+                    replay.push(NowBrowserMessage::Tooltip(tip.clone()));
+                }
+            }
+            for media in open.media_sessions.values() {
+                replay.push(NowBrowserMessage::MediaSession(media.clone()));
+            }
+            for dl in open.downloads.values() {
+                replay.push(NowBrowserMessage::DownloadState(dl.clone()));
+            }
+            for notif in open.notifications.values() {
+                replay.push(NowBrowserMessage::NotificationShow(notif.clone()));
+            }
+            for text_state in open.text_states.values() {
+                replay.push(NowBrowserMessage::TextState(text_state.clone()));
+            }
+            for menu in open.popups.values() {
+                replay.push(NowBrowserMessage::PopupShow(menu.show.clone()));
+            }
+            for popup in open.autofill_popups.values() {
+                replay.push(NowBrowserMessage::PopupShow(popup.clone()));
+            }
+            for sent in open.sent.values() {
+                replay.push(NowBrowserMessage::PromptReq(sent.request.clone()));
+            }
+            if let Some(picker) = &open.active_picker {
+                replay.push(NowBrowserMessage::PickerReq(picker.clone()));
+            }
+            for msg in replay {
+                let _ = self.send_or_queue(sender, open, msg);
+            }
+            return;
         }
         if !open.outbound.is_empty() {
             // Let queued RESYNC / ImagePut messages go out before TabState references them.
@@ -1404,9 +1774,14 @@ fn clear_open_capabilities(
     open.tab_caps = NowBrowserTabCaps::empty();
     open.tabs.clear();
     open.status.clear();
+    open.find_results.clear();
+    open.fullscreen.clear();
     open.tooltips.clear();
     open.indicators.clear();
+    open.media_sessions.clear();
+    open.notifications.clear();
     open.text_states.clear();
+    open.active_picker = None;
     open.download_caps = NowBrowserDownloadCaps::empty();
     open.downloads.clear();
     open.popup_caps = NowBrowserPopupCaps::empty();
@@ -1417,9 +1792,11 @@ fn clear_open_capabilities(
     open.text_caps = NowBrowserTextCaps::empty();
     open.notification_caps = NowBrowserNotificationCaps::empty();
     open.media_caps = NowBrowserMediaCaps::empty();
+    open.cred_caps = NowBrowserCredCaps::empty();
     open.heartbeat_interval_secs = 0;
     open.tab_images.clear();
     open.image_cache_bytes = 0;
+    open.autofill_popups.clear();
     for (_, sent) in core::mem::take(&mut open.sent) {
         outcomes.push((sent.id, Outcome::Returned));
     }
@@ -1473,8 +1850,16 @@ impl Processor {
             picker_files,
             picker_rsps,
             transfer_read_rsps,
+            transfer_write_rsps,
+            transfer_commit_rsps,
+            transfer_credits,
+            transfer_closes,
             notification_events,
             media_actions,
+            cred_suggestions,
+            cred_fill_rsps,
+            cred_save_rsps,
+            autofill_popup_answers,
             client_prompts,
             client_chrome,
         } = shared;
@@ -1507,6 +1892,7 @@ impl Processor {
                         .with_text_caps(TEXT_CAPS)
                         .with_notification_caps(NOTIFICATION_CAPS)
                         .with_media_caps(MEDIA_CAPS)
+                        .with_cred_caps(CRED_CAPS)
                         .with_max_image_cache_size(SERVER_MAX_IMAGE_CACHE_SIZE);
                 server.heartbeat_interval = Some(SERVER_HEARTBEAT_INTERVAL_SECS);
                 let reply = match client.negotiate(&server) {
@@ -1531,9 +1917,15 @@ impl Processor {
                 open.tab_caps = reply.tab_caps();
                 open.tabs.clear();
                 open.status.clear();
+                open.find_results.clear();
+                open.fullscreen.clear();
                 open.tooltips.clear();
                 open.indicators.clear();
+                open.media_sessions.clear();
+                open.notifications.clear();
                 open.text_states.clear();
+                open.active_picker = None;
+                open.autofill_popups.clear();
                 open.download_caps = reply.download_caps();
                 open.downloads.clear();
                 open.popup_caps = reply.popup_caps();
@@ -1544,6 +1936,7 @@ impl Processor {
                 open.text_caps = reply.text_caps();
                 open.notification_caps = reply.notification_caps();
                 open.media_caps = reply.media_caps();
+                open.cred_caps = reply.cred_caps();
                 open.heartbeat_interval_secs = reply.heartbeat_interval.unwrap_or(60);
                 open.last_heartbeat_sent = Instant::now();
                 open.last_rx = Instant::now();
@@ -1604,6 +1997,13 @@ impl Processor {
                             .and_then(|item_id| menu.commands.get(item_id).copied())
                     };
                     context_menu_answers.push((menu.cef_id, chosen));
+                } else if open.autofill_popups.remove(&response.popup_id).is_some() {
+                    let selected = if response.cancelled {
+                        None
+                    } else {
+                        response.selected.first().copied()
+                    };
+                    autofill_popup_answers.push((response.popup_id, selected));
                 }
                 Vec::new()
             }
@@ -1687,8 +2087,8 @@ impl Processor {
                     action_index = ev.action_index,
                     "Client reported a notification event"
                 );
-                if ev.event == NowBrowserNotificationEventKind::CLICKED {
-                    tracing::debug!(id = %ev.notification_id, "Notification clicked");
+                if ev.event == NowBrowserNotificationEventKind::CLOSED {
+                    open.notifications.remove(&ev.notification_id.as_uuid());
                 }
                 notification_events.push(ev);
                 Vec::new()
@@ -1713,6 +2113,9 @@ impl Processor {
             }
             NowBrowserMessage::PickerRsp(rsp) => {
                 if !open.picker_caps.is_empty() {
+                    if open.active_picker.as_ref().is_some_and(|p| p.picker_id == rsp.picker_id()) {
+                        open.active_picker = None;
+                    }
                     picker_rsps.push(rsp);
                 }
                 Vec::new()
@@ -1730,6 +2133,46 @@ impl Processor {
             NowBrowserMessage::TransferReadRsp(rsp) => {
                 if open.transfer_caps.contains(NowBrowserTransferCaps::READ) {
                     transfer_read_rsps.push(rsp);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::TransferWriteRsp(rsp) => {
+                if open.transfer_caps.contains(NowBrowserTransferCaps::WRITE) {
+                    transfer_write_rsps.push(rsp);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::TransferCommitRsp(rsp) => {
+                if open.transfer_caps.contains(NowBrowserTransferCaps::WRITE) {
+                    transfer_commit_rsps.push(rsp);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::TransferCredit(credit) => {
+                if open.transfer_caps.contains(NowBrowserTransferCaps::PUSH) {
+                    transfer_credits.push(credit);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::TransferClose(close) => {
+                transfer_closes.push(close);
+                Vec::new()
+            }
+            NowBrowserMessage::CredSuggestions(msg) => {
+                if open.cred_caps.contains(NowBrowserCredCaps::PASSWORDS) {
+                    cred_suggestions.push(msg);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::CredFillRsp(rsp) => {
+                if open.cred_caps.contains(NowBrowserCredCaps::PASSWORDS) {
+                    cred_fill_rsps.push(rsp);
+                }
+                Vec::new()
+            }
+            NowBrowserMessage::CredSaveRsp(rsp) => {
+                if open.cred_caps.contains(NowBrowserCredCaps::SAVE) {
+                    cred_save_rsps.push(rsp);
                 }
                 Vec::new()
             }
@@ -1821,8 +2264,16 @@ struct Handling<'a> {
     picker_files: &'a mut Vec<NowBrowserPickerFilesMsg>,
     picker_rsps: &'a mut Vec<NowBrowserPickerRspMsg>,
     transfer_read_rsps: &'a mut Vec<NowBrowserTransferReadRspMsg>,
+    transfer_write_rsps: &'a mut Vec<NowBrowserTransferWriteRspMsg>,
+    transfer_commit_rsps: &'a mut Vec<NowBrowserTransferCommitRspMsg>,
+    transfer_credits: &'a mut Vec<NowBrowserTransferCreditMsg>,
+    transfer_closes: &'a mut Vec<NowBrowserTransferCloseMsg>,
     notification_events: &'a mut Vec<NowBrowserNotificationEventMsg>,
     media_actions: &'a mut Vec<NowBrowserMediaActionMsg>,
+    cred_suggestions: &'a mut Vec<NowBrowserCredSuggestionsMsg>,
+    cred_fill_rsps: &'a mut Vec<NowBrowserCredFillRspMsg>,
+    cred_save_rsps: &'a mut Vec<NowBrowserCredSaveRspMsg>,
+    autofill_popup_answers: &'a mut Vec<(u32, Option<u32>)>,
     client_prompts: bool,
     client_chrome: bool,
 }
@@ -1854,9 +2305,14 @@ impl DvcProcessor for Processor {
             tabs: BTreeMap::new(),
             resync: false,
             status: BTreeMap::new(),
+            find_results: BTreeMap::new(),
+            fullscreen: BTreeMap::new(),
             tooltips: BTreeMap::new(),
             indicators: BTreeMap::new(),
+            media_sessions: BTreeMap::new(),
+            notifications: BTreeMap::new(),
             text_states: BTreeMap::new(),
+            active_picker: None,
             download_caps: NowBrowserDownloadCaps::empty(),
             downloads: BTreeMap::new(),
             removed: BTreeSet::new(),
@@ -1868,10 +2324,12 @@ impl DvcProcessor for Processor {
             text_caps: NowBrowserTextCaps::empty(),
             notification_caps: NowBrowserNotificationCaps::empty(),
             media_caps: NowBrowserMediaCaps::empty(),
+            cred_caps: NowBrowserCredCaps::empty(),
             heartbeat_interval_secs: 0,
             last_heartbeat_sent: Instant::now(),
             last_rx: Instant::now(),
             popups: BTreeMap::new(),
+            autofill_popups: BTreeMap::new(),
             tab_images: BTreeMap::new(),
             image_cache_bytes: 0,
             next_popup: 0,
@@ -1909,8 +2367,16 @@ impl DvcProcessor for Processor {
                 picker_files,
                 picker_rsps,
                 transfer_read_rsps,
+                transfer_write_rsps,
+                transfer_commit_rsps,
+                transfer_credits,
+                transfer_closes,
                 notification_events,
                 media_actions,
+                cred_suggestions,
+                cred_fill_rsps,
+                cred_save_rsps,
+                autofill_popup_answers,
                 ..
             } = &mut *shared;
             let Some(open) = open
@@ -1934,8 +2400,16 @@ impl DvcProcessor for Processor {
                     + picker_files.len()
                     + picker_rsps.len()
                     + transfer_read_rsps.len()
+                    + transfer_write_rsps.len()
+                    + transfer_commit_rsps.len()
+                    + transfer_credits.len()
+                    + transfer_closes.len()
                     + notification_events.len()
-                    + media_actions.len(),
+                    + media_actions.len()
+                    + cred_suggestions.len()
+                    + cred_fill_rsps.len()
+                    + cred_save_rsps.len()
+                    + autofill_popup_answers.len(),
                 open.tab_caps,
                 open.resync,
                 open.removed.len(),
@@ -1960,8 +2434,16 @@ impl DvcProcessor for Processor {
                             picker_files: &mut *picker_files,
                             picker_rsps: &mut *picker_rsps,
                             transfer_read_rsps: &mut *transfer_read_rsps,
+                            transfer_write_rsps: &mut *transfer_write_rsps,
+                            transfer_commit_rsps: &mut *transfer_commit_rsps,
+                            transfer_credits: &mut *transfer_credits,
+                            transfer_closes: &mut *transfer_closes,
                             notification_events: &mut *notification_events,
                             media_actions: &mut *media_actions,
+                            cred_suggestions: &mut *cred_suggestions,
+                            cred_fill_rsps: &mut *cred_fill_rsps,
+                            cred_save_rsps: &mut *cred_save_rsps,
+                            autofill_popup_answers: &mut *autofill_popup_answers,
                             client_prompts: *client_prompts,
                             client_chrome: *client_chrome,
                         };
@@ -1997,8 +2479,16 @@ impl DvcProcessor for Processor {
                     + picker_files.len()
                     + picker_rsps.len()
                     + transfer_read_rsps.len()
+                    + transfer_write_rsps.len()
+                    + transfer_commit_rsps.len()
+                    + transfer_credits.len()
+                    + transfer_closes.len()
                     + notification_events.len()
-                    + media_actions.len(),
+                    + media_actions.len()
+                    + cred_suggestions.len()
+                    + cred_fill_rsps.len()
+                    + cred_save_rsps.len()
+                    + autofill_popup_answers.len(),
                 open.tab_caps,
                 open.resync,
                 open.removed.len(),
@@ -2636,7 +3126,9 @@ mod tests {
             .with_transfer_caps(TRANSFER_CAPS)
             .with_handoff_caps(HANDOFF_CAPS)
             .with_env_caps(ENV_CAPS)
+            .with_notification_caps(NOTIFICATION_CAPS)
             .with_media_caps(MEDIA_CAPS)
+            .with_cred_caps(CRED_CAPS)
             .with_max_image_cache_size(SERVER_MAX_IMAGE_CACHE_SIZE);
         encoded(NowBrowserMessage::Capset(capset))
     }
@@ -3117,7 +3609,7 @@ mod tests {
     fn omnibox_picker_media_and_env_telemetry_roundtrip() {
         use now_browser_pdu::{
             NowBrowserEnvProperty, NowBrowserEnvUpdateMsg, NowBrowserMediaAction, NowBrowserOmniboxKind,
-            NowBrowserOmniboxSuggestion, NowBrowserScreenFlags,
+            NowBrowserOmniboxSuggestion,
         };
 
         let (channel, mut processor, mut events) = open_channel_with(true, true);
@@ -3128,42 +3620,18 @@ mod tests {
 
         let query = NowBrowserOmniboxQueryMsg::new(4, 1, 3, "dev");
         let media_act = NowBrowserMediaActionMsg::new(1, NowBrowserMediaAction::PAUSE, 0);
-        let battery = NowBrowserBatteryInfo {
-            charging: true,
-            level_percent: 88,
-            charging_time_secs: 900,
-            discharging_time_secs: NowBrowserBatteryInfo::UNKNOWN_TIME,
-        };
         let idle = NowBrowserIdleInfo {
-            user_idle: false,
+            user_idle: true,
             screen_locked: false,
         };
-        let screen = NowBrowserScreenInfo {
-            bounds: NowBrowserRect::new(0, 0, 1920, 1080),
-            work_area: NowBrowserRect::new(0, 0, 1920, 1040),
-            scale_percent: 100,
-            flags: NowBrowserScreenFlags::PRIMARY,
-            label: "Primary".to_owned(),
-        };
-        let env = NowBrowserEnvUpdateMsg::new(vec![
-            NowBrowserEnvProperty::battery(&battery),
-            NowBrowserEnvProperty::idle(idle),
-            NowBrowserEnvProperty::screens(std::slice::from_ref(&screen)).expect("screens"),
-        ]);
+        let env = NowBrowserEnvUpdateMsg::new(vec![NowBrowserEnvProperty::idle(idle)]);
         let mut raw = encoded(NowBrowserMessage::OmniboxQuery(query.clone()));
         raw.extend(encoded(NowBrowserMessage::MediaAction(media_act)));
         raw.extend(encoded(NowBrowserMessage::EnvUpdate(env)));
         processor.process(7, &raw).expect("process");
         assert_eq!(channel.take_omnibox_queries(), [query]);
         assert_eq!(channel.take_media_actions(), [media_act]);
-        assert_eq!(
-            channel.take_env_changes(),
-            [
-                EnvChange::Battery(battery),
-                EnvChange::Idle(idle),
-                EnvChange::Screens(vec![screen]),
-            ]
-        );
+        assert_eq!(channel.take_env_changes(), [EnvChange::Idle(idle)]);
 
         let result = NowBrowserOmniboxResultMsg::new(
             4,
@@ -3196,5 +3664,134 @@ mod tests {
         let replies = processor.process(7, &close).expect("close");
         assert!(replies.is_empty());
         assert_eq!(channel.generation(), 0);
+    }
+
+    #[test]
+    fn full_resync_replays_images_before_tabs_and_all_active_state() {
+        use now_browser_pdu::now_proto_pdu::Uuid;
+        use now_browser_pdu::{NowBrowserFileRequest, NowBrowserPickerReqPayload, NowBrowserPlaybackState};
+
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &full_capset()).expect("capset");
+        let _ = written(&mut events);
+
+        let image_id = channel
+            .put_tab_favicon(1, 16, 16, vec![0x89, 0x50, 0x4E, 0x47])
+            .expect("favicon");
+        let mut tab = NowBrowserTabStateMsg::new(NowBrowserContext {
+            tab_id: 1,
+            document_id: 2,
+        });
+        tab.title = "Media Page".to_owned();
+        tab.favicon = image_id;
+        channel.publish_tabs(std::slice::from_ref(&tab));
+        channel.publish_indicators(
+            1,
+            2,
+            NowBrowserIndicators::CAMERA,
+            NowBrowserOrigin::new("https://call.test", "call.test"),
+        );
+        channel.fullscreen(1, 2, true, NowBrowserOrigin::new("https://call.test", "call.test"));
+        channel.status_text(1, "https://call.test/room");
+        channel.tooltip(1, NowBrowserRect::new(10, 20, 0, 0), "Mute");
+        let mut media = NowBrowserMediaSessionMsg::new(1, NowBrowserPlaybackState::PLAYING);
+        media.title = "Track".to_owned();
+        media.artist = "Artist".to_owned();
+        media.album = "Album".to_owned();
+        channel.publish_media_session(media);
+        channel.publish_notification(NowBrowserNotificationShowMsg::new(
+            NowGuid::new(Uuid::from_u128(0x11223344_5566_7788_99aa_bbccddeeff00)),
+            1,
+            NowBrowserOrigin::new("https://call.test", "call.test"),
+            "Ping",
+            "Body",
+        ));
+        channel.send_picker_req(NowBrowserPickerReqMsg::new(
+            5,
+            NowBrowserContext {
+                tab_id: 1,
+                document_id: 2,
+            },
+            NowBrowserRect::default(),
+            NowBrowserOrigin::new("https://call.test", "call.test"),
+            NowBrowserPickerReqPayload::FileOpen(NowBrowserFileRequest::default()),
+        ));
+        let _ = written(&mut events);
+
+        // Request RESYNC and verify ImagePut precedes TabState and all active state replays.
+        processor
+            .process(7, &encoded(NowBrowserMessage::Resync(NowBrowserResyncMsg)))
+            .expect("resync");
+        channel.publish_tabs(std::slice::from_ref(&tab));
+        let sent = written(&mut events);
+        assert!(matches!(sent.first(), Some(NowBrowserMessage::Resync(_))));
+        let img_idx = sent
+            .iter()
+            .position(|m| matches!(m, NowBrowserMessage::ImagePut(p) if p.image_id == image_id))
+            .expect("ImagePut replayed");
+        let tab_idx = sent
+            .iter()
+            .position(|m| matches!(m, NowBrowserMessage::TabState(_)))
+            .expect("TabState replayed");
+        assert!(img_idx < tab_idx, "ImagePut must precede TabState on RESYNC");
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::TabIndicators(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::TabFullscreen(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::TabStatusText(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::Tooltip(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::MediaSession(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::NotificationShow(_))));
+        assert!(sent.iter().any(|m| matches!(m, NowBrowserMessage::PickerReq(_))));
+    }
+
+    #[test]
+    fn file_save_push_downloads_and_credentials_roundtrip() {
+        use now_browser_pdu::{
+            NowBrowserCredFieldValue, NowBrowserCredFillRspMsg, NowBrowserCredSaveRspMsg, NowBrowserCredSuggestion,
+            NowBrowserCredSuggestionsMsg, NowBrowserTransferCommitRspMsg, NowBrowserTransferWriteRspMsg,
+        };
+
+        let (channel, mut processor, mut events) = open_channel_with(true, true);
+        processor.process(7, &full_capset()).expect("capset");
+        let _ = written(&mut events);
+
+        assert!(channel.supports_file_save());
+        assert!(channel.supports_transfer_push());
+        assert!(channel.supports_passwords());
+        assert!(channel.supports_cred_save());
+
+        let mut raw = encoded(NowBrowserMessage::TransferWriteRsp(NowBrowserTransferWriteRspMsg::new(1)));
+        raw.extend(encoded(NowBrowserMessage::TransferCommitRsp(
+            NowBrowserTransferCommitRspMsg::new(2),
+        )));
+        raw.extend(encoded(NowBrowserMessage::TransferCredit(
+            NowBrowserTransferCreditMsg::new(3, 65_536),
+        )));
+        raw.extend(encoded(NowBrowserMessage::CredSuggestions(
+            NowBrowserCredSuggestionsMsg::new(
+                4,
+                NowBrowserContext {
+                    tab_id: 1,
+                    document_id: 1,
+                },
+                vec![NowBrowserCredSuggestion::new("c1", "ada", "app.test")],
+            ),
+        )));
+        raw.extend(encoded(NowBrowserMessage::CredFillRsp(NowBrowserCredFillRspMsg::new(
+            5,
+            vec![NowBrowserCredFieldValue::new(10, "pw")],
+        ))));
+        raw.extend(encoded(NowBrowserMessage::CredSaveRsp(NowBrowserCredSaveRspMsg::new(
+            6,
+            NowBrowserDecision::Allow,
+            false,
+        ))));
+        processor.process(7, &raw).expect("process");
+
+        assert_eq!(channel.take_transfer_write_rsps().len(), 1);
+        assert_eq!(channel.take_transfer_commit_rsps().len(), 1);
+        assert_eq!(channel.take_transfer_credits().len(), 1);
+        assert_eq!(channel.take_cred_suggestions().len(), 1);
+        assert_eq!(channel.take_cred_fill_rsps().len(), 1);
+        assert_eq!(channel.take_cred_save_rsps().len(), 1);
     }
 }

@@ -14,9 +14,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use now_browser_pdu::{
     CLIENT_ALLOCATED_ID, MAX_TRANSFER_CHUNK_SIZE, NowBrowserContext, NowBrowserDecision, NowBrowserFileDelivery,
     NowBrowserFileFilter, NowBrowserFileRequest, NowBrowserFileRequestFlags, NowBrowserOrigin, NowBrowserPickedFile,
-    NowBrowserPickerAnswer, NowBrowserPickerFilesMsg, NowBrowserPickerKind, NowBrowserPickerReqMsg,
-    NowBrowserPickerReqPayload, NowBrowserPickerRspMsg, NowBrowserRect, NowBrowserStartIn, NowBrowserTransferCloseMsg,
-    NowBrowserTransferReadReqMsg, NowBrowserTransferReadRspMsg,
+    NowBrowserPickedFileFlags, NowBrowserPickerAnswer, NowBrowserPickerFilesMsg, NowBrowserPickerKind,
+    NowBrowserPickerReqMsg, NowBrowserPickerReqPayload, NowBrowserPickerRspMsg, NowBrowserRect, NowBrowserStartIn,
+    NowBrowserTransferCloseMsg, NowBrowserTransferReadReqMsg, NowBrowserTransferReadRspMsg,
 };
 
 use crate::files::{self, Mode};
@@ -40,6 +40,14 @@ pub(crate) enum PickerAction {
         cef_id: u64,
         paths: Option<Vec<PathBuf>>,
         closes: Vec<NowBrowserTransferCloseMsg>,
+    },
+    /// A `FILE_SAVE` picker finished: CEF should write to `staged_path`, which will be written and committed to
+    /// `stream_id` over `NOW_BROWSER_TRANSFER_WRITE_REQ_MSG` + `COMMIT_REQ_MSG`.
+    SaveTarget {
+        cef_id: u64,
+        stream_id: u32,
+        staged_path: PathBuf,
+        name: String,
     },
 }
 
@@ -126,6 +134,13 @@ impl DvcPickerManager {
             .is_some_and(|a| a.kind == NowBrowserPickerKind::FOLDER_OPEN)
     }
 
+    /// Whether the active picker (if any) is a file-save picker.
+    pub(crate) fn active_is_save(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.kind == NowBrowserPickerKind::FILE_SAVE)
+    }
+
     /// Cancels any active picker and resets the per-session byte counter on client disconnect/reset.
     pub(crate) fn reset_session(&mut self) -> Option<(u64, Vec<NowBrowserTransferCloseMsg>)> {
         self.session_bytes = 0;
@@ -169,7 +184,7 @@ impl DvcPickerManager {
                     }
                     flags
                 }
-                Mode::Save => return None,
+                Mode::Save => flags | NowBrowserFileRequestFlags::WRITE,
             },
             start_in: NowBrowserStartIn::DEFAULT,
             accept,
@@ -179,7 +194,7 @@ impl DvcPickerManager {
         let payload = match request.mode {
             Mode::Open | Mode::OpenMultiple => NowBrowserPickerReqPayload::FileOpen(file_req),
             Mode::Folder => NowBrowserPickerReqPayload::FolderOpen(file_req),
-            Mode::Save => return None,
+            Mode::Save => NowBrowserPickerReqPayload::FileSave(file_req),
         };
         let kind = payload.kind();
         let picker_id = self.alloc_picker_id();
@@ -262,6 +277,44 @@ impl DvcPickerManager {
                     closes: close_all(&all_stream_ids, false),
                 });
             }
+        }
+        if active.kind == NowBrowserPickerKind::FILE_SAVE {
+            let active = self.active.take().expect("checked");
+            if picked.len() != 1 || overflow_truncated {
+                return Some(PickerAction::Finish {
+                    cef_id: active.cef_id,
+                    paths: None,
+                    closes: close_all(&all_stream_ids, false),
+                });
+            }
+            let entry = picked.into_iter().next().expect("checked");
+            if entry.delivery != NowBrowserFileDelivery::STREAM
+                || entry.stream_id == 0
+                || !entry.flags.contains(NowBrowserPickedFileFlags::WRITABLE)
+                || !NowBrowserPickedFile::is_valid_name(&entry.name)
+            {
+                return Some(PickerAction::Finish {
+                    cef_id: active.cef_id,
+                    paths: None,
+                    closes: close_all(&all_stream_ids, false),
+                });
+            }
+            let root_dir = unique_staging_dir(&self.base_dir);
+            if create_private_dir(&root_dir).is_err() {
+                return Some(PickerAction::Finish {
+                    cef_id: active.cef_id,
+                    paths: None,
+                    closes: close_all(&all_stream_ids, false),
+                });
+            }
+            let staged_path = root_dir.join(upload::staging_name(&entry.name));
+            self.retain_dir(root_dir);
+            return Some(PickerAction::SaveTarget {
+                cef_id: active.cef_id,
+                stream_id: entry.stream_id,
+                staged_path,
+                name: entry.name,
+            });
         }
         if picked.is_empty() || overflow_truncated || picked.len() > limits.files {
             let active = self.active.take().expect("checked");
@@ -433,6 +486,7 @@ impl DvcPickerManager {
                 PickerAction::Send { closes, .. } | PickerAction::Finish { closes, .. } => {
                     closes.insert(0, NowBrowserTransferCloseMsg::new(closed_stream, true));
                 }
+                PickerAction::SaveTarget { .. } => {}
             }
             Some(step)
         } else {

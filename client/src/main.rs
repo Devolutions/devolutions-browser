@@ -8,6 +8,7 @@
 mod chrome;
 #[cfg(windows)]
 mod clip;
+mod credentials;
 #[cfg(windows)]
 mod devices;
 mod favicons;

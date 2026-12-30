@@ -18,21 +18,27 @@ use ironrdp_svc::ChannelFlags;
 use now_browser_pdu::now_proto_pdu::ironrdp_core as now_core;
 use now_browser_pdu::now_proto_pdu::{NowChannelCloseMsg, NowGuid, NowProtoError};
 use now_browser_pdu::{
-    NowBrowserBatteryInfo, NowBrowserCapsetMsg, NowBrowserColorScheme, NowBrowserContext, NowBrowserContrast,
-    NowBrowserDecision, NowBrowserDownloadAction, NowBrowserDownloadActionMsg, NowBrowserDownloadCaps,
-    NowBrowserDownloadStateMsg, NowBrowserEnvCaps, NowBrowserEnvProperty, NowBrowserEnvUpdateMsg,
-    NowBrowserHandoffCaps, NowBrowserIdleInfo, NowBrowserImagePutMsg, NowBrowserMediaAction, NowBrowserMediaActionMsg,
-    NowBrowserMediaCaps, NowBrowserMediaSessionMsg, NowBrowserMessage, NowBrowserNotificationCaps,
-    NowBrowserNotificationEventKind, NowBrowserNotificationEventMsg, NowBrowserNotificationShowMsg,
-    NowBrowserOmniboxQueryMsg, NowBrowserOmniboxResultMsg, NowBrowserOpenExternalReqMsg, NowBrowserOpenExternalRspMsg,
-    NowBrowserOpenUrlMsg, NowBrowserPermission, NowBrowserPickerCaps, NowBrowserPickerFilesMsg, NowBrowserPickerReqMsg,
-    NowBrowserPickerRspMsg, NowBrowserPopupCaps, NowBrowserPopupRspMsg, NowBrowserPopupShowMsg, NowBrowserPromptAnswer,
-    NowBrowserPromptCaps, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserRect, NowBrowserScreenInfo,
-    NowBrowserSitePermissionSetMsg, NowBrowserSitePermissionSetting, NowBrowserSitePermissionsReqMsg,
-    NowBrowserSitePermissionsRspMsg, NowBrowserTabCaps, NowBrowserTabCommandMsg, NowBrowserTabFindResultMsg,
-    NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabIndicatorsMsg, NowBrowserTabStateMsg,
-    NowBrowserTextCaps, NowBrowserTextCommitMsg, NowBrowserTextStateMsg, NowBrowserTransferCaps,
-    NowBrowserTransferOpenMsg, NowBrowserTransferReadReqMsg, NowBrowserTransferReadRspMsg,
+    NowBrowserBatteryInfo, NowBrowserCapsetMsg, NowBrowserCertSelectReqMsg, NowBrowserCertSelectRspMsg,
+    NowBrowserCertSignReqMsg, NowBrowserCertSignRspMsg, NowBrowserColorScheme, NowBrowserContext, NowBrowserContrast,
+    NowBrowserCredCaps, NowBrowserCredFillReqMsg, NowBrowserCredFillRspMsg, NowBrowserCredFormMsg,
+    NowBrowserCredSaveReqMsg, NowBrowserCredSaveRspMsg, NowBrowserCredSuggestionsMsg, NowBrowserDecision,
+    NowBrowserDownloadAction, NowBrowserDownloadActionMsg, NowBrowserDownloadCaps, NowBrowserDownloadStateMsg,
+    NowBrowserEnvCaps, NowBrowserEnvProperty, NowBrowserEnvUpdateMsg, NowBrowserHandoffCaps, NowBrowserIdleInfo,
+    NowBrowserImagePutMsg, NowBrowserMediaAction, NowBrowserMediaActionMsg, NowBrowserMediaCaps,
+    NowBrowserMediaSessionMsg, NowBrowserMessage, NowBrowserNotificationCaps, NowBrowserNotificationEventKind,
+    NowBrowserNotificationEventMsg, NowBrowserNotificationShowMsg, NowBrowserOmniboxQueryMsg,
+    NowBrowserOmniboxResultMsg, NowBrowserOpenExternalReqMsg, NowBrowserOpenExternalRspMsg, NowBrowserOpenUrlMsg,
+    NowBrowserPermission, NowBrowserPickerCaps, NowBrowserPickerFilesMsg, NowBrowserPickerReqMsg,
+    NowBrowserPickerRspMsg, NowBrowserPopupCaps, NowBrowserPopupRspMsg, NowBrowserPopupShowMsg,
+    NowBrowserPromptAnswer, NowBrowserPromptCaps, NowBrowserPromptReqMsg, NowBrowserPromptRspMsg, NowBrowserRect,
+    NowBrowserScreenInfo, NowBrowserSitePermissionSetMsg, NowBrowserSitePermissionSetting,
+    NowBrowserSitePermissionsReqMsg, NowBrowserSitePermissionsRspMsg, NowBrowserTabCaps, NowBrowserTabCommandMsg,
+    NowBrowserTabFindResultMsg, NowBrowserTabHistoryReqMsg, NowBrowserTabHistoryRspMsg, NowBrowserTabIndicatorsMsg,
+    NowBrowserTabStateMsg, NowBrowserTextCaps, NowBrowserTextCommitMsg, NowBrowserTextStateMsg,
+    NowBrowserTransferCaps, NowBrowserTransferCloseMsg, NowBrowserTransferCommitReqMsg,
+    NowBrowserTransferCommitRspMsg, NowBrowserTransferCreditMsg, NowBrowserTransferOpenMsg,
+    NowBrowserTransferPushMsg, NowBrowserTransferReadReqMsg, NowBrowserTransferReadRspMsg,
+    NowBrowserTransferWriteReqMsg, NowBrowserTransferWriteRspMsg,
 };
 
 /// The four-byte size and the class, type and flags in front of every NOW-BROWSER message body.
@@ -64,14 +70,22 @@ pub struct Granted {
     pub indicators: bool,
     /// The window renders page context menus natively.
     pub context_menu: bool,
+    /// The window renders credential/form autofill popups natively.
+    pub autofill_popup: bool,
     /// The window renders page hover tooltips natively.
     pub tooltip: bool,
     /// The window serves native OS open-file pickers with Transfer READ streams.
     pub file_picker: bool,
     /// The window serves native OS folder pickers with Transfer READ streams.
     pub folder_picker: bool,
+    /// The window serves native OS save-file pickers with Transfer WRITE streams.
+    pub file_save: bool,
     /// The window receives server-sent PNG favicons via the Transfer image cache.
     pub images: bool,
+    /// The window serves writable Transfer streams (`WRITE` + `COMMIT`).
+    pub transfer_write: bool,
+    /// The window accepts server-pushed download streams (`PUSH` + `CREDIT`).
+    pub transfer_push: bool,
     /// The window handles external protocol handoff requests locally.
     pub external_handoff: bool,
     /// The window handles "Open in local browser" web link handoffs locally.
@@ -94,6 +108,10 @@ pub struct Granted {
     pub notifications: bool,
     /// The window receives media session metadata and can dispatch media actions.
     pub media_session: bool,
+    /// The window provides password autofill suggestions & fill values.
+    pub cred_passwords: bool,
+    /// The window handles credential save prompts.
+    pub cred_save: bool,
     /// Negotiated heartbeat interval in seconds (0 when disabled).
     pub heartbeat_interval: u32,
 }
@@ -111,8 +129,11 @@ impl Granted {
         let text = capset.text_caps();
         let notifications = capset.notification_caps();
         let media = capset.media_caps();
+        let cred = capset.cred_caps();
         let can_stream =
             picker.contains(NowBrowserPickerCaps::DELIVER_STREAM) && transfer.contains(NowBrowserTransferCaps::READ);
+        let can_write_stream =
+            picker.contains(NowBrowserPickerCaps::DELIVER_STREAM) && transfer.contains(NowBrowserTransferCaps::WRITE);
         Self {
             chrome: tabs.contains(NowBrowserTabCaps::CLIENT_CHROME),
             status_text: tabs.contains(NowBrowserTabCaps::STATUS_TEXT),
@@ -123,10 +144,14 @@ impl Granted {
             fullscreen: tabs.contains(NowBrowserTabCaps::FULLSCREEN),
             indicators: tabs.contains(NowBrowserTabCaps::INDICATORS),
             context_menu: popups.contains(NowBrowserPopupCaps::CONTEXT_MENU),
+            autofill_popup: popups.contains(NowBrowserPopupCaps::AUTOFILL),
             tooltip: popups.contains(NowBrowserPopupCaps::TOOLTIP),
             file_picker: can_stream && picker.contains(NowBrowserPickerCaps::FILE_OPEN),
             folder_picker: can_stream && picker.contains(NowBrowserPickerCaps::FOLDER),
+            file_save: can_write_stream && picker.contains(NowBrowserPickerCaps::FILE_SAVE),
             images: transfer.contains(NowBrowserTransferCaps::IMAGES),
+            transfer_write: transfer.contains(NowBrowserTransferCaps::WRITE),
+            transfer_push: transfer.contains(NowBrowserTransferCaps::PUSH),
             external_handoff: handoff.contains(NowBrowserHandoffCaps::EXTERNAL),
             client_browser_handoff: handoff.contains(NowBrowserHandoffCaps::CLIENT_BROWSER),
             open_url: handoff.contains(NowBrowserHandoffCaps::OPEN_URL),
@@ -138,6 +163,8 @@ impl Granted {
             text_composition: text.contains(NowBrowserTextCaps::COMPOSITION),
             notifications: notifications.contains(NowBrowserNotificationCaps::SHOW),
             media_session: media.contains(NowBrowserMediaCaps::SESSION),
+            cred_passwords: cred.contains(NowBrowserCredCaps::PASSWORDS),
+            cred_save: cred.contains(NowBrowserCredCaps::SAVE),
             heartbeat_interval: capset.heartbeat_interval.unwrap_or(60),
         }
     }
@@ -204,12 +231,32 @@ pub enum Update {
     PickerCancel(u32),
     /// The server requested a positioned chunk from a client-opened Transfer read stream.
     TransferReadReq(NowBrowserTransferReadReqMsg),
+    /// The server requested a positioned write chunk on a client-opened Transfer save stream.
+    TransferWriteReq(Box<NowBrowserTransferWriteReqMsg>),
+    /// The server asked to flush and atomically commit a client-opened Transfer save stream.
+    TransferCommitReq(NowBrowserTransferCommitReqMsg),
+    /// The server opened a server-owned pushed download stream.
+    TransferOpen(Box<NowBrowserTransferOpenMsg>),
+    /// The server pushed a chunk for a server-owned download stream.
+    TransferPush(Box<NowBrowserTransferPushMsg>),
     /// The server closed a Transfer stream.
-    TransferClose(u32),
+    TransferClose { stream_id: u32, commit: bool },
     /// The server updated a tab's active media session metadata.
     MediaSession(Box<NowBrowserMediaSessionMsg>),
     /// The server cleared a tab's active media session.
     MediaCleared(u32),
+    /// The server reported a focused fillable credential form.
+    CredForm(Box<NowBrowserCredFormMsg>),
+    /// The server asked for secret field values for a chosen suggestion.
+    CredFillReq(Box<NowBrowserCredFillReqMsg>),
+    /// The server offered to save submitted credentials.
+    CredSaveReq(Box<NowBrowserCredSaveReqMsg>),
+    /// The server asked to select a client TLS certificate.
+    CertSelectReq(Box<NowBrowserCertSelectReqMsg>),
+    /// The server asked to sign TLS handshake data with a selected certificate key.
+    CertSignReq(Box<NowBrowserCertSignReqMsg>),
+    /// The server released a previously selected certificate key.
+    CertRelease(u32),
     /// The channel closed: the server draws the chrome again, and takes back the questions it handed over.
     Gone,
 }
@@ -237,28 +284,34 @@ pub const PROMPT_CAPS: NowBrowserPromptCaps = NowBrowserPromptCaps::PERMISSION
     .union(NowBrowserPromptCaps::HTTP_AUTH)
     .union(NowBrowserPromptCaps::SITE_PERMISSIONS);
 
-/// The popup capabilities a window that renders native context menus and page tooltips asks for.
-pub const POPUP_CAPS: NowBrowserPopupCaps = NowBrowserPopupCaps::CONTEXT_MENU.union(NowBrowserPopupCaps::TOOLTIP);
+/// The popup capabilities a window that renders native context menus, autofill menus, and page tooltips asks for.
+pub const POPUP_CAPS: NowBrowserPopupCaps = NowBrowserPopupCaps::CONTEXT_MENU
+    .union(NowBrowserPopupCaps::AUTOFILL)
+    .union(NowBrowserPopupCaps::TOOLTIP);
 
-/// The picker capabilities a window that serves native OS file/folder pickers asks for.
+/// The picker capabilities a window that serves native OS open/save file and folder pickers asks for.
 pub const PICKER_CAPS: NowBrowserPickerCaps = NowBrowserPickerCaps::FILE_OPEN
     .union(NowBrowserPickerCaps::FOLDER)
-    .union(NowBrowserPickerCaps::DELIVER_STREAM);
+    .union(NowBrowserPickerCaps::FILE_SAVE)
+    .union(NowBrowserPickerCaps::DELIVER_STREAM)
+    .union(NowBrowserPickerCaps::WRITE);
 
-/// The transfer capabilities a window that displays favicons and serves picked-file read streams asks for.
-pub const TRANSFER_CAPS: NowBrowserTransferCaps = NowBrowserTransferCaps::IMAGES.union(NowBrowserTransferCaps::READ);
+/// The transfer capabilities a window that displays favicons, serves picked-file read/write streams, and accepts
+/// pushed downloads asks for.
+pub const TRANSFER_CAPS: NowBrowserTransferCaps = NowBrowserTransferCaps::IMAGES
+    .union(NowBrowserTransferCaps::READ)
+    .union(NowBrowserTransferCaps::WRITE)
+    .union(NowBrowserTransferCaps::PUSH);
 
 /// The handoff capabilities a window that opens custom-scheme or local-browser links and hands URLs to the server asks for.
 pub const HANDOFF_CAPS: NowBrowserHandoffCaps = NowBrowserHandoffCaps::EXTERNAL
     .union(NowBrowserHandoffCaps::CLIENT_BROWSER)
     .union(NowBrowserHandoffCaps::OPEN_URL);
 
-/// The environment capabilities a window that synchronizes appearance, languages, and host telemetry asks for.
+/// The environment capabilities a window that synchronizes appearance, languages, and idle state asks for.
 pub const ENV_CAPS: NowBrowserEnvCaps = NowBrowserEnvCaps::APPEARANCE
     .union(NowBrowserEnvCaps::LANGUAGES)
-    .union(NowBrowserEnvCaps::POWER)
-    .union(NowBrowserEnvCaps::IDLE)
-    .union(NowBrowserEnvCaps::SCREENS);
+    .union(NowBrowserEnvCaps::IDLE);
 
 /// The text input capabilities a window that sends IME / composed text commits asks for.
 pub const TEXT_CAPS: NowBrowserTextCaps = NowBrowserTextCaps::COMPOSITION;
@@ -268,6 +321,9 @@ pub const NOTIFICATION_CAPS: NowBrowserNotificationCaps = NowBrowserNotification
 
 /// The media session capabilities this window advertises.
 pub const MEDIA_CAPS: NowBrowserMediaCaps = NowBrowserMediaCaps::SESSION;
+
+/// The credential capabilities this window advertises (password autofill + save prompts).
+pub const CRED_CAPS: NowBrowserCredCaps = NowBrowserCredCaps::PASSWORDS.union(NowBrowserCredCaps::SAVE);
 
 /// The window's handle on the channel: it sends tab commands and answers while the channel is open.
 #[derive(Clone)]
@@ -285,6 +341,7 @@ pub struct Link {
     text_caps: NowBrowserTextCaps,
     notification_caps: NowBrowserNotificationCaps,
     media_caps: NowBrowserMediaCaps,
+    cred_caps: NowBrowserCredCaps,
 }
 
 impl Default for Link {
@@ -347,6 +404,11 @@ impl Link {
             } else {
                 NowBrowserMediaCaps::empty()
             },
+            cred_caps: if client_chrome {
+                CRED_CAPS
+            } else {
+                NowBrowserCredCaps::empty()
+            },
         }
     }
 
@@ -366,6 +428,7 @@ impl Link {
             text_caps: self.text_caps,
             notification_caps: self.notification_caps,
             media_caps: self.media_caps,
+            cred_caps: self.cred_caps,
             deliver,
             buffer: Vec::new(),
             asked: None,
@@ -534,6 +597,51 @@ impl Link {
         self.send_message(input, NowBrowserMessage::TransferReadRsp(rsp));
     }
 
+    /// Sends a positioned chunk write response for a Transfer save stream.
+    pub fn transfer_write_rsp(&self, input: &RdpInputSender, rsp: NowBrowserTransferWriteRspMsg) {
+        self.send_message(input, NowBrowserMessage::TransferWriteRsp(rsp));
+    }
+
+    /// Sends a commit response for a Transfer save stream.
+    pub fn transfer_commit_rsp(&self, input: &RdpInputSender, rsp: NowBrowserTransferCommitRspMsg) {
+        self.send_message(input, NowBrowserMessage::TransferCommitRsp(rsp));
+    }
+
+    /// Grants flow-control credit for a server-pushed Transfer download stream.
+    pub fn transfer_credit(&self, input: &RdpInputSender, msg: NowBrowserTransferCreditMsg) {
+        self.send_message(input, NowBrowserMessage::TransferCredit(msg));
+    }
+
+    /// Closes a Transfer stream.
+    pub fn transfer_close(&self, input: &RdpInputSender, msg: NowBrowserTransferCloseMsg) {
+        self.send_message(input, NowBrowserMessage::TransferClose(msg));
+    }
+
+    /// Sends autofill credential suggestions (labels only) for a reported form.
+    pub fn cred_suggestions(&self, input: &RdpInputSender, msg: NowBrowserCredSuggestionsMsg) {
+        self.send_message(input, NowBrowserMessage::CredSuggestions(msg));
+    }
+
+    /// Sends requested credential field values for a chosen suggestion.
+    pub fn cred_fill_rsp(&self, input: &RdpInputSender, rsp: NowBrowserCredFillRspMsg) {
+        self.send_message(input, NowBrowserMessage::CredFillRsp(rsp));
+    }
+
+    /// Sends the user's decision for a credential save request.
+    pub fn cred_save_rsp(&self, input: &RdpInputSender, rsp: NowBrowserCredSaveRspMsg) {
+        self.send_message(input, NowBrowserMessage::CredSaveRsp(rsp));
+    }
+
+    /// Answers a client certificate selection request.
+    pub fn cert_select_rsp(&self, input: &RdpInputSender, rsp: NowBrowserCertSelectRspMsg) {
+        self.send_message(input, NowBrowserMessage::CertSelectRsp(rsp));
+    }
+
+    /// Answers a client certificate signing request.
+    pub fn cert_sign_rsp(&self, input: &RdpInputSender, rsp: NowBrowserCertSignRspMsg) {
+        self.send_message(input, NowBrowserMessage::CertSignRsp(rsp));
+    }
+
     /// Sends overflow picked-file entries before `NOW_BROWSER_PICKER_RSP_MSG`.
     pub fn picker_files(&self, input: &RdpInputSender, msg: NowBrowserPickerFilesMsg) {
         self.send_message(input, NowBrowserMessage::PickerFiles(msg));
@@ -614,6 +722,7 @@ pub struct Processor {
     text_caps: NowBrowserTextCaps,
     notification_caps: NowBrowserNotificationCaps,
     media_caps: NowBrowserMediaCaps,
+    cred_caps: NowBrowserCredCaps,
     deliver: Deliver,
     /// Bytes of a message split across DVC messages.
     buffer: Vec<u8>,
@@ -771,8 +880,27 @@ impl Processor {
                 (self.deliver)(Update::TransferReadReq(req));
                 Vec::new()
             }
+            NowBrowserMessage::TransferWriteReq(req) => {
+                (self.deliver)(Update::TransferWriteReq(Box::new(req)));
+                Vec::new()
+            }
+            NowBrowserMessage::TransferCommitReq(req) => {
+                (self.deliver)(Update::TransferCommitReq(req));
+                Vec::new()
+            }
+            NowBrowserMessage::TransferOpen(open) => {
+                (self.deliver)(Update::TransferOpen(Box::new(open)));
+                Vec::new()
+            }
+            NowBrowserMessage::TransferPush(push) => {
+                (self.deliver)(Update::TransferPush(Box::new(push)));
+                Vec::new()
+            }
             NowBrowserMessage::TransferClose(close) => {
-                (self.deliver)(Update::TransferClose(close.stream_id()));
+                (self.deliver)(Update::TransferClose {
+                    stream_id: close.stream_id(),
+                    commit: close.commit(),
+                });
                 Vec::new()
             }
             NowBrowserMessage::MediaSession(session) => {
@@ -781,6 +909,30 @@ impl Processor {
             }
             NowBrowserMessage::MediaCleared(cleared) => {
                 (self.deliver)(Update::MediaCleared(cleared.tab_id));
+                Vec::new()
+            }
+            NowBrowserMessage::CredForm(form) => {
+                (self.deliver)(Update::CredForm(Box::new(form)));
+                Vec::new()
+            }
+            NowBrowserMessage::CredFillReq(req) => {
+                (self.deliver)(Update::CredFillReq(Box::new(req)));
+                Vec::new()
+            }
+            NowBrowserMessage::CredSaveReq(req) => {
+                (self.deliver)(Update::CredSaveReq(Box::new(req)));
+                Vec::new()
+            }
+            NowBrowserMessage::CertSelectReq(req) => {
+                (self.deliver)(Update::CertSelectReq(Box::new(req)));
+                Vec::new()
+            }
+            NowBrowserMessage::CertSignReq(req) => {
+                (self.deliver)(Update::CertSignReq(Box::new(req)));
+                Vec::new()
+            }
+            NowBrowserMessage::CertRelease(release) => {
+                (self.deliver)(Update::CertRelease(release.key_id));
                 Vec::new()
             }
             NowBrowserMessage::DownloadRemoved(removed) => {
@@ -840,7 +992,8 @@ impl DvcProcessor for Processor {
         .with_env_caps(self.env_caps)
         .with_text_caps(self.text_caps)
         .with_notification_caps(self.notification_caps)
-        .with_media_caps(self.media_caps);
+        .with_media_caps(self.media_caps)
+        .with_cred_caps(self.cred_caps);
         capset.heartbeat_interval = Some(CLIENT_HEARTBEAT_INTERVAL_SECS);
         if self.transfer_caps.contains(NowBrowserTransferCaps::IMAGES) {
             capset = capset.with_max_image_cache_size(CLIENT_MAX_IMAGE_CACHE_SIZE);
@@ -1134,7 +1287,8 @@ mod tests {
             .with_env_caps(ENV_CAPS)
             .with_text_caps(TEXT_CAPS)
             .with_notification_caps(NOTIFICATION_CAPS)
-            .with_media_caps(MEDIA_CAPS);
+            .with_media_caps(MEDIA_CAPS)
+            .with_cred_caps(CRED_CAPS);
         server.heartbeat_interval = Some(CLIENT_HEARTBEAT_INTERVAL_SECS);
         let mut client = NowBrowserCapsetMsg::new("Devolutions Browser")
             .with_tab_caps(CHROME_CAPS)
@@ -1148,7 +1302,8 @@ mod tests {
             .with_env_caps(ENV_CAPS)
             .with_text_caps(TEXT_CAPS)
             .with_notification_caps(NOTIFICATION_CAPS)
-            .with_media_caps(MEDIA_CAPS);
+            .with_media_caps(MEDIA_CAPS)
+            .with_cred_caps(CRED_CAPS);
         client.heartbeat_interval = Some(CLIENT_HEARTBEAT_INTERVAL_SECS);
         let reply = client.negotiate(&server).expect("negotiate");
         now_core::encode_vec(&NowBrowserMessage::Capset(reply)).expect("encode")
@@ -1187,21 +1342,27 @@ mod tests {
                 find: true,
                 downloads: true,
                 context_menu: true,
+                autofill_popup: true,
                 tooltip: true,
                 file_picker: true,
                 folder_picker: true,
+                file_save: true,
                 images: true,
+                transfer_write: true,
+                transfer_push: true,
                 external_handoff: true,
                 client_browser_handoff: true,
                 open_url: true,
                 site_permissions: true,
                 env_appearance: true,
-                env_power: true,
+                env_power: false,
                 env_idle: true,
-                env_screens: true,
+                env_screens: false,
                 text_composition: true,
                 notifications: true,
                 media_session: true,
+                cred_passwords: true,
+                cred_save: true,
                 heartbeat_interval: CLIENT_HEARTBEAT_INTERVAL_SECS,
                 ..Granted::default()
             })]
@@ -1222,21 +1383,27 @@ mod tests {
         fullscreen: true,
         indicators: true,
         context_menu: true,
+        autofill_popup: true,
         tooltip: true,
         file_picker: true,
         folder_picker: true,
+        file_save: true,
         images: true,
+        transfer_write: true,
+        transfer_push: true,
         external_handoff: true,
         client_browser_handoff: true,
         open_url: true,
         site_permissions: true,
         env_appearance: true,
-        env_power: true,
+        env_power: false,
         env_idle: true,
-        env_screens: true,
+        env_screens: false,
         text_composition: true,
         notifications: true,
         media_session: true,
+        cred_passwords: true,
+        cred_save: true,
         heartbeat_interval: CLIENT_HEARTBEAT_INTERVAL_SECS,
     };
 

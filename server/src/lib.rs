@@ -20,10 +20,14 @@ pub mod upload;
 
 #[cfg(feature = "runtime")]
 mod app;
+#[cfg(feature = "runtime")]
+mod credentials;
 #[cfg(feature = "device-simulator")]
 mod device_simulator;
 #[cfg(feature = "runtime")]
 mod dvc_picker;
+#[cfg(feature = "runtime")]
+mod dvc_transfer;
 #[cfg(feature = "runtime")]
 mod egfx;
 #[cfg(feature = "runtime")]
@@ -38,6 +42,8 @@ mod location;
 mod lottie;
 #[cfg(feature = "runtime")]
 mod native;
+#[cfg(feature = "runtime")]
+mod page_bridge;
 #[cfg(feature = "runtime")]
 mod patched_runtime;
 #[cfg(feature = "runtime")]

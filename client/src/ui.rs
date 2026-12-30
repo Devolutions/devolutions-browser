@@ -39,7 +39,8 @@ use crate::overlays::{
     BOOKMARKS_BAR_HEIGHT, MenuCommand, OverlayEvent, Overlays, PanelKind, ProfileRowInfo, SettingsScope,
 };
 use crate::panels::{
-    BROWSER_FULLSCREEN_HINT, Corner, CrashedTabCard, DownloadPanelAction, DownloadsPanel, ExternalHandoffCard, FindBar,
+    BROWSER_FULLSCREEN_HINT, Corner, CrashedTabCard, CredSaveCard, DownloadPanelAction, DownloadsPanel,
+    ExternalHandoffCard, FindBar,
     FindEvent, FullscreenHint, HistoryMenu, IndicatorBadge, NotificationToast, PageContextMenu, StatusBubble,
     history_entries, indicator_summary, is_safe_handoff_url, launch_handoff_url,
 };
@@ -99,11 +100,17 @@ enum Message {
     SystemThemeChanged,
     /// Closes the window outside the window-state lock (for closing the last tab).
     CloseWindow,
-    /// Native OS file/folder picker completed for a `NOW_BROWSER_PICKER_REQ_MSG`.
+    /// Native OS file/folder/save picker completed for a `NOW_BROWSER_PICKER_REQ_MSG`.
     PickerDone {
         picker_id: u32,
-        folder_mode: bool,
+        kind: PickerDoneKind,
         paths: Option<Vec<PathBuf>>,
+    },
+    /// User decided on a `NOW_BROWSER_CRED_SAVE_REQ_MSG` card.
+    CredSaveDecision {
+        request: now_browser_pdu::NowBrowserCredSaveReqMsg,
+        decision: now_browser_pdu::NowBrowserDecision,
+        never: bool,
     },
     /// Applies clipboard text fetched asynchronously for the address bar on non-Windows platforms.
     #[cfg(not(windows))]
@@ -111,6 +118,13 @@ enum Message {
         text: String,
         go: bool,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerDoneKind {
+    Open,
+    Folder,
+    Save,
 }
 
 /// How the window starts.
@@ -239,6 +253,8 @@ struct WindowChrome {
     downloads_store: DownloadsStore,
     session_store: SessionStore,
     site_prefs: SitePrefsStore,
+    credentials: crate::credentials::CredentialStore,
+    client_certs: crate::credentials::ClientCertHost,
     /// Pending startup tab restoration / homepage navigation, plus settling guard.
     startup_plan: StartupPlan,
     /// Whether this window joined an already-running local server with live tabs.
@@ -263,6 +279,7 @@ struct WindowChrome {
     indicator_badge: IndicatorBadge,
     page_context_menu: PageContextMenu,
     external_handoff: ExternalHandoffCard,
+    cred_save_card: CredSaveCard,
     notification_toast: NotificationToast,
     crashed_tab: CrashedTabCard,
     /// Last appearance tuple `(dark, reduced_motion, contrast)` sent over `NOW_BROWSER_ENV_UPDATE_MSG`.
@@ -271,10 +288,14 @@ struct WindowChrome {
     site_permissions_request: Option<(u32, String)>,
     /// Latest omnibox query `(request_id, text)` sent to the server.
     omnibox_request: Option<(u32, String)>,
-    /// Client-owned open file streams backing DVC file picker transfers.
+    /// Client-owned open/save file streams backing DVC file picker transfers.
     picker_host: crate::picker::PickerTransferHost,
+    /// Receives server-pushed downloads over `NOW_BROWSER_TRANSFER_PUSH_MSG`.
+    push_downloads: crate::picker::PushDownloadHost,
     /// Currently open native OS picker request ID, if any.
     active_picker: Option<u32>,
+    /// Active per-tab media session snapshots reported by the server.
+    media_sessions: BTreeMap<u32, now_browser_pdu::NowBrowserMediaSessionMsg>,
     bubble: StatusBubble,
     find: FindBar,
     downloads: crate::panels::Downloads,
@@ -724,6 +745,7 @@ impl State {
         window.downloads_panel.set_theme(theme)?;
         window.page_context_menu.set_theme(theme)?;
         window.external_handoff.set_theme(theme)?;
+        window.cred_save_card.set_theme(theme)?;
         window.notification_toast.set_theme(theme)?;
         window.crashed_tab.set_theme(theme)?;
         if let Some(card) = &window.card {
@@ -2139,6 +2161,12 @@ pub fn build(
         .map_or_else(SitePrefsStore::default, |dir| {
             SitePrefsStore::load(&SitePrefsStore::path(dir))
         });
+    let credentials = profile
+        .profile_dir
+        .as_deref()
+        .map_or_else(crate::credentials::CredentialStore::default, |dir| {
+            crate::credentials::CredentialStore::load(&crate::credentials::CredentialStore::path(dir))
+        });
     let startup_plan = if profile.profile_dir.is_some() {
         let mode = if profile.is_remote() {
             StartupMode::Remote
@@ -2383,6 +2411,22 @@ pub fn build(
             });
         ExternalHandoffCard::new(scope, on_decision)?
     };
+    let cred_save_card = {
+        let state = Arc::clone(&state);
+        let on_decision: Rc<
+            dyn Fn(now_browser_pdu::NowBrowserCredSaveReqMsg, now_browser_pdu::NowBrowserDecision, bool),
+        > = Rc::new(move |request, decision, never| {
+            let messages = state.lock().expect("window state lock poisoned").messages.clone();
+            if let Some(messages) = messages {
+                let _ = messages.send(Message::CredSaveDecision {
+                    request,
+                    decision,
+                    never,
+                });
+            }
+        });
+        CredSaveCard::new(scope, on_decision)?
+    };
     let notification_toast = {
         let state = Arc::clone(&state);
         let on_action: Rc<dyn Fn(now_browser_pdu::now_proto_pdu::NowGuid, u32, bool)> =
@@ -2425,6 +2469,7 @@ pub fn build(
         hint_root,
         indicator_badge_root,
         external_handoff_root,
+        cred_save_card_root,
         notification_toast_root,
         crashed_tab_root,
         page_context_menu_root,
@@ -2434,6 +2479,7 @@ pub fn build(
         hint.root().clone(),
         indicator_badge.root().clone(),
         external_handoff.root().clone(),
+        cred_save_card.root().clone(),
         notification_toast.root().clone(),
         crashed_tab.root().clone(),
         page_context_menu.root().clone(),
@@ -2457,6 +2503,8 @@ pub fn build(
         downloads_store,
         session_store,
         site_prefs,
+        credentials,
+        client_certs: crate::credentials::ClientCertHost::default(),
         startup_plan,
         joined_existing: false,
         last_recorded: BTreeMap::new(),
@@ -2472,13 +2520,16 @@ pub fn build(
         indicator_badge,
         page_context_menu,
         external_handoff,
+        cred_save_card,
         notification_toast,
         crashed_tab,
         last_sent_appearance: None,
         site_permissions_request: None,
         omnibox_request: None,
         picker_host: crate::picker::PickerTransferHost::default(),
+        push_downloads: crate::picker::PushDownloadHost::default(),
         active_picker: None,
+        media_sessions: BTreeMap::new(),
         bubble,
         find,
         downloads: crate::panels::Downloads::default(),
@@ -2706,12 +2757,17 @@ pub fn build(
                                 window.site_permissions_request = None;
                                 window.omnibox_request = None;
                                 window.picker_host.clear();
+                                window.push_downloads.clear();
+                                window.credentials.clear_active_forms();
+                                window.client_certs.clear();
+                                window.media_sessions.clear();
                                 window.active_picker = None;
                                 window.tab_zoom.clear();
                                 window.seen_downloads.clear();
                                 window.chrome.clear_favicon_images();
                                 window.page_context_menu.hide()?;
                                 window.external_handoff.clear()?;
+                                window.cred_save_card.clear()?;
                                 window.notification_toast.clear()?;
                                 window.crashed_tab.show(false)?;
                                 window.overlays.tooltip.hide()?;
@@ -2861,9 +2917,11 @@ pub fn build(
                                 }
                             }
                             now::Update::PopupShow(popup) => {
-                                if !window.granted.context_menu
-                                    || popup.kind != now_browser_pdu::NowBrowserPopupKind::CONTEXT_MENU
-                                {
+                                let allowed = (popup.kind == now_browser_pdu::NowBrowserPopupKind::CONTEXT_MENU
+                                    && window.granted.context_menu)
+                                    || (popup.kind == now_browser_pdu::NowBrowserPopupKind::AUTOFILL
+                                        && window.granted.autofill_popup);
+                                if !allowed {
                                     if let Some(input) = &state.input {
                                         state.link.popup_cancel(input, popup.popup_id);
                                     }
@@ -3065,17 +3123,35 @@ pub fn build(
                                         if window.granted.file_picker =>
                                     {
                                         let opts = crate::picker::open_file_options(file_req);
-                                        window.scope.open_file_picker(&frame, &opts).ok().map(|op| (op, false))
+                                        window
+                                            .scope
+                                            .open_file_picker(&frame, &opts)
+                                            .ok()
+                                            .map(|op| (op, PickerDoneKind::Open))
                                     }
                                     now_browser_pdu::NowBrowserPickerReqPayload::FolderOpen(file_req)
                                         if window.granted.folder_picker =>
                                     {
                                         let opts = crate::picker::open_folder_options(file_req);
-                                        window.scope.open_folder_picker(&frame, &opts).ok().map(|op| (op, true))
+                                        window
+                                            .scope
+                                            .open_folder_picker(&frame, &opts)
+                                            .ok()
+                                            .map(|op| (op, PickerDoneKind::Folder))
+                                    }
+                                    now_browser_pdu::NowBrowserPickerReqPayload::FileSave(file_req)
+                                        if window.granted.file_save =>
+                                    {
+                                        let opts = crate::picker::save_file_options(file_req);
+                                        window
+                                            .scope
+                                            .save_file_picker(&frame, &opts)
+                                            .ok()
+                                            .map(|op| (op, PickerDoneKind::Save))
                                     }
                                     _ => None,
                                 };
-                                if let Some((op, folder_mode)) = started {
+                                if let Some((op, kind)) = started {
                                     window.active_picker = Some(picker_id);
                                     let _ = window.scope.spawn_local(async move {
                                         let paths = match op.await {
@@ -3090,7 +3166,7 @@ pub fn build(
                                         };
                                         let _ = messages.send(Message::PickerDone {
                                             picker_id,
-                                            folder_mode,
+                                            kind,
                                             paths,
                                         });
                                     });
@@ -3115,8 +3191,55 @@ pub fn build(
                                     state.link.transfer_read_rsp(input, rsp);
                                 }
                             }
-                            now::Update::TransferClose(stream_id) => {
-                                window.picker_host.close_stream(stream_id);
+                            now::Update::TransferWriteReq(req) => {
+                                let rsp = window.picker_host.handle_write_req(&req);
+                                if let Some(input) = &state.input {
+                                    state.link.transfer_write_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::TransferCommitReq(req) => {
+                                let rsp = window.picker_host.handle_commit_req(&req);
+                                if let Some(input) = &state.input {
+                                    state.link.transfer_commit_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::TransferOpen(open) => {
+                                if window.granted.transfer_push {
+                                    match window.push_downloads.handle_open(&open) {
+                                        Ok(credit) => {
+                                            if let Some(input) = &state.input {
+                                                state.link.transfer_credit(input, credit);
+                                            }
+                                        }
+                                        Err(close) => {
+                                            if let Some(input) = &state.input {
+                                                state.link.transfer_close(input, close);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            now::Update::TransferPush(push) => match window.push_downloads.handle_push(&push) {
+                                crate::picker::PushOutcome::Continue { credit } => {
+                                    if let (Some(credit), Some(input)) = (credit, &state.input) {
+                                        state.link.transfer_credit(input, credit);
+                                    }
+                                }
+                                crate::picker::PushOutcome::Completed { final_path, close } => {
+                                    tracing::info!(path = %final_path.display(), "Completed DVC pushed download");
+                                    if let Some(input) = &state.input {
+                                        state.link.transfer_close(input, close);
+                                    }
+                                }
+                                crate::picker::PushOutcome::Failed { close } => {
+                                    if let Some(input) = &state.input {
+                                        state.link.transfer_close(input, close);
+                                    }
+                                }
+                            },
+                            now::Update::TransferClose { stream_id, commit } => {
+                                window.picker_host.close_stream_with_commit(stream_id, commit);
+                                window.push_downloads.close_stream(stream_id);
                             }
                             now::Update::MediaSession(session) => {
                                 tracing::debug!(
@@ -3125,15 +3248,87 @@ pub fn build(
                                     playback = session.playback.0,
                                     "Received media session update"
                                 );
+                                window.media_sessions.insert(session.tab_id, *session);
                             }
                             now::Update::MediaCleared(tab_id) => {
                                 tracing::debug!(tab = tab_id, "Media session cleared");
+                                window.media_sessions.remove(&tab_id);
+                            }
+                            now::Update::CredForm(form) => {
+                                if window.granted.cred_passwords {
+                                    let suggestions = window.credentials.on_cred_form(*form);
+                                    if let Some(input) = &state.input {
+                                        state.link.cred_suggestions(input, suggestions);
+                                    }
+                                }
+                            }
+                            now::Update::CredFillReq(req) => {
+                                if window.granted.cred_passwords {
+                                    let rsp = window.credentials.handle_fill_req(&req);
+                                    if let Some(input) = &state.input {
+                                        state.link.cred_fill_rsp(input, rsp);
+                                    }
+                                }
+                            }
+                            now::Update::CredSaveReq(req) => {
+                                if !window.granted.cred_save || window.profile.profile_dir.is_none() {
+                                    if let Some(input) = &state.input {
+                                        state.link.cred_save_rsp(
+                                            input,
+                                            now_browser_pdu::NowBrowserCredSaveRspMsg::new(
+                                                req.request_id,
+                                                now_browser_pdu::NowBrowserDecision::Dismiss,
+                                                false,
+                                            ),
+                                        );
+                                    }
+                                } else if window.credentials.is_never_origin(&req.origin) {
+                                    if let Some(input) = &state.input {
+                                        state.link.cred_save_rsp(
+                                            input,
+                                            now_browser_pdu::NowBrowserCredSaveRspMsg::new(
+                                                req.request_id,
+                                                now_browser_pdu::NowBrowserDecision::Deny,
+                                                true,
+                                            ),
+                                        );
+                                    }
+                                } else if let Some(replaced) = window.cred_save_card.show(*req, state.page_top())?
+                                    && let Some(input) = &state.input
+                                {
+                                    state.link.cred_save_rsp(
+                                        input,
+                                        now_browser_pdu::NowBrowserCredSaveRspMsg::new(
+                                            replaced.request_id,
+                                            now_browser_pdu::NowBrowserDecision::Dismiss,
+                                            false,
+                                        ),
+                                    );
+                                }
+                            }
+                            now::Update::CertSelectReq(req) => {
+                                let rsp = window.client_certs.handle_select_req(&req);
+                                if let Some(input) = &state.input {
+                                    state.link.cert_select_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::CertSignReq(req) => {
+                                let rsp = window.client_certs.handle_sign_req(&req);
+                                if let Some(input) = &state.input {
+                                    state.link.cert_sign_rsp(input, rsp);
+                                }
+                            }
+                            now::Update::CertRelease(key_id) => {
+                                window.client_certs.release_key(key_id);
                             }
                             now::Update::Resync => {
                                 window.chrome.forget_tabs();
                                 window.chrome.clear_favicon_images();
                                 window.status.clear();
                                 window.indicators.clear();
+                                window.media_sessions.clear();
+                                window.notification_toast.clear()?;
+                                window.overlays.tooltip.hide()?;
                                 if let Some(popup_id) = window.page_context_menu.dismiss()?
                                     && let Some(input) = &state.input
                                 {
@@ -3213,7 +3408,7 @@ pub fn build(
                 Message::WindowState(_) | Message::CloseWindow => {}
                 Message::PickerDone {
                     picker_id,
-                    folder_mode,
+                    kind,
                     paths,
                 } => {
                     with_chrome(|window| {
@@ -3224,9 +3419,16 @@ pub fn build(
                         let Some(input) = &state.input else {
                             return;
                         };
-                        match paths {
-                            Some(paths) => {
+                        match (kind, paths) {
+                            (PickerDoneKind::Save, Some(mut paths)) if !paths.is_empty() => {
+                                let path = paths.remove(0);
+                                let (open_msg, rsp) = window.picker_host.register_save_path(picker_id, path);
+                                state.link.transfer_open(input, open_msg);
+                                state.link.picker_rsp(input, rsp);
+                            }
+                            (PickerDoneKind::Open | PickerDoneKind::Folder, Some(paths)) => {
                                 let max_message_size = state.link.max_message_size();
+                                let folder_mode = kind == PickerDoneKind::Folder;
                                 let (opens, batches, rsp) = window.picker_host.register_picked_paths(
                                     picker_id,
                                     &paths,
@@ -3241,7 +3443,7 @@ pub fn build(
                                 }
                                 state.link.picker_rsp(input, rsp);
                             }
-                            None => {
+                            _ => {
                                 if let Ok(rsp) = now_browser_pdu::NowBrowserPickerRspMsg::new(
                                     picker_id,
                                     now_browser_pdu::NowBrowserDecision::Dismiss,
@@ -3250,6 +3452,24 @@ pub fn build(
                                     state.link.picker_rsp(input, rsp);
                                 }
                             }
+                        }
+                    });
+                }
+                Message::CredSaveDecision {
+                    request,
+                    decision,
+                    never,
+                } => {
+                    with_chrome(|window| {
+                        let rsp = window.credentials.apply_save_decision(&request, decision, never);
+                        if let Some(dir) = window.profile.profile_dir.as_deref()
+                            && let Err(error) =
+                                window.credentials.save(&crate::credentials::CredentialStore::path(dir))
+                        {
+                            tracing::warn!(%error, "Could not persist saved credentials");
+                        }
+                        if let Some(input) = &state.input {
+                            state.link.cred_save_rsp(input, rsp);
                         }
                     });
                 }
@@ -3294,9 +3514,14 @@ pub fn build(
                             window.prompts.clear();
                             state.refresh_prompt(window)?;
                             window.picker_host.clear();
+                            window.push_downloads.clear();
+                            window.credentials.clear_active_forms();
+                            window.client_certs.clear();
+                            window.media_sessions.clear();
                             window.active_picker = None;
                             window.page_context_menu.hide()?;
                             window.external_handoff.clear()?;
+                            window.cred_save_card.clear()?;
                             window.notification_toast.clear()?;
                             window.crashed_tab.show(false)?;
                             window.overlays.tooltip.hide()?;
@@ -3598,6 +3823,7 @@ pub fn build(
     layers.children()?.add(hint_root)?;
     layers.children()?.add(card_root)?;
     layers.children()?.add(external_handoff_root)?;
+    layers.children()?.add(cred_save_card_root)?;
     layers.children()?.add(notification_toast_root)?;
     layers.children()?.add(crashed_tab_root)?;
     layers.children()?.add(page_context_menu_root)?;

@@ -412,6 +412,8 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     #[cfg(not(windows))]
     let cef_log = profile.path().join("cef.log");
     let (downloads, download_worker) = Downloads::new(profile.path(), args.downloads, download_limits)?;
+    let dvc_downloads =
+        crate::dvc_transfer::DvcPushDownloadManager::new(profile.path(), args.downloads, download_limits)?;
     let uploads = Uploads::new(profile.path(), args.uploads, upload_limits)?;
     let saves = native::SaveDownloads::new(
         Rc::new(RefCell::new(Saves::new(profile.path().join("saves"))?)),
@@ -438,6 +440,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         args.profile_dir.is_some(),
         &cef_log,
         downloads.clone(),
+        dvc_downloads.clone(),
         saves.clone(),
         native::Permissions {
             media,
@@ -622,6 +625,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         uploads: uploads.clone(),
         upload_limits,
         picker_staging_dir: profile.path().join("dvc-picker"),
+        dvc_downloads,
         saves,
         printing: Printing {
             printers,
@@ -753,6 +757,7 @@ struct Channels<'a> {
     uploads: Uploads,
     upload_limits: crate::upload::Limits,
     picker_staging_dir: PathBuf,
+    dvc_downloads: crate::dvc_transfer::DvcPushDownloadManager,
     saves: native::SaveDownloads,
     printing: Printing,
 }
@@ -924,6 +929,10 @@ struct FileChoosers {
     progress: Option<(u64, u64)>,
     /// DVC-native file picker & chunked Transfer pull state (when negotiated by the client).
     dvc_picker: crate::dvc_picker::DvcPickerManager,
+    /// DVC-native writable save target streams (`FILE_SAVE` -> `WRITE_REQ`/`COMMIT_REQ`).
+    dvc_writes: crate::dvc_transfer::DvcWriteTransferManager,
+    /// DVC-native pushed download streams (`TransferOpen(DOWNLOAD, PUSH)` + `TransferPush`/`Credit`).
+    dvc_downloads: crate::dvc_transfer::DvcPushDownloadManager,
     /// Upload limits shared with DVC-native transfers.
     upload_limits: crate::upload::Limits,
 }
@@ -1126,6 +1135,7 @@ fn run_browser(
         uploads,
         upload_limits,
         picker_staging_dir,
+        dvc_downloads,
         saves,
         mut printing,
     } = channels;
@@ -1139,8 +1149,12 @@ fn run_browser(
         job: None,
         progress: None,
         dvc_picker: crate::dvc_picker::DvcPickerManager::new(picker_staging_dir),
+        dvc_writes: crate::dvc_transfer::DvcWriteTransferManager::default(),
+        dvc_downloads,
         upload_limits,
     };
+    let mut credentials = crate::credentials::CredentialManager::default();
+    let mut notif_tabs: BTreeMap<now_browser_pdu::now_proto_pdu::Uuid, i32> = BTreeMap::new();
     let mut popup_positions = BTreeMap::new();
     // How far each loading tab got, in thousandths.
     let mut load_progress: BTreeMap<i32, u16> = BTreeMap::new();
@@ -1343,6 +1357,12 @@ fn run_browser(
                                 now_browser_pdu::NowBrowserOrigin::default(),
                             );
                         }
+                        if let Ok(tab_u32) = u32::try_from(tab) {
+                            prompts.channel.clear_media_session(tab_u32);
+                            for popup_id in credentials.clear_tab(tab_u32) {
+                                prompts.channel.hide_autofill_popup(popup_id);
+                            }
+                        }
                         if let Some((picker_id, cef_id, closes)) = choosers.dvc_picker.cancel_tab(tab) {
                             prompts
                                 .channel
@@ -1393,7 +1413,12 @@ fn run_browser(
                     prompts.channel.hide_context_menu(tab);
                     if let Ok(tab_u32) = u32::try_from(tab) {
                         prompts.channel.delete_tab_favicon(tab_u32);
+                        prompts.channel.clear_media_session(tab_u32);
+                        for popup_id in credentials.clear_tab(tab_u32) {
+                            prompts.channel.hide_autofill_popup(popup_id);
+                        }
                     }
+                    notif_tabs.retain(|_, &mut owner| owner != tab);
                     if model.context_menu_tab() == Some(tab) {
                         model.close_context_menu();
                         dirty = true;
@@ -1445,11 +1470,12 @@ fn run_browser(
                 native::Event::FileChooser(request) => {
                     let is_save = request.mode == files::Mode::Save;
                     let folder = request.mode == files::Mode::Folder;
-                    if !is_save
-                        && choosers.uploads.enabled()
-                        && prompts.channel.supports_file_picker(folder)
-                        && !choosers.dvc_picker.is_busy()
-                    {
+                    let can_dvc = if is_save {
+                        choosers.downloads && prompts.channel.supports_file_save()
+                    } else {
+                        choosers.uploads.enabled() && prompts.channel.supports_file_picker(folder)
+                    };
+                    if can_dvc && !choosers.dvc_picker.is_busy() {
                         let origin = model
                             .tabs()
                             .iter()
@@ -1462,10 +1488,8 @@ fn run_browser(
                         if let Some(wire_req) = choosers.dvc_picker.start(&request, doc_id, origin) {
                             if prompts.channel.send_picker_req(wire_req) {
                                 tracing::info!(mode = ?request.mode, "File chooser delegated over NOW-BROWSER Picker");
-                            } else {
-                                if let Some((cef_id, _)) = choosers.dvc_picker.cancel_all() {
-                                    engine.finish_file_chooser(cef_id, None);
-                                }
+                            } else if let Some((cef_id, _)) = choosers.dvc_picker.cancel_all() {
+                                engine.finish_file_chooser(cef_id, None);
                             }
                         } else {
                             choosers.opened.push(request);
@@ -1640,6 +1664,49 @@ fn run_browser(
                         prompts.channel.publish_text_state(state);
                     }
                 }
+                native::Event::PageBridge { tab, payload } => {
+                    if model.tabs().iter().any(|entry| entry.id == tab)
+                        && let Ok(tab_u32) = u32::try_from(tab)
+                    {
+                        let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
+                        let features = crate::page_bridge::BridgeFeatures {
+                            notifications: prompts.channel.supports_notifications(),
+                            media_session: prompts.channel.supports_media_session(),
+                            passwords: prompts.channel.supports_passwords(),
+                        };
+                        if let Some(ev) = crate::page_bridge::parse_bridge_event(tab_u32, doc_id, &payload, features) {
+                            match ev {
+                                crate::page_bridge::BridgeEvent::NotificationShow(msg) => {
+                                    let id = msg.notification_id.as_uuid();
+                                    if prompts.channel.publish_notification(msg) {
+                                        notif_tabs.insert(id, tab);
+                                    }
+                                }
+                                crate::page_bridge::BridgeEvent::MediaSession(msg) => {
+                                    prompts.channel.publish_media_session(msg);
+                                }
+                                crate::page_bridge::BridgeEvent::MediaCleared { tab_id } => {
+                                    prompts.channel.clear_media_session(tab_id);
+                                }
+                                crate::page_bridge::BridgeEvent::CredForm { msg, anchor } => {
+                                    credentials.on_form(msg.clone(), anchor);
+                                    prompts.channel.send_cred_form(msg);
+                                }
+                                crate::page_bridge::BridgeEvent::CredSave {
+                                    context,
+                                    origin,
+                                    username,
+                                    password,
+                                } => {
+                                    if prompts.channel.supports_cred_save() {
+                                        let req = credentials.build_save_req(context, origin, username, password);
+                                        prompts.channel.send_cred_save_req(req);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 native::Event::CopyText(text) => {
                     clipboard.copy_text(text)?;
                 }
@@ -1782,7 +1849,8 @@ fn run_browser(
                     tracing::debug!(?battery, "Client reported battery telemetry");
                 }
                 EnvChange::Idle(idle) => {
-                    tracing::debug!(?idle, "Client reported idle telemetry");
+                    tracing::debug!(?idle, "Applying client idle telemetry via Emulation.setIdleOverride");
+                    engine.set_idle_override(!idle.user_idle, !idle.screen_locked);
                 }
                 EnvChange::Screens(screens) => {
                     tracing::debug!(count = screens.len(), "Client reported screen geometry");
@@ -1792,7 +1860,14 @@ fn run_browser(
         let channel_gen = prompts.channel.negotiated_generation();
         if channel_gen != last_channel_gen {
             last_channel_gen = channel_gen;
-            if channel_gen != 0 {
+            choosers
+                .dvc_downloads
+                .set_negotiated(prompts.channel.supports_transfer_push());
+            if channel_gen == 0 {
+                choosers.dvc_writes.reset();
+                credentials.clear_all();
+                notif_tabs.clear();
+            } else {
                 // Replay cached favicons after Capset negotiation so startup and existing tabs keep their real PNG
                 // icons without racing ahead of negotiated `TransferCaps::IMAGES` / `max_image_cache_size`.
                 for (&tab_id, (width, height, png)) in &tab_favicons {
@@ -1804,19 +1879,82 @@ fn run_browser(
         }
         prompts.channel.flush_outbound();
         prompts.channel.tick_heartbeat();
-        // Drain client notification/media feedback queues so they never accumulate unboundedly.
         for event in prompts.channel.take_notification_events() {
-            tracing::debug!(
-                id = %event.notification_id,
-                kind = event.event.0,
-                "Received web notification event"
-            );
+            let uuid = event.notification_id.as_uuid();
+            let owner = if event.event == now_browser_pdu::NowBrowserNotificationEventKind::CLOSED {
+                notif_tabs.remove(&uuid)
+            } else {
+                notif_tabs.get(&uuid).copied()
+            };
+            if let Some(tab) = owner {
+                if let Some(js) = crate::page_bridge::notification_event_js(event.notification_id, event.event) {
+                    engine.eval_js(tab, &js);
+                }
+                if event.event == now_browser_pdu::NowBrowserNotificationEventKind::CLICKED
+                    && model.tabs().iter().any(|t| t.id == tab)
+                {
+                    let _ = model.activate(tab);
+                    engine.activate(tab);
+                    dirty = true;
+                }
+            }
         }
         for action in prompts.channel.take_media_actions() {
+            if let Ok(tab) = i32::try_from(action.tab_id)
+                && let Some(js) = crate::page_bridge::media_action_js(action.action, action.seek_ms)
+            {
+                engine.eval_js(tab, &js);
+            }
+        }
+        for msg in choosers.dvc_writes.poll(Instant::now()) {
+            prompts.channel.send_transfer_msg(msg);
+        }
+        for rsp in prompts.channel.take_transfer_write_rsps() {
+            for msg in choosers.dvc_writes.on_write_rsp(rsp) {
+                prompts.channel.send_transfer_msg(msg);
+            }
+        }
+        for rsp in prompts.channel.take_transfer_commit_rsps() {
+            for msg in choosers.dvc_writes.on_commit_rsp(rsp) {
+                prompts.channel.send_transfer_msg(msg);
+            }
+        }
+        for credit in prompts.channel.take_transfer_credits() {
+            choosers.dvc_downloads.on_credit(credit);
+        }
+        for close in prompts.channel.take_transfer_closes() {
+            choosers.dvc_writes.on_client_close(close.stream_id());
+            choosers.dvc_downloads.on_client_close(&close);
+        }
+        for msg in choosers.dvc_downloads.drain_messages() {
+            prompts.channel.send_transfer_msg(msg);
+        }
+        for suggestions in prompts.channel.take_cred_suggestions() {
+            if let Some(popup_id) = prompts.channel.alloc_popup_id()
+                && let Some(show) = credentials.on_suggestions(suggestions, popup_id)
+            {
+                prompts.channel.show_autofill_popup(show);
+            }
+        }
+        for (popup_id, selected) in prompts.channel.take_autofill_popup_answers() {
+            if let Some(fill_req) = credentials.on_popup_answer(popup_id, selected) {
+                prompts.channel.send_cred_fill_req(fill_req);
+            }
+        }
+        for fill_rsp in prompts.channel.take_cred_fill_rsps() {
+            if let Some((tab_u32, values)) = credentials.on_fill_rsp(fill_rsp)
+                && let Ok(tab) = i32::try_from(tab_u32)
+                && let Some(js) = crate::page_bridge::cred_fill_js(&values)
+            {
+                engine.eval_js(tab, &js);
+            }
+        }
+        for save_rsp in prompts.channel.take_cred_save_rsps() {
             tracing::debug!(
-                tab = action.tab_id,
-                action = action.action.0,
-                "Received media session action"
+                request = save_rsp.request_id(),
+                decision = ?save_rsp.decision(),
+                never = save_rsp.never(),
+                "Client answered credential save prompt"
             );
         }
         for query in prompts.channel.take_omnibox_queries() {
@@ -1873,7 +2011,7 @@ fn run_browser(
         }
         for picker_rsp in prompts.channel.take_picker_rsps() {
             if let Some(action) = choosers.dvc_picker.on_picker_rsp(picker_rsp, &choosers.upload_limits) {
-                apply_dvc_picker_action(&prompts.channel, engine, action);
+                apply_dvc_picker_action(&prompts.channel, engine, &mut choosers.dvc_writes, action);
             }
         }
         for read_rsp in prompts.channel.take_transfer_read_rsps() {
@@ -1881,11 +2019,16 @@ fn run_browser(
                 .dvc_picker
                 .on_transfer_read_rsp(read_rsp, &choosers.upload_limits)
             {
-                apply_dvc_picker_action(&prompts.channel, engine, action);
+                apply_dvc_picker_action(&prompts.channel, engine, &mut choosers.dvc_writes, action);
             }
         }
+        let picker_still_supported = if choosers.dvc_picker.active_is_save() {
+            prompts.channel.supports_file_save()
+        } else {
+            prompts.channel.supports_file_picker(choosers.dvc_picker.active_is_folder())
+        };
         if choosers.dvc_picker.is_busy()
-            && !prompts.channel.supports_file_picker(choosers.dvc_picker.active_is_folder())
+            && !picker_still_supported
             && let Some((cef_id, closes)) = choosers.dvc_picker.cancel_all()
         {
             for close in closes {
@@ -2085,6 +2228,7 @@ fn run_browser(
             }
             let mut downloads = choosers.saves.saves.borrow().downloads();
             downloads.extend(engine.listed_downloads());
+            downloads.extend(choosers.dvc_downloads.listed());
             for download in &mut downloads {
                 if download.progress == crate::download::Progress::Running && engine.download_paused(download.id) {
                     download.progress = crate::download::Progress::Paused;
@@ -2427,7 +2571,11 @@ fn cancel_download(
     let saves = Rc::clone(&choosers.saves.saves);
     let Some(save) = saves.borrow().for_download(id) else {
         tracing::info!(id, "The client cancelled a download");
-        engine.cancel_download(id);
+        if choosers.dvc_downloads.cancel(id) {
+            engine.cancel_save_download(id);
+        } else {
+            engine.cancel_download(id);
+        }
         return Ok(());
     };
     tracing::info!(id, "The client cancelled a download it was saving");
@@ -2742,7 +2890,12 @@ fn update_choosers(model: &mut Model, engine: &native::Engine, choosers: &mut Fi
     Ok(changed)
 }
 
-fn apply_dvc_picker_action(channel: &PromptChannel, engine: &native::Engine, action: crate::dvc_picker::PickerAction) {
+fn apply_dvc_picker_action(
+    channel: &PromptChannel,
+    engine: &native::Engine,
+    dvc_writes: &mut crate::dvc_transfer::DvcWriteTransferManager,
+    action: crate::dvc_picker::PickerAction,
+) {
     match action {
         crate::dvc_picker::PickerAction::Send { reads, closes } => {
             for close in closes {
@@ -2765,6 +2918,18 @@ fn apply_dvc_picker_action(channel: &PromptChannel, engine: &native::Engine, act
                 }
                 None => engine.finish_file_chooser(cef_id, None),
             }
+        }
+        crate::dvc_picker::PickerAction::SaveTarget {
+            cef_id,
+            stream_id,
+            staged_path,
+            name,
+        } => {
+            tracing::info!(stream = stream_id, %name, "Prepared DVC file-save staging target");
+            for close in dvc_writes.watch_page_save(stream_id, staged_path.clone(), name) {
+                channel.send_transfer_msg(close);
+            }
+            engine.finish_file_chooser(cef_id, Some(&[staged_path]));
         }
     }
 }

@@ -122,6 +122,8 @@ pub enum Event {
     },
     /// A tab's IME composition / caret bounding rectangle changed in view coordinates.
     CaretRect(i32, now_browser_pdu::NowBrowserRect),
+    /// A JSON event emitted by the tab's injected NOW-BROWSER CDP page bridge (`__nowBrowserBridge`).
+    PageBridge { tab: i32, payload: String },
 }
 
 /// How find in page goes: the matches so far, which one is selected, and where it is in the view.
@@ -155,6 +157,7 @@ struct Bridge {
     buffers: Rc<RefCell<Vec<Vec<u8>>>>,
     fatal: Rc<RefCell<Option<String>>>,
     downloads: Downloads,
+    dvc_downloads: crate::dvc_transfer::DvcPushDownloadManager,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
     /// The downloads CEF reports paused.
     paused_downloads: Rc<RefCell<BTreeSet<u32>>>,
@@ -568,6 +571,7 @@ fn event_kind(event: &Event) -> &'static str {
         Event::OpenInClientBrowser { .. } => "open_in_client_browser",
         Event::ResourceUsed { .. } => "resource_used",
         Event::CaretRect(..) => "caret_rect",
+        Event::PageBridge { .. } => "page_bridge",
     }
 }
 
@@ -586,6 +590,7 @@ fn is_critical_event(event: &Event) -> bool {
             | Event::ExternalProtocol { .. }
             | Event::OpenInClientBrowser { .. }
             | Event::ResourceUsed { .. }
+            | Event::PageBridge { .. }
     )
 }
 
@@ -1156,9 +1161,23 @@ wrap_download_handler! {
                     }
                 };
                 let origin = http_origin_of(&raw_url).unwrap_or_default();
-                if self.bridge.downloads.available().is_err() && self.bridge.save_downloads.enabled.get() {
-                    self.bridge.save_download(item.id(), &name.to_string(), &origin, callback);
-                    return 1;
+                if self.bridge.downloads.available().is_err() {
+                    if self.bridge.dvc_downloads.available() {
+                        match self.bridge.dvc_downloads.begin(item.id(), &name.to_string(), &origin) {
+                            Ok(path) => {
+                                self.bridge.browser_downloads.borrow_mut().insert(item.id());
+                                callback.cont(Some(&path.to_string_lossy().as_ref().into()), 0);
+                            }
+                            Err(error) => {
+                                self.bridge.emit(Event::Error(self.bridge.tab, error.to_string()));
+                            }
+                        }
+                        return 1;
+                    }
+                    if self.bridge.save_downloads.enabled.get() {
+                        self.bridge.save_download(item.id(), &name.to_string(), &origin, callback);
+                        return 1;
+                    }
                 }
                 match self.bridge.downloads.begin_with_origin(item.id(), &name.to_string(), &origin) {
                     Ok(path) => {
@@ -1179,6 +1198,30 @@ wrap_download_handler! {
                 let id = item.id();
                 let complete = item.is_complete() != 0;
                 let cancelled = item.is_canceled() != 0 || item.is_interrupted() != 0;
+                if self.bridge.dvc_downloads.tracks(id) {
+                    let paused = item.is_paused() != 0 && !complete && !cancelled;
+                    if paused {
+                        self.bridge.paused_downloads.borrow_mut().insert(id);
+                    } else {
+                        self.bridge.paused_downloads.borrow_mut().remove(&id);
+                    }
+                    let received = item.received_bytes().max(0) as u64;
+                    let total = u64::try_from(item.total_bytes()).ok();
+                    let should_cancel =
+                        self.bridge
+                            .dvc_downloads
+                            .on_cef_progress(id, received, total, paused, complete, cancelled);
+                    if complete || cancelled || should_cancel {
+                        self.bridge.download_callbacks.borrow_mut().remove(&id);
+                        self.bridge.browser_downloads.borrow_mut().remove(&id);
+                        if should_cancel && let Some(callback) = callback {
+                            callback.cancel();
+                        }
+                    } else if let Some(callback) = callback {
+                        self.bridge.download_callbacks.borrow_mut().insert(id, callback.clone());
+                    }
+                    return;
+                }
                 if self.bridge.save_downloads.ids.borrow().contains(&id) {
                     if item.is_paused() != 0 && !complete && !cancelled {
                         self.bridge.paused_downloads.borrow_mut().insert(id);
@@ -1890,6 +1933,7 @@ struct DevToolsMail {
     wanted: BTreeSet<i32>,
     replies: BTreeMap<i32, String>,
     subtargets: VecDeque<SubtargetEvent>,
+    bridge_events: VecDeque<(i32, String)>,
 }
 
 impl DevToolsMail {
@@ -2053,6 +2097,18 @@ wrap_dev_tools_message_observer! {
                             .borrow_mut()
                             .subtargets
                             .push_back(SubtargetEvent::Detached { tab: self.tab, session_id });
+                    }
+                }
+                "Runtime.bindingCalled" => {
+                    let name = CefString::from(&params.string(Some(&"name".into()))).to_string();
+                    if name == crate::page_bridge::BRIDGE_BINDING {
+                        let payload = CefString::from(&params.string(Some(&"payload".into()))).to_string();
+                        if payload.len() <= 65_536 {
+                            let mut mail = self.mail.borrow_mut();
+                            if mail.bridge_events.len() < 256 {
+                                mail.bridge_events.push_back((self.tab, payload));
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -2302,6 +2358,7 @@ pub struct Engine {
     buffers: Rc<RefCell<Vec<Vec<u8>>>>,
     fatal: Rc<RefCell<Option<String>>>,
     downloads: Downloads,
+    dvc_downloads: crate::dvc_transfer::DvcPushDownloadManager,
     download_callbacks: Rc<RefCell<BTreeMap<u32, DownloadItemCallback>>>,
     paused_downloads: Rc<RefCell<BTreeSet<u32>>>,
     file_choosers: FileChoosers,
@@ -2394,6 +2451,7 @@ impl Engine {
         persistent: bool,
         log_file: &std::path::Path,
         downloads: Downloads,
+        dvc_downloads: crate::dvc_transfer::DvcPushDownloadManager,
         save_downloads: SaveDownloads,
         permissions: Permissions,
         sound: AudioOutput,
@@ -2460,6 +2518,7 @@ impl Engine {
             buffers: Rc::new(RefCell::new(Vec::new())),
             fatal: Rc::new(RefCell::new(None)),
             downloads,
+            dvc_downloads,
             download_callbacks: Rc::new(RefCell::new(BTreeMap::new())),
             paused_downloads: Rc::new(RefCell::new(BTreeSet::new())),
             file_choosers: FileChoosers::default(),
@@ -2511,6 +2570,7 @@ impl Engine {
             buffers: Rc::clone(&self.buffers),
             fatal: Rc::clone(&self.fatal),
             downloads: self.downloads.clone(),
+            dvc_downloads: self.dvc_downloads.clone(),
             download_callbacks: Rc::clone(&self.download_callbacks),
             paused_downloads: Rc::clone(&self.paused_downloads),
             browser_downloads: Rc::clone(&browser_downloads),
@@ -2592,6 +2652,7 @@ impl Engine {
         if self.accept_language.is_some() {
             self.apply_accept_language_to_tab(tab);
         }
+        self.install_page_bridge(tab);
         if url != "about:blank"
             && let Some(frame) = browser.main_frame()
         {
@@ -2987,6 +3048,7 @@ impl Engine {
             buffers: Rc::clone(&self.buffers),
             fatal: Rc::clone(&self.fatal),
             downloads: self.downloads.clone(),
+            dvc_downloads: self.dvc_downloads.clone(),
             download_callbacks: Rc::clone(&self.download_callbacks),
             paused_downloads: Rc::clone(&self.paused_downloads),
             browser_downloads: Rc::clone(&entry.browser_downloads),
@@ -3105,6 +3167,47 @@ impl Engine {
         };
         if let Err(error) = self.send_cdp_command(tab, None, "Network.setExtraHTTPHeaders", &params) {
             tracing::debug!(tab, %error, "Could not apply Network.setExtraHTTPHeaders");
+        }
+    }
+
+    fn install_page_bridge(&self, tab: i32) {
+        let _ = self.send_cdp_command(tab, None, "Runtime.enable", "{}");
+        let binding = serde_json::json!({ "name": crate::page_bridge::BRIDGE_BINDING }).to_string();
+        let _ = self.send_cdp_command(tab, None, "Runtime.addBinding", &binding);
+        let _ = self.send_cdp_command(tab, None, "Page.enable", "{}");
+        let script = serde_json::json!({ "source": crate::page_bridge::build_bridge_script() }).to_string();
+        if let Err(error) = self.send_cdp_command(tab, None, "Page.addScriptToEvaluateOnNewDocument", &script) {
+            tracing::debug!(tab, %error, "Could not install NOW-BROWSER page bridge script");
+        }
+    }
+
+    /// Evaluates a JavaScript expression in `tab` via CDP `Runtime.evaluate` without logging the expression.
+    pub fn eval_js(&self, tab: i32, expression: &str) {
+        let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) else {
+            return;
+        };
+        let id = self.next_devtools_id.get().wrapping_add(1).max(1);
+        self.next_devtools_id.set(id);
+        let payload = serde_json::json!({
+            "id": id,
+            "method": "Runtime.evaluate",
+            "params": { "expression": expression, "silent": true }
+        })
+        .to_string();
+        let _ = host.send_dev_tools_message(Some(payload.as_bytes()));
+    }
+
+    /// Applies the client's idle/screen-lock state via Chromium CDP `Emulation.setIdleOverride`.
+    pub fn set_idle_override(&self, is_user_active: bool, is_screen_unlocked: bool) {
+        let params = serde_json::json!({
+            "isUserActive": is_user_active,
+            "isScreenUnlocked": is_screen_unlocked,
+        })
+        .to_string();
+        for tab in self.active_tab_ids() {
+            if let Err(error) = self.send_cdp_command(tab, None, "Emulation.setIdleOverride", &params) {
+                tracing::debug!(tab, %error, "Could not apply Emulation.setIdleOverride");
+            }
         }
     }
 
@@ -3953,6 +4056,13 @@ impl Engine {
             anyhow::bail!("{error}");
         }
         self.ask_sign_ins();
+        {
+            let mut mail = self.devtools_mail.borrow_mut();
+            let mut events = self.events.borrow_mut();
+            while let Some((tab, payload)) = mail.bridge_events.pop_front() {
+                events.push_back(Event::PageBridge { tab, payload });
+            }
+        }
         let events: Vec<_> = self.events.borrow_mut().drain(..).collect();
         for event in &events {
             if let Event::Closed(tab) = event

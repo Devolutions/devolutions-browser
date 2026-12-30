@@ -1570,6 +1570,144 @@ impl ExternalHandoffCard {
     }
 }
 
+/// Confirmation card for `NOW_BROWSER_CRED_SAVE_REQ_MSG` (Save / Never / Not now).
+pub struct CredSaveCard {
+    root: Border,
+    theme_scope: ThemeVariantScope,
+    title: TextBlock,
+    detail: TextBlock,
+    pending: Rc<RefCell<Option<now_browser_pdu::NowBrowserCredSaveReqMsg>>>,
+}
+
+impl CredSaveCard {
+    pub fn new(
+        scope: &AppScope,
+        on_decision: Rc<dyn Fn(now_browser_pdu::NowBrowserCredSaveReqMsg, now_browser_pdu::NowBrowserDecision, bool)>,
+    ) -> rustolonia::Result<Self> {
+        let title = text(14.0, INK)?;
+        title.set_font_weight(FontWeight::DemiBold)?;
+        let detail = text(12.0, MUTED)?;
+        detail.set_text_wrapping(TextWrapping::Wrap)?;
+        detail.set_max_width(420.0)?;
+
+        let pending: Rc<RefCell<Option<now_browser_pdu::NowBrowserCredSaveReqMsg>>> = Rc::new(RefCell::new(None));
+
+        let never_btn = Button::new()?;
+        never_btn.set_content_text("Never")?;
+        let dismiss_btn = Button::new()?;
+        dismiss_btn.set_content_text("Not now")?;
+        let save_btn = Button::new()?;
+        save_btn.set_content_text("Save password")?;
+
+        let buttons = StackPanel::new()?;
+        buttons.set_orientation(Orientation::Horizontal)?;
+        buttons.set_spacing(8.0)?;
+        buttons.set_horizontal_alignment(HorizontalAlignment::Right)?;
+        buttons.children()?.add(never_btn.clone())?;
+        buttons.children()?.add(dismiss_btn.clone())?;
+        buttons.children()?.add(save_btn.clone())?;
+
+        let column = StackPanel::new()?;
+        column.set_orientation(Orientation::Vertical)?;
+        column.set_spacing(8.0)?;
+        column.set_max_width(440.0)?;
+        column.children()?.add(title.clone())?;
+        column.children()?.add(detail.clone())?;
+        column.children()?.add(buttons)?;
+
+        let (root, theme_scope) = card(&column, Thickness::uniform(14.0))?;
+        root.set_horizontal_alignment(HorizontalAlignment::Center)?;
+        root.set_vertical_alignment(VerticalAlignment::Top)?;
+
+        {
+            let root_ref = root.clone();
+            let pending = Rc::clone(&pending);
+            let on_decision = Rc::clone(&on_decision);
+            never_btn.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some(req) = pending.borrow_mut().take() {
+                    on_decision(req, now_browser_pdu::NowBrowserDecision::Deny, true);
+                }
+            })?;
+        }
+        {
+            let root_ref = root.clone();
+            let pending = Rc::clone(&pending);
+            let on_decision = Rc::clone(&on_decision);
+            dismiss_btn.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some(req) = pending.borrow_mut().take() {
+                    on_decision(req, now_browser_pdu::NowBrowserDecision::Dismiss, false);
+                }
+            })?;
+        }
+        {
+            let root_ref = root.clone();
+            let pending = Rc::clone(&pending);
+            let on_decision = Rc::clone(&on_decision);
+            save_btn.on_click(scope, move |()| {
+                let _ = root_ref.set_visible(false);
+                if let Some(req) = pending.borrow_mut().take() {
+                    on_decision(req, now_browser_pdu::NowBrowserDecision::Allow, false);
+                }
+            })?;
+        }
+
+        Ok(Self {
+            root,
+            theme_scope,
+            title,
+            detail,
+            pending,
+        })
+    }
+
+    pub fn root(&self) -> &Border {
+        &self.root
+    }
+
+    pub fn set_theme(&self, theme: Theme) -> rustolonia::Result<()> {
+        let (ink, muted, _, _, _, _) = theme_palette(theme);
+        self.title.set_foreground(Some(Paint::from(ink)))?;
+        self.detail.set_foreground(Some(Paint::from(muted)))?;
+        apply_card_theme(&self.root, &self.theme_scope, theme)
+    }
+
+    /// Shows a credential save confirmation card; returns any replaced pending request without invoking `on_decision`.
+    pub fn show(
+        &self,
+        request: now_browser_pdu::NowBrowserCredSaveReqMsg,
+        top_dip: f64,
+    ) -> rustolonia::Result<Option<now_browser_pdu::NowBrowserCredSaveReqMsg>> {
+        let replaced = self.pending.borrow_mut().replace(request.clone());
+        let site = if request.origin.display.is_empty() {
+            &request.origin.serialized
+        } else {
+            &request.origin.display
+        };
+        let heading = if request.update {
+            format!("Update password for {site}?")
+        } else {
+            format!("Save password for {site}?")
+        };
+        let user_line = if request.username.is_empty() {
+            "Save this password to your local browser profile?".to_owned()
+        } else {
+            format!("Username: {}", request.username)
+        };
+        self.title.set_text(&heading)?;
+        self.detail.set_text(&user_line)?;
+        self.root.set_margin(Thickness::new(16.0, top_dip + 12.0, 16.0, 16.0))?;
+        self.root.set_visible(true)?;
+        Ok(replaced)
+    }
+
+    pub fn clear(&self) -> rustolonia::Result<()> {
+        *self.pending.borrow_mut() = None;
+        self.root.set_visible(false)
+    }
+}
+
 /// Floating web notification toast shown in the bottom-right corner for `NOW_BROWSER_NOTIFICATION_SHOW_MSG`.
 pub struct NotificationToast {
     root: Border,
