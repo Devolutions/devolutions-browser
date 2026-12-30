@@ -18,10 +18,12 @@ use now_browser_pdu::{
 use serde_json::Value;
 
 /// Name of the main-world CDP binding (Web Notifications + Media Session).
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium CDP binding registration"))]
 pub(crate) const BRIDGE_BINDING: &str = "__nowBrowserBridge";
 /// Name of the isolated CDP world used exclusively for credential form observation & autofill.
 pub(crate) const CRED_WORLD_NAME: &str = "now_browser_cred";
 /// Name of the isolated-world CDP binding (Credentials `0x2C` only).
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium CDP binding registration"))]
 pub(crate) const CRED_BINDING: &str = "__nowBrowserCredBridge";
 
 /// Capabilities that the page bridge enables for a document.

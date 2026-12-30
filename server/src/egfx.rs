@@ -1136,9 +1136,11 @@ impl H264EncoderState {
 /// compiler drops the bounds checks and vectorizes it.
 fn convert_blocks(row0: &[u8], row1: &[u8], luma0: &mut [u8], luma1: &mut [u8], u: &mut [u8], v: &mut [u8]) {
     let blocks = row0
-        .chunks_exact(8)
-        .zip(row1.chunks_exact(8))
-        .zip(luma0.chunks_exact_mut(2).zip(luma1.chunks_exact_mut(2)))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(row1.as_chunks::<8>().0.iter())
+        .zip(luma0.as_chunks_mut::<2>().0.iter_mut().zip(luma1.as_chunks_mut::<2>().0.iter_mut()))
         .zip(u.iter_mut().zip(v.iter_mut()));
     for (((top, bottom), (luma_top, luma_bottom)), (u, v)) in blocks {
         let luma = |p: &[u8]| ((54 * u32::from(p[2]) + 183 * u32::from(p[1]) + 18 * u32::from(p[0])) >> 8) as u8;

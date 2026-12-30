@@ -1,11 +1,11 @@
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod audio;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod camera;
 pub mod chrome;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub mod clipboard;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod cursor;
 pub mod damage;
 pub mod download;
@@ -18,70 +18,90 @@ pub mod prompt;
 pub mod save;
 pub mod upload;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod app;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod credentials;
 #[cfg(feature = "device-simulator")]
 mod device_simulator;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod dvc_picker;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod dvc_transfer;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod egfx;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod frames;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod input;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod local;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod location;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod lottie;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod native;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod page_bridge;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod patched_runtime;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod pointer;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod private_clipboard;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod prompt_channel;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod pump;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod rdp;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod remote_devices;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod sound;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod stats;
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 mod webauthn;
 
-/// Takes the logon password out of the environment so CEF's child processes do not inherit it.
+/// Takes the logon password out of the environment so browser child processes do not inherit it.
 ///
 /// # Safety
 ///
 /// No other thread may read or write the environment while this runs.
-#[cfg(all(feature = "runtime", not(windows)))]
+#[cfg(feature = "runtime-core")]
 pub unsafe fn take_env_password() {
     // SAFETY: forwarded to the caller.
     unsafe { app::take_env_password() }
 }
 
-#[cfg(all(feature = "runtime", not(windows)))]
+/// Runs the server using the Chromium (CEF) backend on non-Windows platforms.
+#[cfg(all(feature = "chromium", not(windows)))]
 pub fn run() -> anyhow::Result<()> {
-    app::run(cef::args::Args::new().as_main_args(), std::ptr::null_mut())
+    let args = cef::args::Args::new();
+    app::run(native::LaunchContext::chromium(
+        args.as_main_args(),
+        std::ptr::null_mut(),
+    ))
 }
 
-#[cfg(all(feature = "runtime", windows))]
+/// Runs the server using the Sanderling (Servo) backend.
+#[cfg(feature = "sanderling")]
+pub fn run_sanderling() -> anyhow::Result<()> {
+    if sanderling::embed::run_content_process_if_requested() {
+        return Ok(());
+    }
+    app::run(native::LaunchContext::sanderling())
+}
+
+/// Runs the server when compiled exclusively with the Sanderling backend.
+#[cfg(all(feature = "sanderling", not(feature = "chromium")))]
+pub fn run() -> anyhow::Result<()> {
+    run_sanderling()
+}
+
+#[cfg(all(feature = "chromium", windows))]
 #[unsafe(export_name = "RunConsoleMain")]
 // UNTESTED: Windows must enter through bootstrapc.exe with its sandbox context intact.
 // The bootstrap owns sandbox initialization; verify renderer sandboxing and orderly shutdown on Windows.
@@ -108,7 +128,10 @@ unsafe extern "C" fn run_console_main(
     if 0 <= code {
         return code;
     }
-    match app::run(args.as_main_args(), sandbox_info.cast()) {
+    match app::run(native::LaunchContext::chromium(
+        args.as_main_args(),
+        sandbox_info.cast(),
+    )) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("{error:#}");

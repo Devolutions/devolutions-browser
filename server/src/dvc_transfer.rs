@@ -471,6 +471,7 @@ impl DvcPushDownloadManager {
         Ok(staged_path)
     }
 
+    #[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "used by Chromium download handler"))]
     pub(crate) fn tracks(&self, download_id: u32) -> bool {
         self.0
             .lock()

@@ -12,19 +12,24 @@ use crate::patched_runtime::Library;
 /// Switches that replace capture devices with the embedder-fed camera and microphone.
 ///
 /// The camera copies frames into shared memory; macOS otherwise expects zero-copy NV12 IOSurfaces.
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "CEF command-line switches"))]
 pub const MEDIA_SWITCHES: [&str; 3] = [
     "use-fake-device-for-media-stream",
     "remote-media-capture",
     "disable-video-capture-use-gpu-memory-buffer",
 ];
 /// Switch that sends every Web Authentication request to the embedder.
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "CEF command-line switch"))]
 pub const WEBAUTHN_SWITCH: &str = "remote-webauthn";
 /// Switch that sends permission prompts to the embedder even on a headless screen,
 /// such as the headless Ozone platform on Linux.
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "CEF command-line switch"))]
 pub const PERMISSION_PROMPTS_SWITCH: &str = "remote-permission-prompts";
 /// The embedder feeds devices from the browser process, so capture must run there.
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "CEF feature switch"))]
 pub const ENABLE_FEATURES: &str = "RunVideoCaptureServiceInBrowserProcess";
 /// Echo cancellation stays in the renderer: the in-process audio service would join its processing thread on the UI thread.
+#[cfg_attr(not(feature = "chromium"), expect(dead_code, reason = "CEF feature switch"))]
 pub const DISABLE_FEATURES: &str = "AudioServiceOutOfProcess,ChromeWideEchoCancellation";
 
 const INVALID: c_int = -1;
@@ -107,6 +112,30 @@ pub struct RemoteMedia {
 }
 
 impl RemoteMedia {
+    /// Returns a no-op [`RemoteMedia`] handle for backends that do not load `libcef` (such as Sanderling).
+    pub fn disabled() -> Self {
+        unsafe extern "C" fn no_format(_: *mut c_int, _: *mut c_int, _: *mut c_float) -> c_int {
+            0
+        }
+        unsafe extern "C" fn no_frame(_: c_int, _: c_int, _: c_int, _: *const u8, _: usize, _: i64) -> c_int {
+            1
+        }
+        unsafe extern "C" fn no_mic() -> c_int {
+            0
+        }
+        unsafe extern "C" fn no_audio(_: *const i16, _: usize, _: c_int, _: c_int) -> c_int {
+            0
+        }
+        unsafe extern "C" fn no_reset() {}
+        Self {
+            get_format: no_format,
+            push_frame: no_frame,
+            microphone_active: no_mic,
+            push_audio: no_audio,
+            reset_audio: no_reset,
+        }
+    }
+
     pub fn load() -> anyhow::Result<Self> {
         let library = Library::open()?;
         // SAFETY: Each name is resolved to the signature the patched runtime declares for it.

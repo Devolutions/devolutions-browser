@@ -297,8 +297,10 @@ fn create_channel_event(shared: Arc<Mutex<Shared>>, media: RemoteMedia, generati
 fn decode_pcm16(data: &[u8]) -> anyhow::Result<Vec<i16>> {
     anyhow::ensure!(data.len().is_multiple_of(2), "PCM packet has an incomplete sample");
     Ok(data
-        .chunks_exact(2)
-        .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&sample| i16::from_le_bytes(sample))
         .collect())
 }
 

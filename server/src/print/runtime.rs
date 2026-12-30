@@ -68,20 +68,17 @@ pub fn render_pdf(pdf: Vec<u8>, dpi: f32) -> anyhow::Result<Vec<Page>> {
 /// `pixmap`, opaque, as a PNG of 96 pixels per inch: grayscale when every pixel is gray, else RGB.
 fn encode_png(pixmap: &Pixmap) -> anyhow::Result<Vec<u8>> {
     let rgba = pixmap.data_as_u8_slice();
-    let gray = rgba
-        .chunks_exact(4)
-        .all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]);
+    let pixels = rgba.as_chunks::<4>().0;
+    let gray = pixels.iter().all(|pixel| pixel[0] == pixel[1] && pixel[1] == pixel[2]);
     let (color, samples): (png::ColorType, Vec<u8>) = if gray {
         (
             png::ColorType::Grayscale,
-            rgba.chunks_exact(4).map(|pixel| pixel[0]).collect(),
+            pixels.iter().map(|pixel| pixel[0]).collect(),
         )
     } else {
         (
             png::ColorType::Rgb,
-            rgba.chunks_exact(4)
-                .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
-                .collect(),
+            pixels.iter().flat_map(|pixel| [pixel[0], pixel[1], pixel[2]]).collect(),
         )
     };
     let mut png = Vec::new();

@@ -18,17 +18,24 @@ resolver = "2"
 
 [features]
 default = []
-runtime = [
-    "dep:cef", "dep:async-trait", "dep:bytes", "dep:clap",
+# Shared IronRDP server, media, redirection, and NOW-BROWSER channel runtime without selecting a browser engine.
+runtime-core = [
+    "dep:async-trait", "dep:bytes", "dep:clap",
     "dep:ironrdp-server", "dep:ironrdp-displaycontrol", "dep:ironrdp-egfx", "dep:ironrdp-graphics", "dep:ironrdp-rdpdr", "dep:ironrdp-cliprdr", "dep:ironrdp-cliprdr-format", "dep:ironrdp-core", "dep:ironrdp-pdu",
     "dep:ironrdp-keyboard-layout", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-dvc", "dep:ironrdp-rdpsnd",
     "dep:ironrdp-svc", "dep:openh264", "dep:openh264-sys2", "dep:tokio", "dep:tokio-rustls", "dep:rcgen", "dep:pem", "dep:x509-cert", "dep:nix", "dep:libc",
     "dep:tempfile", "dep:tracing", "dep:tracing-subscriber", "dep:windows-sys", "dep:serde_json", "dep:tiny-skia",
     "dep:hayro", "dep:png", "dep:now-browser-pdu",
 ]
-bundle = ["runtime", "cef/build-util"]
+# Chromium (CEF) browser engine backend.
+chromium = ["runtime-core", "dep:cef"]
+# Sanderling (pure-Rust Servo) browser engine backend.
+sanderling = ["runtime-core", "dep:sanderling"]
+# Backwards-compatible alias selecting the Chromium (CEF) backend.
+runtime = ["chromium"]
+bundle = ["chromium", "cef/build-util"]
 # Test-only stand-ins for the client's camera, microphone and authenticator.
-device-simulator = ["runtime", "dep:sha2"]
+device-simulator = ["runtime-core", "dep:sha2"]
 media-fixture = [
     "dep:ironrdp-client", "dep:ironrdp-tls", "dep:ironrdp-pdu",
     "dep:ironrdp-core", "dep:ironrdp-dvc", "dep:ironrdp-egfx", "dep:ironrdp-rdpeai", "dep:ironrdp-rdpecam", "dep:ironrdp-rdpei", "dep:ironrdp-rdpel", "dep:ironrdp-rdpewa", "dep:ironrdp-rdpsnd",
@@ -43,6 +50,7 @@ rustolonia-theme-fluent = "12.2.4"
 # The tab strip and toolbar, which Devolutions Browser draws itself when it negotiates that.
 devolutions-browser-chrome = { path = "../chrome" }
 cef = { git = "https://github.com/tauri-apps/cef-rs", rev = "da1a10e485f12e3dd8af978bdfdfe1af0f850057", default-features = false, features = ["sandbox"], optional = true }
+sanderling = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend", default-features = false, features = ["webgl"], optional = true }
 async-trait = { version = "0.1", optional = true }
 bytes = { version = "1", optional = true }
 clap = { version = "4.6", features = ["derive", "env"], optional = true }
@@ -97,13 +105,13 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [[bin]]
 name = "devolutions-browser-server"
 path = "src/main.rs"
-required-features = ["runtime"]
+required-features = ["runtime-core"]
 test = false
 
 [[bin]]
 name = "devolutions-browser-server-helper"
 path = "src/helper.rs"
-required-features = ["runtime"]
+required-features = ["chromium"]
 test = false
 
 [[bin]]
@@ -115,7 +123,7 @@ test = false
 [[bin]]
 name = "rdpdr-policy-fixture"
 path = "testing/rdpdr_policy.rs"
-required-features = ["runtime"]
+required-features = ["runtime-core"]
 test = false
 
 [[bin]]
@@ -201,3 +209,50 @@ debug = false
 
 [profile.ci-test.package.yuv]
 opt-level = 0
+
+# Sanderling patches Servo 0.9, its Rust JS engine (behind the `mozjs` API), surfman, stylo, and supporting crates
+# inside the sanderling repository; mirror those patches here so `--features sanderling` resolves them cleanly.
+[patch.crates-io]
+surfman = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+wayland-backend = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+regalloc2 = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-allocator = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-base = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-constellation = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-constellation-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-embedder-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-fonts = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-fonts-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-layout = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-layout-api = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-media-player = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-media-audio = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-net = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-canvas = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-canvas-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-net-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-paint = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+webrender = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+wr_glyph_rasterizer = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-paint-api = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-pixels = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-script = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-script-bindings = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-script-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-storage = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-storage-traits = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+fontsan = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-url = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+mozjs = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+ipc-channel = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+servo-webgl = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+arboard = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+image-webp = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+resvg = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+tiny-skia = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+taffy = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+selectors = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+stylo = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+stylo_atoms = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }
+stylo_malloc_size_of = { git = "https://github.com/mamoreau-devolutions/sanderling", branch = "feat/embed-rdp-backend" }

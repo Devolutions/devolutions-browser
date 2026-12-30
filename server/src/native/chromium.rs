@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::{
+    Edit, Event, Found, HistoryEntry, InputModifiers, KeyInput, LaunchContext, MouseButtonKind, Permissions,
+    PointerKind, PopupRect, Proxy, SaveDownloads, SslInfo, TabInfo, TouchInput, TouchPhase, allowed_subframe_url,
+    allowed_url, http_origin_of, is_external_protocol_url, origin_of, zoom_level, zoom_percent,
+};
 use crate::cursor::CursorShape;
 use crate::download::runtime::Downloads;
 use crate::location::{SessionViewConfig, timezone_id_from_rdp};
@@ -13,20 +18,8 @@ use crate::remote_devices;
 use crate::sound::{AudioOutput, CAPTURE_FRAMES_PER_BUFFER, CAPTURE_SAMPLE_RATE};
 use anyhow::Context as _;
 use cef::*;
+use ironrdp_keyboard_layout::{KeyDown, KeyLocation, KeyValue, Scancode};
 use ironrdp_rdpel::server::LocationFix;
-
-/// The websites allowed to use the redirected devices.
-#[derive(Clone, Debug, Default)]
-pub struct Permissions {
-    /// May use the redirected camera and microphone.
-    pub media: crate::origin::OriginPolicy,
-    /// May read the redirected client location.
-    pub location: crate::origin::OriginPolicy,
-    /// Ask the user interactively when a non-allowlisted origin requests camera or microphone access.
-    pub prompt_media: bool,
-    /// Ask the user interactively when a non-allowlisted origin requests client location access.
-    pub prompt_location: bool,
-}
 
 #[cfg(target_os = "macos")]
 type NativeCursorHandle = *mut u8;
@@ -34,120 +27,6 @@ type NativeCursorHandle = *mut u8;
 type NativeCursorHandle = cef::sys::HCURSOR;
 #[cfg(target_os = "linux")]
 type NativeCursorHandle = std::os::raw::c_ulong;
-
-#[derive(Debug)]
-pub enum Event {
-    Paint {
-        tab: i32,
-        popup: bool,
-        generation: u64,
-        width: u16,
-        height: u16,
-        /// The areas CEF repainted, each in the view's coordinates.
-        rects: Vec<crate::damage::Rect>,
-        /// Each rectangle's BGRA rows in turn, tightly packed.
-        pixels: Vec<u8>,
-    },
-    Popup {
-        tab: i32,
-        rect: Rect,
-    },
-    HidePopup(i32),
-    Cursor(i32, CursorShape),
-    Url(i32, String),
-    Title(i32, String),
-    /// A tab started or stopped loading, and whether it can go back and forward.
-    Loading(i32, bool, bool, bool),
-    Error(i32, String),
-    Open(String),
-    Closed(i32),
-    /// A page opened a file chooser, which [`Engine::finish_file_chooser`] answers.
-    FileChooser(crate::files::Request),
-    /// [`Engine::print_for_printer`] wrote the PDF of a print job for the client printer `device`, or of a PDF to save
-    /// on the client's drives when `None`, or failed to.
-    PrinterPdf {
-        device: Option<u32>,
-        title: String,
-        path: std::path::PathBuf,
-        ok: bool,
-    },
-    /// A page asked a question, which [`Engine::finish_prompt`] answers.
-    Prompt(crate::prompt::Request),
-    /// Question `id` is no longer asked, as its page navigated away or took it back.
-    PromptGone(u64),
-    /// A tab's status text changed, such as the target of a hovered link; empty when it has none.
-    StatusText(i32, String),
-    /// How far a tab's page loaded, in thousandths.
-    LoadProgress(i32, u16),
-    /// A tab's page entered or left fullscreen.
-    Fullscreen(i32, bool),
-    /// How find in page goes in a tab.
-    Found(i32, Found),
-    /// A page asked to open a context menu, which [`Engine::finish_context_menu`] answers.
-    ContextMenu(crate::chrome::ContextMenuRequest),
-    /// CEF dismissed the open context menu for a tab.
-    ContextMenuDismissed(i32),
-    /// Copy text to the client clipboard from a context menu action.
-    CopyText(String),
-    /// Open the print dialog/offer for a tab from a context menu action.
-    PrintTab(i32),
-    /// A tab's renderer process terminated.
-    Crashed(i32),
-    /// A tab started loading a new top-level document (same-URL reload or cross-document navigation).
-    DocumentCommit(i32),
-    /// A tab's hovered tooltip text changed; empty hides it.
-    Tooltip(i32, String),
-    /// A tab's favicon was downloaded and re-encoded as PNG by CEF.
-    Favicon {
-        tab: i32,
-        width: u16,
-        height: u16,
-        png: Vec<u8>,
-    },
-    /// A page attempted to navigate to an external protocol scheme (such as `mailto:` or `tel:`).
-    ExternalProtocol {
-        tab: i32,
-        url: String,
-    },
-    /// The user chose "Open link in local browser" from the page context menu.
-    OpenInClientBrowser {
-        tab: i32,
-        url: String,
-    },
-    /// A tab began using a sensitive resource (camera, microphone, or location).
-    ResourceUsed {
-        tab: i32,
-        origin: String,
-        resource: now_browser_pdu::NowBrowserIndicators,
-    },
-    /// A tab's IME composition / caret bounding rectangle changed in view coordinates.
-    CaretRect(i32, now_browser_pdu::NowBrowserRect),
-    /// A JSON event emitted by the tab's injected NOW-BROWSER CDP page bridge (`__nowBrowserBridge` or isolated
-    /// `__nowBrowserCredBridge`).
-    PageBridge {
-        tab: i32,
-        from_isolated_world: bool,
-        payload: String,
-    },
-}
-
-/// How find in page goes: the matches so far, which one is selected, and where it is in the view.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Found {
-    pub matches: u32,
-    /// The selected match, counting from 1, or 0 when none is.
-    pub active: u32,
-    pub rect: now_browser_pdu::NowBrowserRect,
-    /// The search is over, so the count is final.
-    pub last: bool,
-}
-
-/// An entry of a tab's history.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HistoryEntry {
-    pub title: String,
-    pub url: String,
-}
 
 #[derive(Clone)]
 struct Bridge {
@@ -343,45 +222,6 @@ fn build_context_menu(
     items
 }
 
-/// What a tab shows beside its page.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TabInfo {
-    /// The zoom the user chose, in percent.
-    pub zoom_percent: u32,
-    /// It plays sound.
-    pub audible: bool,
-    /// The user muted it.
-    pub muted: bool,
-    /// The connection its page loaded over, once CEF reports one.
-    pub ssl: Option<SslInfo>,
-}
-
-/// A page's connection, as CEF reports it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SslInfo {
-    pub secure: bool,
-    /// The certificate has errors.
-    pub cert_errors: bool,
-    /// The page loaded or ran content over HTTP.
-    pub mixed_content: bool,
-    /// Whom the certificate names, and who issued it.
-    pub subject: String,
-    pub issuer: String,
-}
-
-/// An edit command for a page, as its context menu offers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Edit {
-    Undo,
-    Redo,
-    Cut,
-    Copy,
-    Paste,
-    PastePlain,
-    SelectAll,
-    Delete,
-}
-
 /// The certificate status bits that are errors, not notes such as EV or revocation checking.
 fn cert_status_bits(status: &CertStatus) -> u32 {
     u32::from_ne_bytes(status.get_raw().to_ne_bytes())
@@ -404,25 +244,6 @@ fn cert_errors() -> u32 {
     ]
     .iter()
     .fold(0, |bits, status| bits | cert_status_bits(status))
-}
-
-/// Zoom level `level`, in CEF's steps of 20%, in percent.
-pub fn zoom_percent(level: f64) -> u32 {
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "levels are clamped to -5..=5"
-    )]
-    let percent = (100.0 * 1.2_f64.powf(level.clamp(-5.0, 5.0))).round() as u32;
-    percent
-}
-
-/// The zoom level for `percent`, 0 meaning 100%.
-pub fn zoom_level(percent: u32) -> f64 {
-    if percent == 0 {
-        return 0.0;
-    }
-    (f64::from(percent) / 100.0).log(1.2).clamp(-5.0, 5.0)
 }
 
 /// The questions pages asked and await an answer for, by identifier.
@@ -479,58 +300,6 @@ fn cancel_open_prompt(prompt: OpenPrompt) {
         PromptCallback::Permission { callback, .. } => callback.cont(PermissionRequestResult::DISMISS),
         PromptCallback::Auth { callback, .. } => callback.cancel(),
         PromptCallback::MediaAccess { callback, .. } => callback.cont(0),
-    }
-}
-
-/// The origin of `url`, its scheme, host and port.
-fn origin_of(url: &str) -> String {
-    match url.split_once("://") {
-        Some((scheme, rest)) => {
-            let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
-            format!("{scheme}://{host}")
-        }
-        None => url.to_owned(),
-    }
-}
-
-/// Canonical `http://` or `https://` origin of `url` (lowercased, without userinfo), or `None` for non-HTTP(S) URLs.
-fn http_origin_of(url: &str) -> Option<String> {
-    let (scheme, rest) = url.trim().split_once("://")?;
-    let scheme = if scheme.eq_ignore_ascii_case("https") {
-        "https"
-    } else if scheme.eq_ignore_ascii_case("http") {
-        "http"
-    } else {
-        return None;
-    };
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let host_port = authority.rsplit('@').next()?;
-    if host_port.is_empty() {
-        return None;
-    }
-    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
-}
-
-/// Downloads saved on the client's drives through the file panel, while the client offers no download drive.
-#[derive(Clone)]
-pub struct SaveDownloads {
-    pub saves: Rc<RefCell<crate::save::Saves>>,
-    /// Whether downloads go there, which the app decides each turn.
-    pub enabled: Rc<Cell<bool>>,
-    /// The downloads that went there, which stop once their save is gone.
-    ids: Rc<RefCell<BTreeSet<u32>>>,
-    /// The largest download the browser takes.
-    limit: u64,
-}
-
-impl SaveDownloads {
-    pub fn new(saves: Rc<RefCell<crate::save::Saves>>, limit: u64) -> Self {
-        Self {
-            saves,
-            enabled: Rc::new(Cell::new(false)),
-            ids: Rc::new(RefCell::new(BTreeSet::new())),
-            limit,
-        }
     }
 }
 
@@ -798,10 +567,10 @@ impl Bridge {
             | Event::Title(_, text)
             | Event::Error(_, text)
             | Event::Open(text)
-            | Event::StatusText(_, text) => {
-                if 8192 < text.len() {
-                    *text = text.chars().take(2048).collect();
-                }
+            | Event::StatusText(_, text)
+                if 8192 < text.len() =>
+            {
+                *text = text.chars().take(2048).collect();
             }
             _ => {}
         }
@@ -889,7 +658,15 @@ wrap_render_handler! {
         }
         fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
             if let Some(rect) = rect {
-                self.bridge.emit(Event::Popup { tab: self.bridge.tab, rect: rect.clone() });
+                self.bridge.emit(Event::Popup {
+                    tab: self.bridge.tab,
+                    rect: PopupRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                });
             }
         }
         fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
@@ -2308,12 +2085,6 @@ wrap_browser_process_handler! {
     }
 }
 
-/// Where the browser sends its traffic, in Chromium's `--proxy-server` and `--proxy-bypass-list` forms.
-pub struct Proxy {
-    pub server: String,
-    pub bypass_list: Option<String>,
-}
-
 // CEF asks for the process handler on several threads, so the app builds it once rather than clone `Rc`s per request.
 wrap_app! {
     struct BrowserApp { process: BrowserProcessHandler, proxy: Rc<Option<Proxy>> }
@@ -2445,61 +2216,13 @@ pub struct Engine {
     _loader: cef::library_loader::LibraryLoader,
 }
 
-pub fn allowed_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://") || url == "about:blank"
-}
-
-/// Whether `url` uses a non-web external protocol scheme (such as `mailto:` or `tel:`) that may be handed off to the
-/// client over `NOW_BROWSER_OPEN_EXTERNAL_REQ_MSG` rather than rejected outright.
-pub fn is_external_protocol_url(url: &str) -> bool {
-    let Some((scheme, _)) = url.split_once(':') else {
-        return false;
-    };
-    let lower = scheme.to_ascii_lowercase();
-    let valid_syntax = lower.starts_with(|c: char| c.is_ascii_alphabetic())
-        && lower
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-    valid_syntax
-        && !matches!(
-            lower.as_str(),
-            "http"
-                | "https"
-                | "javascript"
-                | "data"
-                | "blob"
-                | "filesystem"
-                | "file"
-                | "vbscript"
-                | "ms-msdt"
-                | "search-ms"
-                | "ms-appinstaller"
-                | "about"
-                | "chrome"
-                | "devtools"
-                | "view-source"
-                | "ws"
-                | "wss"
-        )
-}
-
-pub fn allowed_subframe_url(url: &str) -> bool {
-    allowed_url(url)
-        || url == "about:srcdoc"
-        || url.starts_with("data:")
-        || url.starts_with("blob:http://")
-        || url.starts_with("blob:https://")
-        || url.starts_with("blob:null/")
-}
-
 impl Engine {
     #[expect(
         clippy::too_many_arguments,
         reason = "takes each startup input the browser process needs once"
     )]
     pub fn new(
-        main_args: &cef::MainArgs,
-        sandbox_info: *mut u8,
+        launch: &LaunchContext<'_>,
         profile: &std::path::Path,
         persistent: bool,
         log_file: &std::path::Path,
@@ -2511,6 +2234,10 @@ impl Engine {
         proxy: Option<Proxy>,
         pump: Arc<Pump>,
     ) -> anyhow::Result<Self> {
+        let main_args = launch
+            .cef_main_args
+            .context("CEF launch context is missing MainArgs")?;
+        let sandbox_info = launch.cef_sandbox_info;
         #[cfg(target_os = "macos")]
         let loader = cef::library_loader::LibraryLoader::new(&std::env::current_exe()?, false);
         #[cfg(target_os = "macos")]
@@ -2714,8 +2441,180 @@ impl Engine {
         Ok(())
     }
 
-    pub fn browser(&self, tab: i32) -> Option<&Browser> {
-        self.tabs.get(&tab).map(|tab| &tab.browser)
+    pub fn load_url(&self, tab: i32, url: &str) {
+        if let Some(frame) = self.tabs.get(&tab).and_then(|t| t.browser.main_frame()) {
+            frame.load_url(Some(&url.into()));
+        }
+    }
+
+    pub fn go_back(&self, tab: i32) {
+        if let Some(t) = self.tabs.get(&tab) {
+            t.browser.go_back();
+        }
+    }
+
+    pub fn go_forward(&self, tab: i32) {
+        if let Some(t) = self.tabs.get(&tab) {
+            t.browser.go_forward();
+        }
+    }
+
+    pub fn reload(&self, tab: i32) {
+        if let Some(t) = self.tabs.get(&tab) {
+            t.browser.reload();
+        }
+    }
+
+    pub fn reload_ignore_cache(&self, tab: i32) {
+        if let Some(t) = self.tabs.get(&tab) {
+            t.browser.reload_ignore_cache();
+        }
+    }
+
+    pub fn stop_load(&self, tab: i32) {
+        if let Some(t) = self.tabs.get(&tab) {
+            t.browser.stop_load();
+        }
+    }
+
+    pub fn set_focus(&self, tab: i32, focused: bool) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            host.set_focus(i32::from(focused));
+        }
+    }
+
+    pub fn send_mouse_move(&self, tab: i32, x: i32, y: i32, leave: bool, modifiers: InputModifiers) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let event = cef::MouseEvent {
+                x,
+                y,
+                modifiers: cef_modifiers(modifiers),
+            };
+            host.send_mouse_move_event(Some(&event), i32::from(leave));
+        }
+    }
+
+    pub fn send_mouse_click(
+        &self,
+        tab: i32,
+        x: i32,
+        y: i32,
+        button: MouseButtonKind,
+        pressed: bool,
+        modifiers: InputModifiers,
+    ) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let event = cef::MouseEvent {
+                x,
+                y,
+                modifiers: cef_modifiers(modifiers),
+            };
+            let btn = match button {
+                MouseButtonKind::Left => cef::MouseButtonType::LEFT,
+                MouseButtonKind::Middle => cef::MouseButtonType::MIDDLE,
+                MouseButtonKind::Right => cef::MouseButtonType::RIGHT,
+            };
+            host.send_mouse_click_event(Some(&event), btn, i32::from(!pressed), 1);
+        }
+    }
+
+    pub fn send_mouse_wheel(&self, tab: i32, x: i32, y: i32, delta_x: i32, delta_y: i32, modifiers: InputModifiers) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let event = cef::MouseEvent {
+                x,
+                y,
+                modifiers: cef_modifiers(modifiers),
+            };
+            host.send_mouse_wheel_event(Some(&event), delta_x, delta_y);
+        }
+    }
+
+    pub fn send_unicode_char(&self, tab: i32, unit: u16, modifiers: InputModifiers) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let mut event = cef_character_event(unit, &cef::KeyboardInputEvent::default());
+            event.windows_key_code = i32::from(unit);
+            event.modifiers = cef_modifiers(modifiers);
+            host.send_keyboard_event(Some(&event));
+        }
+    }
+
+    pub fn send_key_down(&self, tab: i32, key: &KeyInput) {
+        let Some(t) = self.tabs.get(&tab) else {
+            return;
+        };
+        let Some(host) = t.browser.host() else {
+            return;
+        };
+        let events = cef_key_events(
+            &key.down,
+            key.scancode,
+            key.altgr,
+            cef_modifiers(key.modifiers),
+            key.system_key,
+            key.typing,
+        );
+        for event in &events {
+            host.send_keyboard_event(Some(event));
+        }
+        // macOS Chromium binds editing commands to Command, but RDP clients send Control.
+        #[cfg(target_os = "macos")]
+        if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.alt_graph && !key.modifiers.meta {
+            if let Some(frame) = t.browser.focused_frame() {
+                match key.down.virtual_key {
+                    b'A' => frame.select_all(),
+                    b'X' => frame.cut(),
+                    b'C' => frame.copy(),
+                    b'V' => frame.paste(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn send_key_up(&self, tab: i32, key: &KeyInput, system_key: bool, modifiers: InputModifiers) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let mut events = cef_key_events(
+                &key.down,
+                key.scancode,
+                key.altgr,
+                cef_modifiers(key.modifiers),
+                key.system_key,
+                false,
+            );
+            if let Some(mut event) = events.drain(..).next() {
+                event.type_ = cef::KeyEventType::KEYUP;
+                event.modifiers = cef_modifiers(modifiers) | (event.modifiers & cef_location_flags());
+                event.is_system_key = i32::from(system_key);
+                host.send_keyboard_event(Some(&event));
+            }
+        }
+    }
+
+    pub fn send_touch(&self, tab: i32, touch: &TouchInput) {
+        if let Some(host) = self.tabs.get(&tab).and_then(|t| t.browser.host()) {
+            let event = cef::TouchEvent {
+                id: touch.id,
+                x: touch.x,
+                y: touch.y,
+                radius_x: touch.radius_x,
+                radius_y: touch.radius_y,
+                rotation_angle: touch.rotation_angle,
+                pressure: touch.pressure,
+                type_: match touch.phase {
+                    TouchPhase::Pressed => cef::TouchEventType::PRESSED,
+                    TouchPhase::Moved => cef::TouchEventType::MOVED,
+                    TouchPhase::Released => cef::TouchEventType::RELEASED,
+                    TouchPhase::Cancelled => cef::TouchEventType::CANCELLED,
+                },
+                modifiers: cef_modifiers(touch.modifiers),
+                pointer_type: match touch.pointer {
+                    PointerKind::Touch => cef::PointerType::TOUCH,
+                    PointerKind::Pen => cef::PointerType::PEN,
+                    PointerKind::Eraser => cef::PointerType::ERASER,
+                },
+            };
+            host.send_touch_event(Some(&event));
+        }
     }
 
     pub fn activate(&self, active: i32) {
@@ -4117,6 +4016,14 @@ impl Engine {
         self.tabs.get(&tab).map(|entry| entry.browser.identifier())
     }
 
+    pub fn uses_cef_runtime(&self) -> bool {
+        true
+    }
+
+    pub fn in_memory_clipboard(&self) -> Option<crate::private_clipboard::InMemoryClipboard> {
+        None
+    }
+
     /// Hands back a paint event's pixel buffer for the next paint to reuse.
     pub fn recycle(&self, buffer: Vec<u8>) {
         let mut buffers = self.buffers.borrow_mut();
@@ -4497,6 +4404,221 @@ fn disable_scripted_printing() -> anyhow::Result<()> {
         "failed to disable scripted printing: {error}"
     );
     Ok(())
+}
+
+pub(crate) fn cef_flag(flag: cef::sys::cef_event_flags_t) -> u32 {
+    // CEF binds this mask as signed on Windows and unsigned on Unix.
+    u32::from_ne_bytes(flag.0.to_ne_bytes())
+}
+
+pub(crate) fn cef_modifiers(modifiers: InputModifiers) -> u32 {
+    let mut flags = 0;
+    if modifiers.shift {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_SHIFT_DOWN);
+    }
+    if modifiers.ctrl {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN);
+    }
+    if modifiers.alt {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN);
+    }
+    if modifiers.meta {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_COMMAND_DOWN);
+    }
+    if modifiers.alt_graph {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN)
+            | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN)
+            | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_ALTGR_DOWN);
+    }
+    if modifiers.caps_lock {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_CAPS_LOCK_ON);
+    }
+    if modifiers.num_lock {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_NUM_LOCK_ON);
+    }
+    if modifiers.left_button {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_LEFT_MOUSE_BUTTON);
+    }
+    if modifiers.middle_button {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_MIDDLE_MOUSE_BUTTON);
+    }
+    if modifiers.right_button {
+        flags |= cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_RIGHT_MOUSE_BUTTON);
+    }
+    flags
+}
+
+const VK_MENU: u8 = 0x12;
+const VK_F1: u8 = 0x70;
+
+pub(crate) fn cef_dom_key(key: cef::sys::cef_dom_key_t) -> u32 {
+    u32::try_from(cef::DomKey::from(key).get_raw()).unwrap_or(0)
+}
+
+fn cef_location_flags() -> u32 {
+    cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_LEFT)
+        | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_RIGHT)
+        | cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_KEY_PAD)
+}
+
+pub(crate) fn cef_key_events(
+    down: &KeyDown,
+    scancode: Scancode,
+    altgr: bool,
+    flags: u32,
+    system: bool,
+    typing: bool,
+) -> Vec<cef::KeyboardInputEvent> {
+    let location = match down.location {
+        KeyLocation::Left => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_LEFT),
+        KeyLocation::Right => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_RIGHT),
+        KeyLocation::Numpad => cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_KEY_PAD),
+        KeyLocation::Standard => 0,
+    };
+    let repeat = if down.repeat {
+        cef_flag(cef::sys::cef_event_flags_t::EVENTFLAG_IS_REPEAT)
+    } else {
+        0
+    };
+    let mut key = cef::KeyboardInputEvent {
+        type_: cef::KeyEventType::RAWKEYDOWN,
+        modifiers: flags | location | repeat,
+        dom_code: scancode.usb_usage().unwrap_or(0),
+        dom_key: cef_key_value(down, altgr),
+        windows_key_code: i32::from(down.virtual_key),
+        is_system_key: i32::from(system),
+        ..Default::default()
+    };
+    if let KeyValue::Text(text) = down.key
+        && let [first, rest @ ..] = text.as_slice()
+        && rest.len() < 3
+    {
+        key.unmodified_text[0] = *first;
+        for (slot, unit) in key.unmodified_text.iter_mut().skip(1).zip(rest) {
+            *slot = *unit;
+        }
+    }
+    let mut events = vec![key.clone()];
+    if typing {
+        events.extend(down.text.as_slice().iter().map(|&unit| cef_character_event(unit, &key)));
+    }
+    events
+}
+
+fn cef_character_event(unit: u16, key: &cef::KeyboardInputEvent) -> cef::KeyboardInputEvent {
+    let character = cef_unicode_key(u32::from(unit));
+    cef::KeyboardInputEvent {
+        type_: cef::KeyEventType::CHAR,
+        text: [unit, 0, 0, 0],
+        unmodified_text: [unit, 0, 0, 0],
+        dom_key: if character == 0 { key.dom_key } else { character },
+        ..key.clone()
+    }
+}
+
+fn cef_unicode_key(scalar: u32) -> u32 {
+    match char::from_u32(scalar) {
+        Some(character) if !character.is_control() => {
+            cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNICODE_FLAG) | scalar
+        }
+        _ => 0,
+    }
+}
+
+fn cef_key_value(down: &KeyDown, altgr: bool) -> u32 {
+    if let Some(offset) = down.virtual_key.checked_sub(VK_F1).filter(|&offset| offset < 24) {
+        return cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_F1) + u32::from(offset);
+    }
+    if down.virtual_key == VK_MENU && altgr && down.location == KeyLocation::Right {
+        return cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_ALT_GRAPH);
+    }
+    if let Some(named) = cef_named_key(down.virtual_key) {
+        return cef_dom_key(named);
+    }
+    match down.key {
+        KeyValue::Dead(spacing) => cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_DEAD_FLAG) | u32::from(spacing),
+        KeyValue::Text(text) => {
+            let mut characters = text.chars();
+            match (characters.next(), characters.next()) {
+                (Some(character), None) => cef_unicode_key(u32::from(character)),
+                _ => cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNIDENTIFIED),
+            }
+        }
+        KeyValue::None => cef_dom_key(cef::sys::cef_dom_key_t::CEF_DOM_KEY_UNIDENTIFIED),
+    }
+}
+
+fn cef_named_key(virtual_key: u8) -> Option<cef::sys::cef_dom_key_t> {
+    use cef::sys::cef_dom_key_t as K;
+
+    Some(match virtual_key {
+        0x03 => K::CEF_DOM_KEY_CANCEL,
+        0x08 => K::CEF_DOM_KEY_BACKSPACE,
+        0x09 => K::CEF_DOM_KEY_TAB,
+        0x0C => K::CEF_DOM_KEY_CLEAR,
+        0x0D => K::CEF_DOM_KEY_ENTER,
+        0x10 => K::CEF_DOM_KEY_SHIFT,
+        0x11 => K::CEF_DOM_KEY_CONTROL,
+        VK_MENU => K::CEF_DOM_KEY_ALT,
+        0x13 => K::CEF_DOM_KEY_PAUSE,
+        0x14 => K::CEF_DOM_KEY_CAPS_LOCK,
+        0x15 => K::CEF_DOM_KEY_KANA_MODE,
+        0x19 => K::CEF_DOM_KEY_KANJI_MODE,
+        0x1B => K::CEF_DOM_KEY_ESCAPE,
+        0x1C => K::CEF_DOM_KEY_CONVERT,
+        0x1D => K::CEF_DOM_KEY_NON_CONVERT,
+        0x21 => K::CEF_DOM_KEY_PAGE_UP,
+        0x22 => K::CEF_DOM_KEY_PAGE_DOWN,
+        0x23 => K::CEF_DOM_KEY_END,
+        0x24 => K::CEF_DOM_KEY_HOME,
+        0x25 => K::CEF_DOM_KEY_ARROW_LEFT,
+        0x26 => K::CEF_DOM_KEY_ARROW_UP,
+        0x27 => K::CEF_DOM_KEY_ARROW_RIGHT,
+        0x28 => K::CEF_DOM_KEY_ARROW_DOWN,
+        0x29 => K::CEF_DOM_KEY_SELECT,
+        0x2A => K::CEF_DOM_KEY_PRINT,
+        0x2B => K::CEF_DOM_KEY_EXECUTE,
+        0x2C => K::CEF_DOM_KEY_PRINT_SCREEN,
+        0x2D => K::CEF_DOM_KEY_INSERT,
+        0x2E => K::CEF_DOM_KEY_DEL,
+        0x2F => K::CEF_DOM_KEY_HELP,
+        0x5B | 0x5C => K::CEF_DOM_KEY_META,
+        0x5D => K::CEF_DOM_KEY_CONTEXT_MENU,
+        0x5F => K::CEF_DOM_KEY_STANDBY,
+        0x90 => K::CEF_DOM_KEY_NUM_LOCK,
+        0x91 => K::CEF_DOM_KEY_SCROLL_LOCK,
+        0xA6 => K::CEF_DOM_KEY_BROWSER_BACK,
+        0xA7 => K::CEF_DOM_KEY_BROWSER_FORWARD,
+        0xA8 => K::CEF_DOM_KEY_BROWSER_REFRESH,
+        0xA9 => K::CEF_DOM_KEY_BROWSER_STOP,
+        0xAA => K::CEF_DOM_KEY_BROWSER_SEARCH,
+        0xAB => K::CEF_DOM_KEY_BROWSER_FAVORITES,
+        0xAC => K::CEF_DOM_KEY_BROWSER_HOME,
+        0xAD => K::CEF_DOM_KEY_AUDIO_VOLUME_MUTE,
+        0xAE => K::CEF_DOM_KEY_AUDIO_VOLUME_DOWN,
+        0xAF => K::CEF_DOM_KEY_AUDIO_VOLUME_UP,
+        0xB0 => K::CEF_DOM_KEY_MEDIA_TRACK_NEXT,
+        0xB1 => K::CEF_DOM_KEY_MEDIA_TRACK_PREVIOUS,
+        0xB2 => K::CEF_DOM_KEY_MEDIA_STOP,
+        0xB3 => K::CEF_DOM_KEY_MEDIA_PLAY_PAUSE,
+        0xB4 => K::CEF_DOM_KEY_LAUNCH_MAIL,
+        0xB5 => K::CEF_DOM_KEY_LAUNCH_MEDIA_PLAYER,
+        0xB6 => K::CEF_DOM_KEY_LAUNCH_MY_COMPUTER,
+        0xB7 => K::CEF_DOM_KEY_LAUNCH_CALCULATOR,
+        0xE5 => K::CEF_DOM_KEY_PROCESS,
+        0xF0 => K::CEF_DOM_KEY_ALPHANUMERIC,
+        0xF1 => K::CEF_DOM_KEY_KATAKANA,
+        0xF2 => K::CEF_DOM_KEY_HIRAGANA,
+        0xF3 | 0xF4 => K::CEF_DOM_KEY_ZENKAKU_HANKAKU,
+        0xF5 => K::CEF_DOM_KEY_ROMAJI,
+        0xF6 => K::CEF_DOM_KEY_ATTN,
+        0xF7 => K::CEF_DOM_KEY_CR_SEL,
+        0xF8 => K::CEF_DOM_KEY_EX_SEL,
+        0xF9 => K::CEF_DOM_KEY_ERASE_EOF,
+        0xFA => K::CEF_DOM_KEY_PLAY,
+        0xFB => K::CEF_DOM_KEY_ZOOM_TOGGLE,
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

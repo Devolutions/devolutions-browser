@@ -4,7 +4,7 @@
 //! copy in the browser profile that the page's file chooser then gets. It only writes a client file the user saves
 //! through the file panel, at the place and under the name chosen there.
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub mod runtime;
 
 /// How much the uploads of a connection may copy from the client.

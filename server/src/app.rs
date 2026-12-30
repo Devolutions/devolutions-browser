@@ -8,7 +8,6 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use cef::{ImplBrowser as _, ImplBrowserHost as _, ImplFrame as _};
 use clap::builder::BoolishValueParser;
 use clap::{ArgAction, Parser};
 #[cfg(unix)]
@@ -62,7 +61,7 @@ pub(crate) unsafe fn take_env_password() {
 
 #[derive(Parser)]
 #[command(
-    about = "A native CEF browser served over RDP",
+    about = "A native browser served over RDP",
     version = env!("DEVOLUTIONS_BROWSER_BUILD_VERSION"),
     after_help = "Each option can also come from the environment variable shown with it; a command-line option takes                   precedence. Flags read 1/0, true/false, yes/no or on/off, and lists are comma-separated.                   IRONRDP_BROWSER_PASSWORD sets the logon password in place of --password-file."
 )]
@@ -234,10 +233,21 @@ struct Args {
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
     simulate_devices: bool,
+    /// Browser engine backend (`chromium` or `sanderling`) when both backends are compiled in.
+    #[cfg(all(feature = "chromium", feature = "sanderling"))]
+    #[arg(long, env = "IRONRDP_BROWSER_ENGINE", value_enum)]
+    _engine: Option<CliEngine>,
     /// Prevent Chromium from auto-de-elevating on Windows when started from an elevated process.
     #[cfg(windows)]
     #[arg(long = "do-not-de-elevate", hide = true)]
     _do_not_de_elevate: bool,
+}
+
+#[cfg(all(feature = "chromium", feature = "sanderling"))]
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum CliEngine {
+    Chromium,
+    Sanderling,
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -248,7 +258,7 @@ enum LogFormat {
     Json,
 }
 
-pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::Result<()> {
+pub(crate) fn run(launch: native::LaunchContext<'_>) -> anyhow::Result<()> {
     #[cfg(windows)]
     install_startup_interrupt_handler()?;
     // UNTESTED: Native initializers must not leave SIGINT unblocked on another thread before this mask.
@@ -434,8 +444,7 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
     let location_policy = OriginPolicy::new(args.allow_location.clone());
     let pump = Arc::new(Pump::default());
     let engine = native::Engine::new(
-        main_args,
-        sandbox_info,
+        &launch,
         args.profile_dir.as_deref().unwrap_or(profile.path()),
         args.profile_dir.is_some(),
         &cef_log,
@@ -490,8 +499,8 @@ pub(crate) fn run(main_args: &cef::MainArgs, sandbox_info: *mut u8) -> anyhow::R
         return cleanup;
     }
     let content = model.content_dimensions();
-    let started = private_clipboard().and_then(|private| {
-        let devices = remote_devices(&args)?;
+    let started = private_clipboard(&engine).and_then(|private| {
+        let devices = remote_devices(&args, &engine)?;
         engine.create(
             model.active_id(),
             &args.url,
@@ -990,15 +999,18 @@ impl BrowserClipboard {
 }
 
 /// Loads the private clipboard, which is required to keep pages off the host clipboard.
-fn private_clipboard() -> anyhow::Result<PrivateClipboard> {
+fn private_clipboard(engine: &native::Engine) -> anyhow::Result<PrivateClipboard> {
+    if let Some(shared) = engine.in_memory_clipboard() {
+        return Ok(PrivateClipboard::in_memory(shared));
+    }
     PrivateClipboard::load().context("browser startup requires the private-clipboard CEF runtime")
 }
 
-/// Remote capture devices and authenticator, kept on the CEF UI thread for the browser's lifetime.
+/// Remote capture devices and authenticator, kept on the UI thread for the browser's lifetime.
 struct RemoteDevices {
     #[cfg(feature = "device-simulator")]
     _simulator: Option<crate::device_simulator::DeviceSimulator>,
-    _authenticator: RemoteAuthenticator,
+    _authenticator: Option<RemoteAuthenticator>,
     media: RemoteMedia,
     webauthn: WebAuthnInput,
 }
@@ -1006,7 +1018,16 @@ struct RemoteDevices {
 /// Loads the remote devices, which are required to keep pages off host cameras, microphones and authenticators.
 // UNTESTED: with `--webauthn=false` and without the simulator, no WebAuthn handler is installed, so requests fail rather than reaching host authenticators.
 // Recheck with a plain bundle when changing the authenticator wiring or the WebAuthn switch.
-fn remote_devices(args: &Args) -> anyhow::Result<RemoteDevices> {
+fn remote_devices(args: &Args, engine: &native::Engine) -> anyhow::Result<RemoteDevices> {
+    if !engine.uses_cef_runtime() {
+        return Ok(RemoteDevices {
+            #[cfg(feature = "device-simulator")]
+            _simulator: None,
+            _authenticator: None,
+            media: RemoteMedia::disabled(),
+            webauthn: WebAuthnInput::disabled(),
+        });
+    }
     const REQUIRED: &str = "browser startup requires the remote-device CEF runtime";
     let media = RemoteMedia::load().context(REQUIRED)?;
     let mut authenticator = RemoteAuthenticator::load().context(REQUIRED)?;
@@ -1033,7 +1054,7 @@ fn remote_devices(args: &Args) -> anyhow::Result<RemoteDevices> {
     Ok(RemoteDevices {
         #[cfg(feature = "device-simulator")]
         _simulator: simulator,
-        _authenticator: authenticator,
+        _authenticator: Some(authenticator),
         media,
         webauthn,
     })
@@ -2155,9 +2176,7 @@ fn run_browser(
                         continue;
                     }
                     TabStep::ReloadBypassingCache { id } => {
-                        if let Some(browser) = engine.browser(id) {
-                            browser.reload_ignore_cache();
-                        }
+                        engine.reload_ignore_cache(id);
                         continue;
                     }
                     TabStep::ExitFullscreen { id } => {
@@ -2711,9 +2730,7 @@ fn open_blank_tab(model: &mut Model, engine: &mut native::Engine, input: &mut in
     let id = model.active_id();
     if id != before {
         model.await_address();
-        if let Some(host) = engine.browser(id).and_then(|browser| browser.host()) {
-            host.set_focus(0);
-        }
+        engine.set_focus(id, false);
     }
     Ok(())
 }
@@ -3128,35 +3145,23 @@ fn perform(
             }
             if !native::allowed_url(&url) {
                 model.set_error(tab, Some("only HTTP, HTTPS, and about:blank URLs are supported"))?;
-            } else if let Some(browser) = engine.browser(tab) {
+            } else {
                 model.set_error(tab, None)?;
-                if let Some(frame) = browser.main_frame() {
-                    frame.load_url(Some(&url.as_str().into()));
-                }
-                if let Some(host) = browser.host() {
-                    host.set_focus(1);
-                }
+                engine.load_url(tab, &url);
+                engine.set_focus(tab, true);
             }
         }
         Action::Back { id } => {
-            if let Some(browser) = engine.browser(id) {
-                browser.go_back();
-            }
+            engine.go_back(id);
         }
         Action::Forward { id } => {
-            if let Some(browser) = engine.browser(id) {
-                browser.go_forward();
-            }
+            engine.go_forward(id);
         }
         Action::Reload { id } => {
-            if let Some(browser) = engine.browser(id) {
-                browser.reload();
-            }
+            engine.reload(id);
         }
         Action::Stop { id } => {
-            if let Some(browser) = engine.browser(id) {
-                browser.stop_load();
-            }
+            engine.stop_load(id);
         }
         Action::Print { id } => {
             let title = tab_title(model, id);

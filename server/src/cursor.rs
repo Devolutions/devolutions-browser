@@ -5,11 +5,14 @@
 
 use anyhow::Context as _;
 use bytes::Bytes;
+#[cfg(feature = "chromium")]
 use cef::{CursorInfo, CursorType};
 
 use crate::lottie::Animation;
 
+#[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
 const MAX_CUSTOM_INPUT_DIMENSION: u32 = 512;
+#[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
 const MAX_RDP_POINTER_DIMENSION: u32 = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -167,6 +170,7 @@ const BUSY_FRAMES: usize = 12;
 pub const BUSY_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 
 impl CursorShape {
+    #[cfg(feature = "chromium")]
     pub fn from_cef(kind: CursorType, custom: Option<&CursorInfo>) -> Self {
         if kind == CursorType::POINTER {
             return Self::Default;
@@ -268,6 +272,7 @@ impl CursorShape {
         Self::Default
     }
 
+    #[cfg(feature = "chromium")]
     fn from_cef_custom(info: &CursorInfo) -> Option<Self> {
         let width = u32::try_from(info.size.width).ok()?;
         let height = u32::try_from(info.size.height).ok()?;
@@ -288,6 +293,40 @@ impl CursorShape {
         Self::from_top_down_bgra(width, height, info.hotspot.x, info.hotspot.y, pixels)
     }
 
+    #[cfg(feature = "sanderling")]
+    pub fn from_servo(cursor: sanderling::embed::servo::Cursor) -> Self {
+        use sanderling::embed::servo::Cursor;
+        match cursor {
+            Cursor::Default => Self::Default,
+            Cursor::None => Self::Hidden,
+            Cursor::Pointer => Self::Named(NamedCursor::Hand),
+            Cursor::Text => Self::Named(NamedCursor::IBeam),
+            Cursor::VerticalText => Self::Named(NamedCursor::VerticalText),
+            Cursor::Crosshair => Self::Named(NamedCursor::Crosshair),
+            Cursor::Cell => Self::Named(NamedCursor::Cell),
+            Cursor::Help => Self::Named(NamedCursor::Help),
+            Cursor::ContextMenu => Self::Named(NamedCursor::ContextMenu),
+            Cursor::Alias => Self::Named(NamedCursor::Alias),
+            Cursor::Copy => Self::Named(NamedCursor::Copy),
+            Cursor::NoDrop | Cursor::NotAllowed => Self::Named(NamedCursor::NoDrop),
+            Cursor::Wait | Cursor::Progress => Self::Named(NamedCursor::Busy),
+            Cursor::ZoomIn => Self::Named(NamedCursor::ZoomIn),
+            Cursor::ZoomOut => Self::Named(NamedCursor::ZoomOut),
+            Cursor::Grab => Self::Named(NamedCursor::Grab),
+            Cursor::Grabbing => Self::Named(NamedCursor::Grabbing),
+            Cursor::EResize | Cursor::WResize | Cursor::EwResize | Cursor::ColResize => {
+                Self::Named(NamedCursor::ResizeEw)
+            }
+            Cursor::NResize | Cursor::SResize | Cursor::NsResize | Cursor::RowResize => {
+                Self::Named(NamedCursor::ResizeNs)
+            }
+            Cursor::NeResize | Cursor::SwResize | Cursor::NeswResize => Self::Named(NamedCursor::ResizeNesw),
+            Cursor::NwResize | Cursor::SeResize | Cursor::NwseResize => Self::Named(NamedCursor::ResizeNwse),
+            Cursor::Move | Cursor::AllScroll => Self::Named(NamedCursor::Move),
+        }
+    }
+
+    #[cfg_attr(not(any(feature = "chromium", test)), expect(dead_code, reason = "used by Chromium custom cursor bitmaps"))]
     pub fn from_top_down_bgra(width: u32, height: u32, hot_x: i32, hot_y: i32, bgra: &[u8]) -> Option<Self> {
         if width == 0 || height == 0 || MAX_CUSTOM_INPUT_DIMENSION < width || MAX_CUSTOM_INPUT_DIMENSION < height {
             return None;
@@ -297,7 +336,7 @@ impl CursorShape {
         if bgra.len() != in_w.checked_mul(in_h)?.checked_mul(4)? {
             return None;
         }
-        if bgra.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        if bgra.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
             return Some(Self::Hidden);
         }
 
@@ -421,6 +460,7 @@ mod tests {
     }
 
     // oracle: mutant mapping distinct standard CEF cursor kinds to identical pointer updates.
+    #[cfg(feature = "chromium")]
     #[test]
     fn standard_cef_cursor_types_map_to_distinct_rdp_shapes() {
         let pointer = CursorShape::from_cef(CursorType::POINTER, None);
@@ -445,11 +485,8 @@ mod tests {
             panic!("expected a bitmap cursor, got {shape:?}");
         };
         let rows: Vec<&[u8]> = bottom_up_bgra.chunks_exact(usize::from(*width) * 4).rev().collect();
-        let top_down = rows
-            .concat()
-            .chunks_exact(4)
-            .map(|p| [p[0], p[1], p[2], p[3]])
-            .collect();
+        let flat = rows.concat();
+        let top_down = flat.as_chunks::<4>().0.to_vec();
         (*width, *height, *hot_x, *hot_y, top_down)
     }
 

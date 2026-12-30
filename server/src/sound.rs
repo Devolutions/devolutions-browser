@@ -467,8 +467,10 @@ mod tests {
         assert!(is_current());
         assert_eq!(ts, 250);
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| i16::from_le_bytes(chunk))
             .collect();
         assert_eq!(samples, [i16::MAX, -i16::MAX, 0, 0]);
 
@@ -484,8 +486,10 @@ mod tests {
             panic!("expected mixed RDPSND wave event");
         };
         let mixed: Vec<i16> = mixed_bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| i16::from_le_bytes(chunk))
             .collect();
         assert_eq!(mixed[0], i16::MAX, "positive sum should clamp to +1.0");
         assert_eq!(mixed[2], -i16::MAX, "negative sum should clamp to -1.0");
@@ -507,8 +511,10 @@ mod tests {
         let format = pcm_output_format(1, 44_100);
         let bytes = encode_planar_f32_to_pcm16(&[&ramp], ramp.len(), &format);
         let samples: Vec<i16> = bytes
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| i16::from_le_bytes(chunk))
             .collect();
         assert_eq!(samples.len(), 441);
         assert_eq!(samples[0], 0);

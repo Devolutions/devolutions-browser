@@ -7,7 +7,7 @@
 //!
 //! [MS-RDPEPC]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpepc/
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub mod runtime;
 
 /// A printer the client redirects.

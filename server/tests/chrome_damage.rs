@@ -44,7 +44,13 @@ fn compose(model: &mut Model, frame: &mut Vec<u8>) -> Vec<Rect> {
         "incremental composition diverged from a full composition"
     );
     if before.len() == frame.len() {
-        for (index, (old, new)) in before.chunks_exact(4).zip(frame.chunks_exact(4)).enumerate() {
+        for (index, (old, new)) in before
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(frame.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
             if old != new {
                 let (x, y) = ((index as u32) % WIDTH, (index as u32) / WIDTH);
                 assert!(
@@ -60,7 +66,13 @@ fn compose(model: &mut Model, frame: &mut Vec<u8>) -> Vec<Rect> {
 /// The bounds of the pixels that differ between two frames of the same size.
 fn changed_bounds(before: &[u8], after: &[u8]) -> Option<Rect> {
     let mut bounds: Option<Rect> = None;
-    for (index, (old, new)) in before.chunks_exact(4).zip(after.chunks_exact(4)).enumerate() {
+    for (index, (old, new)) in before
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
+        .enumerate()
+    {
         if old != new {
             let pixel = Rect::new((index as u32) % WIDTH, (index as u32) / WIDTH, 1, 1);
             bounds = Some(bounds.map_or(pixel, |bounds| bounds.union(&pixel)));

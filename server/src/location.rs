@@ -99,7 +99,11 @@ impl LocationHandler for Handler {
     }
 }
 
-pub(crate) fn timezone_id_from_rdp(timezone: &TimezoneInfo) -> Option<String> {
+#[cfg(any(feature = "chromium", test))]
+mod tz {
+    use ironrdp_pdu::rdp::client_info::TimezoneInfo;
+
+    pub(crate) fn timezone_id_from_rdp(timezone: &TimezoneInfo) -> Option<String> {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
@@ -535,6 +539,12 @@ fn windows_timezone_spec(name: &str) -> Option<WindowsTzSpec> {
         _ => None,
     }
 }
+}
+
+#[cfg(any(feature = "chromium", test))]
+pub(crate) use tz::timezone_id_from_rdp;
+#[cfg(test)]
+use tz::timezone_id_from_rdp_at;
 
 pub(crate) fn base_zoom_for_scale(desktop_scale_factor: Option<u32>) -> f64 {
     let Some(scale) = desktop_scale_factor.filter(|&s| (100..=500).contains(&s)) else {

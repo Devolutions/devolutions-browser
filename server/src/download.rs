@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-#[cfg(feature = "runtime")]
+#[cfg(feature = "runtime-core")]
 pub mod runtime;
 
 /// How far a download got.
