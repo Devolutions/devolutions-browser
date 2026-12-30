@@ -140,7 +140,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -338,7 +337,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "wl-clipboard-rs",
  "x11rb",
 ]
@@ -941,12 +940,12 @@ dependencies = [
 [[package]]
 name = "browser-identity"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 
 [[package]]
 name = "browser-ipfs"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "cid",
  "libp2p",
@@ -2018,7 +2017,7 @@ dependencies = [
 [[package]]
 name = "css"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 
 [[package]]
 name = "cssparser"
@@ -2041,7 +2040,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2213,7 +2212,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2401,7 +2400,7 @@ dependencies = [
 [[package]]
 name = "dom"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "css",
  "indexmap 2.14.2",
@@ -2634,7 +2633,7 @@ dependencies = [
 [[package]]
 name = "engine"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "brotli 8.0.4",
  "css",
@@ -3875,7 +3874,7 @@ dependencies = [
 [[package]]
 name = "html"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "dom",
  "encoding_rs",
@@ -5774,7 +5773,7 @@ dependencies = [
 [[package]]
 name = "js"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "aes 0.9.4",
  "browser-identity",
@@ -6061,7 +6060,7 @@ dependencies = [
 [[package]]
 name = "layout"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "dom",
  "icu_properties",
@@ -7055,7 +7054,7 @@ dependencies = [
 [[package]]
 name = "net"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "base64 0.23.1",
  "browser-identity",
@@ -7362,7 +7361,7 @@ dependencies = [
  "proc-macro-crate",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -7975,7 +7974,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54a351c59c9045dfd196da7bc84279dbe6d891c2fc0bb19b988de169dd60f1c9"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -8252,7 +8251,7 @@ dependencies = [
 [[package]]
 name = "paint"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 
 [[package]]
 name = "paragc"
@@ -9047,7 +9046,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9640,7 +9639,7 @@ name = "regress"
 version = "0.12.0"
 source = "git+https://github.com/mamoreau-devolutions/sanderling?branch=feat%2Fembed-rdp-backend#3b009d595381cf12e483f5b6f86dde9a7a41f9fb"
 dependencies = [
- "hashbrown 0.17.1",
+ "hashbrown 0.16.1",
  "memchr",
 ]
 
@@ -9958,7 +9957,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12682,7 +12681,7 @@ dependencies = [
 [[package]]
 name = "style"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "css",
  "dom",
@@ -13218,7 +13217,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -14089,7 +14088,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 [[package]]
 name = "ureq"
 version = "2.12.1"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -15427,7 +15426,7 @@ dependencies = [
 [[package]]
 name = "wurl"
 version = "0.1.9"
-source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#0b185cce31ab59f2536d580989658556405312df"
+source = "git+https://github.com/mamoreau-devolutions/browser?branch=feat%2Fembed-rdp-backend#fccac67cb8535c6db8d9b157a3c177436fb83bb7"
 
 [[package]]
 name = "wyz"

@@ -233,13 +233,8 @@ struct Args {
     #[cfg(feature = "device-simulator")]
     #[arg(long, env = "IRONRDP_BROWSER_SIMULATE_DEVICES", value_parser = BoolishValueParser::new())]
     simulate_devices: bool,
-    /// Browser engine backend (`chromium`, `sanderling`, or `untitled`) when multiple backends are compiled in.
-    #[cfg(any(
-        all(feature = "chromium", feature = "sanderling"),
-        all(feature = "chromium", feature = "untitled"),
-        all(feature = "sanderling", feature = "untitled"),
-    ))]
-    #[arg(long, env = "IRONRDP_BROWSER_ENGINE", value_enum)]
+    /// Browser engine backend (`chromium`, `sanderling`, or `untitled`).
+    #[arg(long = "engine", env = "IRONRDP_BROWSER_ENGINE", value_enum)]
     _engine: Option<CliEngine>,
     /// Prevent Chromium from auto-de-elevating on Windows when started from an elevated process.
     #[cfg(windows)]
@@ -247,11 +242,6 @@ struct Args {
     _do_not_de_elevate: bool,
 }
 
-#[cfg(any(
-    all(feature = "chromium", feature = "sanderling"),
-    all(feature = "chromium", feature = "untitled"),
-    all(feature = "sanderling", feature = "untitled"),
-))]
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CliEngine {
     #[cfg(feature = "chromium")]
@@ -1032,6 +1022,22 @@ struct RemoteDevices {
 // Recheck with a plain bundle when changing the authenticator wiring or the WebAuthn switch.
 fn remote_devices(args: &Args, engine: &native::Engine) -> anyhow::Result<RemoteDevices> {
     if !engine.uses_cef_runtime() {
+        if engine.uses_in_process_remote_devices() {
+            let media = RemoteMedia::in_process();
+            let mut authenticator = RemoteAuthenticator::in_process();
+            let webauthn = if args.webauthn {
+                WebAuthnInput::install(&mut authenticator)?
+            } else {
+                WebAuthnInput::disabled()
+            };
+            return Ok(RemoteDevices {
+                #[cfg(feature = "device-simulator")]
+                _simulator: None,
+                _authenticator: Some(authenticator),
+                media,
+                webauthn,
+            });
+        }
         return Ok(RemoteDevices {
             #[cfg(feature = "device-simulator")]
             _simulator: None,

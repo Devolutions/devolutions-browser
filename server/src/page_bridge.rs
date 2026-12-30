@@ -54,6 +54,7 @@ pub(crate) enum BridgeEvent {
 }
 
 /// Main-world document-init script (Web Notifications + Media Session only).
+#[allow(dead_code)]
 pub(crate) fn build_main_bridge_script() -> &'static str {
     r#"(function(){
 if(window.__nowBrowserMainInstalled)return;

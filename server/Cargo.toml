@@ -32,7 +32,7 @@ chromium = ["runtime-core", "dep:cef"]
 # Sanderling (pure-Rust Servo) browser engine backend.
 sanderling = ["runtime-core", "dep:sanderling"]
 # Untitled Browser (pure-Rust engine + Lumen JS) browser engine backend.
-untitled = ["runtime-core", "dep:untitled-engine"]
+untitled = ["runtime-core", "dep:untitled-engine", "dep:sha2"]
 # Backwards-compatible alias selecting the Chromium (CEF) backend.
 runtime = ["chromium"]
 bundle = ["chromium", "cef/build-util"]

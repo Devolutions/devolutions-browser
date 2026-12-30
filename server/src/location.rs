@@ -99,7 +99,7 @@ impl LocationHandler for Handler {
     }
 }
 
-#[cfg(any(feature = "chromium", test))]
+#[cfg(any(feature = "chromium", feature = "untitled", test))]
 mod tz {
     use ironrdp_pdu::rdp::client_info::TimezoneInfo;
 
@@ -541,7 +541,7 @@ fn windows_timezone_spec(name: &str) -> Option<WindowsTzSpec> {
 }
 }
 
-#[cfg(any(feature = "chromium", test))]
+#[cfg(any(feature = "chromium", feature = "untitled", test))]
 pub(crate) use tz::timezone_id_from_rdp;
 #[cfg(test)]
 use tz::timezone_id_from_rdp_at;

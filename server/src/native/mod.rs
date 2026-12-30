@@ -13,6 +13,8 @@ pub(crate) mod chromium;
 pub(crate) mod sanderling;
 #[cfg(feature = "untitled")]
 pub(crate) mod untitled;
+#[cfg(feature = "untitled")]
+mod untitled_webauthn;
 
 #[cfg(not(any(feature = "chromium", feature = "sanderling", feature = "untitled")))]
 compile_error!("Enable at least one browser engine feature (`chromium` / `runtime`, `sanderling`, or `untitled`).");
@@ -743,6 +745,15 @@ impl Engine {
     /// Whether this engine runs on the patched CEF runtime (`libcef`).
     pub fn uses_cef_runtime(&self) -> bool {
         dispatch!(self, uses_cef_runtime())
+    }
+    /// Whether this engine uses the pure-Rust in-process remote device bridge for MS-RDPECAM, MS-RDPEAI, and MS-RDPEWA.
+    pub fn uses_in_process_remote_devices(&self) -> bool {
+        match self {
+            #[cfg(feature = "untitled")]
+            Self::Untitled(_) => true,
+            #[cfg(any(feature = "chromium", feature = "sanderling"))]
+            _ => false,
+        }
     }
     /// Returns the engine's process-private in-memory clipboard, if it provides one directly instead of via `libcef`.
     pub fn in_memory_clipboard(&self) -> Option<crate::private_clipboard::InMemoryClipboard> {

@@ -4,7 +4,10 @@
 //! microphones or authenticators: without client input, the camera has no frames,
 //! the microphone is silent, and Web Authentication requests fail.
 
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_float, c_int, c_void};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use crate::patched_runtime::Library;
@@ -113,6 +116,7 @@ pub struct RemoteMedia {
 
 impl RemoteMedia {
     /// Returns a no-op [`RemoteMedia`] handle for backends that do not load `libcef` (such as Sanderling).
+    #[allow(dead_code)]
     pub fn disabled() -> Self {
         unsafe extern "C" fn no_format(_: *mut c_int, _: *mut c_int, _: *mut c_float) -> c_int {
             0
@@ -133,6 +137,19 @@ impl RemoteMedia {
             microphone_active: no_mic,
             push_audio: no_audio,
             reset_audio: no_reset,
+        }
+    }
+
+    /// Returns a pure-Rust in-process [`RemoteMedia`] handle backed by shared process state so
+    /// non-CEF engines (such as Untitled Browser) can drive MS-RDPECAM and MS-RDPEAI directly.
+    #[allow(dead_code)]
+    pub fn in_process() -> Self {
+        Self {
+            get_format: in_process_get_format,
+            push_frame: in_process_push_frame,
+            microphone_active: in_process_mic_active,
+            push_audio: in_process_push_audio,
+            reset_audio: in_process_reset_audio,
         }
     }
 
@@ -397,6 +414,23 @@ pub struct RemoteAuthenticator {
 }
 
 impl RemoteAuthenticator {
+    /// Returns a pure-Rust in-process [`RemoteAuthenticator`] backed by shared process state so
+    /// non-CEF engines (such as Untitled Browser) can drive MS-RDPEWA ceremonies directly.
+    #[allow(dead_code)]
+    pub fn in_process() -> Self {
+        Self {
+            set_handler: in_process_auth_set_handler,
+            set_autofill: None,
+            responder: AuthenticatorResponder {
+                respond: in_process_auth_respond,
+                set_platform: in_process_auth_set_platform,
+                autofill: None,
+            },
+            handler: None,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+
     pub fn load() -> anyhow::Result<Self> {
         let library = Library::open()?;
         // SAFETY: Each name is resolved to the signature the patched runtime declares for it.
@@ -590,6 +624,255 @@ unsafe extern "C" fn on_passkey_offer(
 
 #[cfg(test)]
 unsafe extern "C" fn no_op_reset_audio() {}
+
+// =================================================================================================
+// Pure-Rust in-process remote device bridge (MS-RDPECAM, MS-RDPEAI, MS-RDPEWA) for non-CEF engines.
+// =================================================================================================
+
+#[derive(Default)]
+struct InProcessMediaState {
+    camera_streams: u32,
+    mic_streams: u32,
+    last_frame: Option<(i32, u32, u32, Vec<u8>)>,
+    mic_samples: VecDeque<i16>,
+}
+
+fn in_process_media_state() -> &'static Mutex<InProcessMediaState> {
+    static STATE: OnceLock<Mutex<InProcessMediaState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(InProcessMediaState::default()))
+}
+
+/// Increments the active in-process remote camera stream count so `CameraInput` opens MS-RDPECAM.
+#[allow(dead_code)]
+pub fn in_process_acquire_camera() {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.camera_streams = state.camera_streams.saturating_add(1);
+}
+
+/// Decrements the active in-process remote camera stream count.
+#[allow(dead_code)]
+pub fn in_process_release_camera() {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.camera_streams = state.camera_streams.saturating_sub(1);
+    if state.camera_streams == 0 {
+        state.last_frame = None;
+    }
+}
+
+/// Increments the active in-process remote microphone stream count so `AudioInput` opens MS-RDPEAI.
+#[allow(dead_code)]
+pub fn in_process_acquire_microphone() {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.mic_streams = state.mic_streams.saturating_add(1);
+}
+
+/// Decrements the active in-process remote microphone stream count.
+#[allow(dead_code)]
+pub fn in_process_release_microphone() {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.mic_streams = state.mic_streams.saturating_sub(1);
+    if state.mic_streams == 0 {
+        state.mic_samples.clear();
+    }
+}
+
+unsafe extern "C" fn in_process_get_format(width: *mut c_int, height: *mut c_int, frame_rate: *mut c_float) -> c_int {
+    let active = in_process_media_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .camera_streams
+        > 0;
+    if !active {
+        return 0;
+    }
+    // SAFETY: Caller passes writable pointers from `RemoteMedia::camera_format`.
+    unsafe {
+        *width = 640;
+        *height = 480;
+        *frame_rate = 30.0;
+    }
+    1
+}
+
+unsafe extern "C" fn in_process_push_frame(
+    format: c_int,
+    width: c_int,
+    height: c_int,
+    data: *const u8,
+    len: usize,
+    _timestamp: i64,
+) -> c_int {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.camera_streams == 0 {
+        return 1;
+    }
+    if data.is_null() || width <= 0 || height <= 0 {
+        return INVALID;
+    }
+    // SAFETY: Caller guarantees `data` is readable for `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    state.last_frame = Some((format, width as u32, height as u32, bytes));
+    0
+}
+
+unsafe extern "C" fn in_process_mic_active() -> c_int {
+    let streams = in_process_media_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mic_streams;
+    c_int::try_from(streams).unwrap_or(c_int::MAX)
+}
+
+unsafe extern "C" fn in_process_push_audio(
+    samples: *const i16,
+    frames: usize,
+    channels: c_int,
+    _sample_rate: c_int,
+) -> c_int {
+    if samples.is_null() || channels <= 0 {
+        return INVALID;
+    }
+    let count = frames.saturating_mul(channels as usize);
+    // SAFETY: Caller passes `frames * channels` valid `i16` samples.
+    let slice = unsafe { std::slice::from_raw_parts(samples, count) };
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    const MAX_BUFFERED_SAMPLES: usize = 48_000 * 2;
+    for &sample in slice {
+        if state.mic_samples.len() >= MAX_BUFFERED_SAMPLES {
+            state.mic_samples.pop_front();
+        }
+        state.mic_samples.push_back(sample);
+    }
+    0
+}
+
+unsafe extern "C" fn in_process_reset_audio() {
+    let mut state = in_process_media_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.mic_samples.clear();
+}
+
+struct InProcessAuthHandler {
+    on_request: RequestFn,
+    on_cancel: CancelFn,
+    context: usize,
+}
+
+#[derive(Default)]
+struct InProcessAuthState {
+    handler: Option<InProcessAuthHandler>,
+    pending: HashMap<u64, mpsc::Sender<Vec<u8>>>,
+}
+
+fn in_process_auth_state() -> &'static Mutex<InProcessAuthState> {
+    static STATE: OnceLock<Mutex<InProcessAuthState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(InProcessAuthState::default()))
+}
+
+static IN_PROCESS_PLATFORM_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static NEXT_IN_PROCESS_AUTH_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Whether the remote RDP client reported a user-verifying platform authenticator over MS-RDPEWA.
+#[allow(dead_code)]
+pub fn in_process_platform_available() -> bool {
+    IN_PROCESS_PLATFORM_AVAILABLE.load(Ordering::Acquire)
+}
+
+/// Dispatches an in-process WebAuthn ceremony to the installed [`RemoteAuthenticator`] handler
+/// (`WebAuthnInput` -> MS-RDPEWA) and waits for its CTAP2 response (or timeout/cancellation).
+#[allow(dead_code)]
+pub fn in_process_webauthn_ceremony(request: AuthenticatorRequest) -> anyhow::Result<Vec<u8>> {
+    let id = NEXT_IN_PROCESS_AUTH_ID.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = mpsc::channel();
+    let (on_request, on_cancel, context) = {
+        let mut state = in_process_auth_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref h) = state.handler else {
+            anyhow::bail!("remote WebAuthn handler is not installed");
+        };
+        let callbacks = (h.on_request, h.on_cancel, h.context);
+        state.pending.insert(id, tx);
+        callbacks
+    };
+    let rp_id = CString::new(request.rp_id.replace('\0', "")).unwrap_or_default();
+    let origin = CString::new(request.origin.replace('\0', "")).unwrap_or_default();
+    let raw = RawAuthenticatorRequest {
+        rp_id: rp_id.as_ptr(),
+        origin: origin.as_ptr(),
+        client_data_json: request.client_data_json.as_ptr(),
+        client_data_json_size: request.client_data_json.len(),
+        ctap_request: request.ctap_request.as_ptr(),
+        ctap_request_size: request.ctap_request.len(),
+        timeout_ms: request.timeout_ms,
+        attachment: request.attachment,
+        user_verification: request.user_verification,
+        attestation: request.attestation,
+        require_resident_key: c_int::from(request.require_resident_key),
+        prefer_resident_key: c_int::from(request.prefer_resident_key),
+    };
+    // SAFETY: `context` is valid while `handler` is installed (and `WebAuthnInput` handles thread-safe locking).
+    unsafe { (on_request)(context as *mut c_void, id, &raw) };
+    let timeout = Duration::from_millis(u64::from(request.timeout_ms.clamp(5_000, 120_000)));
+    match rx.recv_timeout(timeout) {
+        Ok(bytes) if !bytes.is_empty() => Ok(bytes),
+        Ok(_) => anyhow::bail!("remote authenticator rejected or cancelled the ceremony"),
+        Err(_) => {
+            {
+                let mut state = in_process_auth_state().lock().unwrap_or_else(|e| e.into_inner());
+                state.pending.remove(&id);
+            }
+            // SAFETY: Matches `on_request` registration above.
+            unsafe { (on_cancel)(context as *mut c_void, id) };
+            anyhow::bail!("remote WebAuthn ceremony timed out")
+        }
+    }
+}
+
+unsafe extern "C" fn in_process_auth_set_handler(
+    on_request: Option<RequestFn>,
+    on_cancel: Option<CancelFn>,
+    context: *mut c_void,
+) -> c_int {
+    let mut state = in_process_auth_state().lock().unwrap_or_else(|e| e.into_inner());
+    match (on_request, on_cancel) {
+        (Some(req), Some(cancel)) => {
+            state.handler = Some(InProcessAuthHandler {
+                on_request: req,
+                on_cancel: cancel,
+                context: context as usize,
+            });
+        }
+        _ => {
+            state.handler = None;
+            let pending = std::mem::take(&mut state.pending);
+            for (_, tx) in pending {
+                let _ = tx.send(Vec::new());
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn in_process_auth_respond(id: u64, response: *const u8, len: usize) -> c_int {
+    let tx = {
+        let mut state = in_process_auth_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.pending.remove(&id)
+    };
+    let Some(tx) = tx else {
+        return UNKNOWN;
+    };
+    let bytes = if response.is_null() || len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: Caller passes `len` readable bytes.
+        unsafe { std::slice::from_raw_parts(response, len) }.to_vec()
+    };
+    let _ = tx.send(bytes);
+    0
+}
+
+unsafe extern "C" fn in_process_auth_set_platform(available: c_int) -> c_int {
+    IN_PROCESS_PLATFORM_AVAILABLE.store(available != 0, Ordering::Release);
+    0
+}
 
 #[cfg(test)]
 impl RemoteMedia {
