@@ -765,6 +765,9 @@ impl Processor {
                     transfer = ?reply.transfer_caps(),
                     handoff = ?reply.handoff_caps(),
                     env = ?reply.env_caps(),
+                    notifications = ?reply.notification_caps(),
+                    media = ?reply.media_caps(),
+                    cred = ?reply.cred_caps(),
                     max_message_size = reply.max_message_size,
                     "Browser channel negotiated"
                 );

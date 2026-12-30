@@ -41,11 +41,12 @@ pub(crate) enum PickerAction {
         paths: Option<Vec<PathBuf>>,
         closes: Vec<NowBrowserTransferCloseMsg>,
     },
-    /// A `FILE_SAVE` picker finished: CEF should write to `staged_path`, which will be written and committed to
-    /// `stream_id` over `NOW_BROWSER_TRANSFER_WRITE_REQ_MSG` + `COMMIT_REQ_MSG`.
+    /// A `FILE_SAVE` picker finished: CEF should write to `staged_path` inside `root_dir` (owned by
+    /// `DvcWriteTransferManager`), which will be written and committed to `stream_id`.
     SaveTarget {
         cef_id: u64,
         stream_id: u32,
+        root_dir: PathBuf,
         staged_path: PathBuf,
         name: String,
     },
@@ -308,10 +309,12 @@ impl DvcPickerManager {
                 });
             }
             let staged_path = root_dir.join(upload::staging_name(&entry.name));
-            self.retain_dir(root_dir);
+            // Hand ownership of `root_dir` directly to `DvcWriteTransferManager` so later Open File pickers cannot
+            // evict it from `self.retained_dirs` while it is still being watched for File System Access writes.
             return Some(PickerAction::SaveTarget {
                 cef_id: active.cef_id,
                 stream_id: entry.stream_id,
+                root_dir,
                 staged_path,
                 name: entry.name,
             });

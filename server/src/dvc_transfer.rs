@@ -19,11 +19,13 @@ use now_browser_pdu::{
     NowBrowserTransferWriteReqMsg, NowBrowserTransferWriteRspMsg,
 };
 
-use crate::download::{Budget, Limits, Listed, Progress, safe_name};
+use crate::download::{Budget, Limits, Listed, Progress, pdf_file_name, safe_name};
 use crate::save::SETTLE;
 
 /// Maximum number of page save targets watched concurrently.
 const MAX_WATCHED_SAVES: usize = 16;
+/// First download identifier for DVC-pushed printed PDFs (above CEF's download IDs).
+const FIRST_DVC_PRINT_ID: u32 = 0x8000_0000;
 
 fn file_version(path: &Path) -> Option<(u64, SystemTime)> {
     let meta = fs::metadata(path).ok()?;
@@ -50,10 +52,22 @@ enum WritePhase {
 
 struct WatchedSave {
     stream_id: u32,
+    owned_root_dir: Option<PathBuf>,
     staged_path: PathBuf,
     name: String,
     one_shot: bool,
     phase: WritePhase,
+}
+
+impl Drop for WatchedSave {
+    fn drop(&mut self) {
+        if let WritePhase::Writing { copy_path, .. } | WritePhase::Committing { copy_path, .. } = &self.phase {
+            let _ = fs::remove_file(copy_path);
+        }
+        if let Some(dir) = &self.owned_root_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 /// Streams staged save targets (`FILE_SAVE`) to client-owned writable Transfer streams using positioned
@@ -73,9 +87,15 @@ impl DvcWriteTransferManager {
         self.next_req_id
     }
 
-    /// Watches `staged_path` for page saves (which may be written repeatedly by the File System Access API) and
-    /// streams each settled version to `stream_id`.
-    pub(crate) fn watch_page_save(&mut self, stream_id: u32, staged_path: PathBuf, name: String) -> Vec<NowBrowserMessage> {
+    /// Watches `staged_path` (owning `root_dir` until the save stream closes) for page saves and streams each settled
+    /// version to `stream_id`.
+    pub(crate) fn watch_page_save(
+        &mut self,
+        stream_id: u32,
+        root_dir: PathBuf,
+        staged_path: PathBuf,
+        name: String,
+    ) -> Vec<NowBrowserMessage> {
         let mut out = Vec::new();
         while self.saves.len() >= MAX_WATCHED_SAVES {
             if let Some(idx) = self
@@ -94,6 +114,7 @@ impl DvcWriteTransferManager {
         }
         self.saves.push(WatchedSave {
             stream_id,
+            owned_root_dir: Some(root_dir),
             staged_path,
             name,
             one_shot: false,
@@ -111,6 +132,7 @@ impl DvcWriteTransferManager {
     pub(crate) fn start_one_shot(&mut self, stream_id: u32, staged_path: PathBuf, name: String) -> Vec<NowBrowserMessage> {
         self.saves.push(WatchedSave {
             stream_id,
+            owned_root_dir: None,
             staged_path,
             name,
             one_shot: true,
@@ -257,16 +279,13 @@ impl DvcWriteTransferManager {
     /// Handles a client-initiated `NOW_BROWSER_TRANSFER_CLOSE_MSG` for a watched save stream.
     pub(crate) fn on_client_close(&mut self, stream_id: u32) {
         if let Some(idx) = self.saves.iter().position(|s| s.stream_id == stream_id) {
-            let save = self.saves.remove(idx);
-            cleanup_write_phase(save.phase);
+            self.saves.remove(idx);
         }
     }
 
     /// Clears all watched save streams on channel disconnect.
     pub(crate) fn reset(&mut self) {
-        for save in self.saves.drain(..) {
-            cleanup_write_phase(save.phase);
-        }
+        self.saves.clear();
     }
 
     fn send_next_chunk(&mut self, idx: usize) -> Option<NowBrowserMessage> {
@@ -303,7 +322,6 @@ impl DvcWriteTransferManager {
 
     fn abort_index(&mut self, idx: usize) -> Vec<NowBrowserMessage> {
         let save = self.saves.remove(idx);
-        cleanup_write_phase(save.phase);
         vec![NowBrowserMessage::TransferClose(NowBrowserTransferCloseMsg::new(
             save.stream_id,
             false,
@@ -311,24 +329,17 @@ impl DvcWriteTransferManager {
     }
 }
 
-fn cleanup_write_phase(phase: WritePhase) {
-    match phase {
-        WritePhase::Watching { .. } => {}
-        WritePhase::Writing { copy_path, .. } | WritePhase::Committing { copy_path, .. } => {
-            let _ = fs::remove_file(copy_path);
-        }
-    }
-}
-
 struct PushDownloadEntry {
     download_id: u32,
     stream_id: Option<u32>,
+    purpose: NowBrowserTransferPurpose,
     name: String,
     origin: String,
     staged_path: PathBuf,
     received: u64,
     total: Option<u64>,
     cef_complete: bool,
+    awaiting_close: bool,
     paused: bool,
     cancelled: bool,
     pushed_bytes: u64,
@@ -342,9 +353,17 @@ struct PushDownloadState {
     negotiated: bool,
     budget: Budget,
     next_stream_id: u32,
+    next_print_id: u32,
     entries: BTreeMap<u32, PushDownloadEntry>,
     ended: VecDeque<Listed>,
     pending_messages: VecDeque<NowBrowserMessage>,
+}
+
+impl Drop for PushDownloadState {
+    fn drop(&mut self) {
+        self.entries.clear();
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
 /// Manages server-staged downloads pushed directly to the client over `NOW_BROWSER_TRANSFER_PUSH_MSG` +
@@ -362,6 +381,7 @@ impl DvcPushDownloadManager {
             negotiated: false,
             budget: Budget::new(limits)?,
             next_stream_id: 0,
+            next_print_id: FIRST_DVC_PRINT_ID,
             entries: BTreeMap::new(),
             ended: VecDeque::new(),
             pending_messages: VecDeque::new(),
@@ -400,6 +420,29 @@ impl DvcPushDownloadManager {
 
     /// Stages CEF download `download_id` on disk and returns the local staging path for CEF to write into.
     pub(crate) fn begin(&self, download_id: u32, raw_name: &str, origin: &str) -> anyhow::Result<PathBuf> {
+        self.begin_with_purpose(download_id, raw_name, origin, NowBrowserTransferPurpose::DOWNLOAD)
+    }
+
+    /// Stages a printed PDF export on disk and returns `(download_id, staging_path)`.
+    pub(crate) fn begin_print(&self, title: &str) -> anyhow::Result<(u32, PathBuf)> {
+        let download_id = {
+            let mut state = self.0.lock().expect("dvc downloads poisoned");
+            let id = state.next_print_id;
+            state.next_print_id = state.next_print_id.wrapping_add(1).max(FIRST_DVC_PRINT_ID);
+            id
+        };
+        let name = pdf_file_name(title);
+        let path = self.begin_with_purpose(download_id, &name, "", NowBrowserTransferPurpose::PRINT_DOCUMENT)?;
+        Ok((download_id, path))
+    }
+
+    fn begin_with_purpose(
+        &self,
+        download_id: u32,
+        raw_name: &str,
+        origin: &str,
+        purpose: NowBrowserTransferPurpose,
+    ) -> anyhow::Result<PathBuf> {
         let mut state = self.0.lock().expect("dvc downloads poisoned");
         anyhow::ensure!(state.enabled && state.negotiated, "DVC push downloads unavailable");
         let name = safe_name(raw_name).unwrap_or_else(|_| crate::upload::staging_name(raw_name));
@@ -410,12 +453,14 @@ impl DvcPushDownloadManager {
             PushDownloadEntry {
                 download_id,
                 stream_id: None,
+                purpose,
                 name,
                 origin: origin.to_owned(),
                 staged_path: staged_path.clone(),
                 received: 0,
                 total: None,
                 cef_complete: false,
+                awaiting_close: false,
                 paused: false,
                 cancelled: false,
                 pushed_bytes: 0,
@@ -498,11 +543,15 @@ impl DvcPushDownloadManager {
                 entry.stream_id = Some(stream_id);
                 let open = NowBrowserTransferOpenMsg::new(
                     stream_id,
-                    NowBrowserTransferPurpose::DOWNLOAD,
+                    entry.purpose,
                     NowBrowserTransferAccess::PUSH,
                     actual_size,
                     &entry.name,
-                    "",
+                    if entry.purpose == NowBrowserTransferPurpose::PRINT_DOCUMENT {
+                        "application/pdf"
+                    } else {
+                        ""
+                    },
                 );
                 state.pending_messages.push_back(NowBrowserMessage::TransferOpen(open));
             }
@@ -601,7 +650,7 @@ impl DvcPushDownloadManager {
         if let Some(entry) = state.entries.remove(&download_id) {
             state.budget.finish(download_id);
             let _ = fs::remove_file(&entry.staged_path);
-            let progress = if msg.to_result().is_ok() && entry.cef_complete {
+            let progress = if msg.to_result().is_ok() && entry.awaiting_close {
                 Progress::Complete
             } else {
                 Progress::Failed
@@ -614,6 +663,9 @@ impl DvcPushDownloadManager {
                 received: entry.received,
                 total: entry.total,
             });
+            while state.ended.len() > 64 {
+                state.ended.pop_front();
+            }
         }
     }
 
@@ -655,8 +707,11 @@ fn alloc_server_stream_id(next: &mut u32) -> u32 {
 }
 
 fn pump_push_entry(state: &mut PushDownloadState, download_id: u32) {
-    let mut finished = None;
+    let mut failed = false;
     if let Some(entry) = state.entries.get_mut(&download_id) {
+        if entry.awaiting_close {
+            return;
+        }
         let Some(stream_id) = entry.stream_id else {
             return;
         };
@@ -664,11 +719,11 @@ fn pump_push_entry(state: &mut PushDownloadState, download_id: u32) {
             match File::open(&entry.staged_path) {
                 Ok(f) => entry.file = Some(f),
                 Err(_) => {
-                    finished = Some(Progress::Failed);
+                    failed = true;
                 }
             }
         }
-        if finished.is_none() {
+        if !failed {
             let total_size = entry.total.unwrap_or(entry.received);
             while entry.credit > 0 || total_size == 0 {
                 let cap = entry.credit.min(MAX_TRANSFER_CHUNK_SIZE) as usize;
@@ -680,13 +735,13 @@ fn pump_push_entry(state: &mut PushDownloadState, download_id: u32) {
                             Ok(0) => break,
                             Ok(read) => n += read,
                             Err(_) => {
-                                finished = Some(Progress::Failed);
+                                failed = true;
                                 break;
                             }
                         }
                     }
                 }
-                if finished.is_some() {
+                if failed {
                     break;
                 }
                 buf.truncate(n);
@@ -699,21 +754,21 @@ fn pump_push_entry(state: &mut PushDownloadState, download_id: u32) {
                         stream_id, buf, last,
                     )));
                 if last {
-                    finished = Some(Progress::Complete);
+                    // Release file handle and clean staged bytes; stay in `entries` until client sends `TransferClose`
+                    // confirming atomic finalization.
+                    entry.file = None;
+                    let _ = fs::remove_file(&entry.staged_path);
+                    entry.awaiting_close = true;
                     break;
                 }
             }
         }
     }
 
-    if let Some(progress) = finished
-        && let Some(entry) = state.entries.remove(&download_id)
-    {
+    if failed && let Some(entry) = state.entries.remove(&download_id) {
         state.budget.finish(download_id);
         let _ = fs::remove_file(&entry.staged_path);
-        if progress != Progress::Complete
-            && let Some(stream_id) = entry.stream_id
-        {
+        if let Some(stream_id) = entry.stream_id {
             state
                 .pending_messages
                 .push_back(NowBrowserMessage::TransferClose(NowBrowserTransferCloseMsg::from_error(
@@ -725,7 +780,7 @@ fn pump_push_entry(state: &mut PushDownloadState, download_id: u32) {
             id: download_id,
             name: entry.name,
             origin: entry.origin,
-            progress,
+            progress: Progress::Failed,
             received: entry.received,
             total: entry.total,
         });
@@ -808,10 +863,14 @@ mod tests {
         };
         assert_eq!(chunk2.data, b"6789");
         assert!(chunk2.last);
+        assert!(!staged.exists());
+
+        // Remains Running until the client acknowledges finalization with TransferClose.
+        assert_eq!(mgr.listed()[0].progress, Progress::Running);
+        mgr.on_client_close(&NowBrowserTransferCloseMsg::new(open.stream_id, false));
 
         let listed = mgr.listed();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].progress, Progress::Complete);
-        assert!(!staged.exists());
     }
 }

@@ -3225,8 +3225,13 @@ pub fn build(
                                         state.link.transfer_credit(input, credit);
                                     }
                                 }
-                                crate::picker::PushOutcome::Completed { final_path, close } => {
+                                crate::picker::PushOutcome::Completed {
+                                    original_name,
+                                    final_path,
+                                    close,
+                                } => {
                                     tracing::info!(path = %final_path.display(), "Completed DVC pushed download");
+                                    crate::panels::register_downloaded_path(&original_name, final_path);
                                     if let Some(input) = &state.input {
                                         state.link.transfer_close(input, close);
                                     }
@@ -3704,6 +3709,19 @@ pub fn build(
                                 }
                                 return Ok(true);
                             }
+                            if let Some(request_id) = window.cred_save_card.dismiss()? {
+                                if let Some(input) = &state.input {
+                                    state.link.cred_save_rsp(
+                                        input,
+                                        now_browser_pdu::NowBrowserCredSaveRspMsg::new(
+                                            request_id,
+                                            now_browser_pdu::NowBrowserDecision::Dismiss,
+                                            false,
+                                        ),
+                                    );
+                                }
+                                return Ok(true);
+                            }
                             if window.overlays.close_panel()? {
                                 state.sync_new_tab(window)?;
                                 return Ok(true);
@@ -3880,6 +3898,19 @@ pub fn build(
                                 input,
                                 request_id,
                                 now_browser_pdu::NowBrowserDecision::Deny,
+                            );
+                        }
+                        return Ok(true);
+                    }
+                    if let Some(request_id) = window.cred_save_card.dismiss()? {
+                        if let Some(input) = &state.input {
+                            state.link.cred_save_rsp(
+                                input,
+                                now_browser_pdu::NowBrowserCredSaveRspMsg::new(
+                                    request_id,
+                                    now_browser_pdu::NowBrowserDecision::Dismiss,
+                                    false,
+                                ),
                             );
                         }
                         return Ok(true);

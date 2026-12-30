@@ -122,8 +122,13 @@ pub enum Event {
     },
     /// A tab's IME composition / caret bounding rectangle changed in view coordinates.
     CaretRect(i32, now_browser_pdu::NowBrowserRect),
-    /// A JSON event emitted by the tab's injected NOW-BROWSER CDP page bridge (`__nowBrowserBridge`).
-    PageBridge { tab: i32, payload: String },
+    /// A JSON event emitted by the tab's injected NOW-BROWSER CDP page bridge (`__nowBrowserBridge` or isolated
+    /// `__nowBrowserCredBridge`).
+    PageBridge {
+        tab: i32,
+        from_isolated_world: bool,
+        payload: String,
+    },
 }
 
 /// How find in page goes: the matches so far, which one is selected, and where it is in the view.
@@ -1138,7 +1143,7 @@ wrap_download_handler! {
             }
             match self.bridge.downloads.available() {
                 Ok(()) => 1,
-                Err(_) if self.bridge.save_downloads.enabled.get() => 1,
+                Err(_) if self.bridge.dvc_downloads.available() || self.bridge.save_downloads.enabled.get() => 1,
                 Err(error) => {
                     self.bridge.downloads.notice(&error.to_string());
                     self.bridge.emit(Event::Error(self.bridge.tab, error.to_string()));
@@ -1332,6 +1337,17 @@ wrap_pdf_print_callback! {
             self.pdf_printing.set(false);
             self.bridge.browser_downloads.borrow_mut().remove(&self.download_id);
             let received = std::fs::metadata(&self.path).map_or(0, |meta| meta.len());
+            if self.bridge.dvc_downloads.tracks(self.download_id) {
+                let _ = self.bridge.dvc_downloads.on_cef_progress(
+                    self.download_id,
+                    received,
+                    Some(received),
+                    false,
+                    ok != 0,
+                    ok == 0,
+                );
+                return;
+            }
             let cancelled = self.bridge.downloads.should_cancel(self.download_id);
             let complete = !cancelled && ok != 0 && received > 0;
             self.bridge
@@ -1933,7 +1949,9 @@ struct DevToolsMail {
     wanted: BTreeSet<i32>,
     replies: BTreeMap<i32, String>,
     subtargets: VecDeque<SubtargetEvent>,
-    bridge_events: VecDeque<(i32, String)>,
+    bridge_events: VecDeque<(i32, bool, String)>,
+    /// Execution context ID of the isolated `now_browser_cred` world per tab.
+    cred_context_ids: BTreeMap<i32, i32>,
 }
 
 impl DevToolsMail {
@@ -2054,8 +2072,16 @@ wrap_dev_tools_message_observer! {
                 let id = dict.int(Some(&"id".into()));
                 let reply = match dict.dictionary(Some(&"error".into())) {
                     None => CdpReply::Ok,
-                    Some(err) if err.int(Some(&"code".into())) == CDP_SESSION_NOT_FOUND => CdpReply::SessionNotFound,
-                    Some(_) => CdpReply::Rejected,
+                    Some(err) => {
+                        let code = err.int(Some(&"code".into()));
+                        let msg = CefString::from(&err.string(Some(&"message".into()))).to_string();
+                        tracing::debug!(tab = self.tab, id, code, message = %msg, "DevTools command returned error");
+                        if code == CDP_SESSION_NOT_FOUND {
+                            CdpReply::SessionNotFound
+                        } else {
+                            CdpReply::Rejected
+                        }
+                    }
                 };
                 let mut mail = self.mail.borrow_mut();
                 if mail.wanted.remove(&id) {
@@ -2099,14 +2125,41 @@ wrap_dev_tools_message_observer! {
                             .push_back(SubtargetEvent::Detached { tab: self.tab, session_id });
                     }
                 }
+                "Runtime.executionContextCreated" => {
+                    if parent_session_id.is_none()
+                        && let Some(ctx) = params.dictionary(Some(&"context".into()))
+                    {
+                        let name = CefString::from(&ctx.string(Some(&"name".into()))).to_string();
+                        if name == crate::page_bridge::CRED_WORLD_NAME {
+                            let id = ctx.int(Some(&"id".into()));
+                            if id > 0 {
+                                tracing::debug!(tab = self.tab, context_id = id, "Isolated credential world created");
+                                self.mail.borrow_mut().cred_context_ids.insert(self.tab, id);
+                            }
+                        }
+                    }
+                }
+                "Runtime.executionContextsCleared" => {
+                    if parent_session_id.is_none() {
+                        self.mail.borrow_mut().cred_context_ids.remove(&self.tab);
+                    }
+                }
                 "Runtime.bindingCalled" => {
                     let name = CefString::from(&params.string(Some(&"name".into()))).to_string();
-                    if name == crate::page_bridge::BRIDGE_BINDING {
+                    let isolated = if name == crate::page_bridge::CRED_BINDING {
+                        Some(true)
+                    } else if name == crate::page_bridge::BRIDGE_BINDING {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if let Some(from_isolated) = isolated {
+                        tracing::debug!(tab = self.tab, binding = %name, isolated = from_isolated, "Page bridge binding called");
                         let payload = CefString::from(&params.string(Some(&"payload".into()))).to_string();
                         if payload.len() <= 65_536 {
                             let mut mail = self.mail.borrow_mut();
                             if mail.bridge_events.len() < 256 {
-                                mail.bridge_events.push_back((self.tab, payload));
+                                mail.bridge_events.push_back((self.tab, from_isolated, payload));
                             }
                         }
                     }
@@ -2962,11 +3015,23 @@ impl Engine {
         anyhow::ensure!(!entry.closing.get(), "browser tab is closing");
         anyhow::ensure!(!entry.pdf_printing.get(), "a PDF export is already in progress");
         let host = entry.browser.host().context("browser tab has no CEF host")?;
-        let (download_id, path) = match self.downloads.begin_print(title) {
-            Ok(started) => started,
-            Err(error) => {
-                self.downloads.notice(&error.to_string());
-                return Err(error);
+        let (download_id, path) = if self.downloads.available().is_ok() {
+            match self.downloads.begin_print(title) {
+                Ok(started) => started,
+                Err(error) => {
+                    self.downloads.notice(&error.to_string());
+                    return Err(error);
+                }
+            }
+        } else if self.dvc_downloads.available() {
+            self.dvc_downloads.begin_print(title)?
+        } else {
+            match self.downloads.begin_print(title) {
+                Ok(started) => started,
+                Err(error) => {
+                    self.downloads.notice(&error.to_string());
+                    return Err(error);
+                }
             }
         };
         entry.pdf_printing.set(true);
@@ -3172,26 +3237,59 @@ impl Engine {
 
     fn install_page_bridge(&self, tab: i32) {
         let _ = self.send_cdp_command(tab, None, "Runtime.enable", "{}");
-        let binding = serde_json::json!({ "name": crate::page_bridge::BRIDGE_BINDING }).to_string();
-        let _ = self.send_cdp_command(tab, None, "Runtime.addBinding", &binding);
+        let main_binding = serde_json::json!({ "name": crate::page_bridge::BRIDGE_BINDING }).to_string();
+        let _ = self.send_cdp_command(tab, None, "Runtime.addBinding", &main_binding);
+        let cred_binding = serde_json::json!({
+            "name": crate::page_bridge::CRED_BINDING,
+            "executionContextName": crate::page_bridge::CRED_WORLD_NAME,
+        })
+        .to_string();
+        let _ = self.send_cdp_command(tab, None, "Runtime.addBinding", &cred_binding);
         let _ = self.send_cdp_command(tab, None, "Page.enable", "{}");
-        let script = serde_json::json!({ "source": crate::page_bridge::build_bridge_script() }).to_string();
-        if let Err(error) = self.send_cdp_command(tab, None, "Page.addScriptToEvaluateOnNewDocument", &script) {
-            tracing::debug!(tab, %error, "Could not install NOW-BROWSER page bridge script");
+        let main_script = serde_json::json!({ "source": crate::page_bridge::build_main_bridge_script() }).to_string();
+        if let Err(error) = self.send_cdp_command(tab, None, "Page.addScriptToEvaluateOnNewDocument", &main_script) {
+            tracing::debug!(tab, %error, "Could not install NOW-BROWSER main page bridge script");
+        }
+        let cred_script = serde_json::json!({
+            "source": crate::page_bridge::build_isolated_cred_script(),
+            "worldName": crate::page_bridge::CRED_WORLD_NAME,
+        })
+        .to_string();
+        if let Err(error) = self.send_cdp_command(tab, None, "Page.addScriptToEvaluateOnNewDocument", &cred_script) {
+            tracing::debug!(tab, %error, "Could not install NOW-BROWSER isolated credential bridge script");
         }
     }
 
-    /// Evaluates a JavaScript expression in `tab` via CDP `Runtime.evaluate` without logging the expression.
+    /// Evaluates a JavaScript expression in `tab`'s main world via CDP `Runtime.evaluate` without logging it.
     pub fn eval_js(&self, tab: i32, expression: &str) {
+        self.eval_js_inner(tab, expression, None);
+    }
+
+    /// Evaluates a JavaScript expression in `tab`'s isolated credential world (`CRED_WORLD_NAME`) without logging it.
+    pub fn eval_cred_js(&self, tab: i32, expression: &str) {
+        let context_id = self.devtools_mail.borrow().cred_context_ids.get(&tab).copied();
+        if let Some(ctx_id) = context_id {
+            self.eval_js_inner(tab, expression, Some(ctx_id));
+        }
+    }
+
+    fn eval_js_inner(&self, tab: i32, expression: &str, context_id: Option<i32>) {
         let Some(host) = self.tabs.get(&tab).and_then(|entry| entry.browser.host()) else {
             return;
         };
         let id = self.next_devtools_id.get().wrapping_add(1).max(1);
         self.next_devtools_id.set(id);
+        let mut params = serde_json::json!({
+            "expression": expression,
+            "silent": true,
+        });
+        if let Some(ctx_id) = context_id {
+            params["contextId"] = serde_json::json!(ctx_id);
+        }
         let payload = serde_json::json!({
             "id": id,
             "method": "Runtime.evaluate",
-            "params": { "expression": expression, "silent": true }
+            "params": params,
         })
         .to_string();
         let _ = host.send_dev_tools_message(Some(payload.as_bytes()));
@@ -4059,16 +4157,21 @@ impl Engine {
         {
             let mut mail = self.devtools_mail.borrow_mut();
             let mut events = self.events.borrow_mut();
-            while let Some((tab, payload)) = mail.bridge_events.pop_front() {
-                events.push_back(Event::PageBridge { tab, payload });
+            while let Some((tab, from_isolated_world, payload)) = mail.bridge_events.pop_front() {
+                events.push_back(Event::PageBridge {
+                    tab,
+                    from_isolated_world,
+                    payload,
+                });
             }
         }
         let events: Vec<_> = self.events.borrow_mut().drain(..).collect();
         for event in &events {
-            if let Event::Closed(tab) = event
-                && self.tabs.remove(tab).is_some()
-            {
-                self.timezone_targets_dirty = true;
+            if let Event::Closed(tab) = event {
+                self.devtools_mail.borrow_mut().cred_context_ids.remove(tab);
+                if self.tabs.remove(tab).is_some() {
+                    self.timezone_targets_dirty = true;
+                }
             }
         }
         let dst_shifted =

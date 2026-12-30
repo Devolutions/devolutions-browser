@@ -1664,17 +1664,29 @@ fn run_browser(
                         prompts.channel.publish_text_state(state);
                     }
                 }
-                native::Event::PageBridge { tab, payload } => {
-                    if model.tabs().iter().any(|entry| entry.id == tab)
+                native::Event::PageBridge {
+                    tab,
+                    from_isolated_world,
+                    payload,
+                } => {
+                    if let Some(entry) = model.tabs().iter().find(|entry| entry.id == tab)
                         && let Ok(tab_u32) = u32::try_from(tab)
                     {
+                        let origin = url_origin(&entry.url);
                         let doc_id = tab_documents.get(&tab).copied().unwrap_or(0);
                         let features = crate::page_bridge::BridgeFeatures {
                             notifications: prompts.channel.supports_notifications(),
                             media_session: prompts.channel.supports_media_session(),
                             passwords: prompts.channel.supports_passwords(),
                         };
-                        if let Some(ev) = crate::page_bridge::parse_bridge_event(tab_u32, doc_id, &payload, features) {
+                        if let Some(ev) = crate::page_bridge::parse_bridge_event(
+                            tab_u32,
+                            doc_id,
+                            origin,
+                            from_isolated_world,
+                            &payload,
+                            features,
+                        ) {
                             match ev {
                                 crate::page_bridge::BridgeEvent::NotificationShow(msg) => {
                                     let id = msg.notification_id.as_uuid();
@@ -1946,7 +1958,7 @@ fn run_browser(
                 && let Ok(tab) = i32::try_from(tab_u32)
                 && let Some(js) = crate::page_bridge::cred_fill_js(&values)
             {
-                engine.eval_js(tab, &js);
+                engine.eval_cred_js(tab, &js);
             }
         }
         for save_rsp in prompts.channel.take_cred_save_rsps() {
@@ -2922,11 +2934,12 @@ fn apply_dvc_picker_action(
         crate::dvc_picker::PickerAction::SaveTarget {
             cef_id,
             stream_id,
+            root_dir,
             staged_path,
             name,
         } => {
             tracing::info!(stream = stream_id, %name, "Prepared DVC file-save staging target");
-            for close in dvc_writes.watch_page_save(stream_id, staged_path.clone(), name) {
+            for close in dvc_writes.watch_page_save(stream_id, root_dir, staged_path.clone(), name) {
                 channel.send_transfer_msg(close);
             }
             engine.finish_file_chooser(cef_id, Some(&[staged_path]));
@@ -2938,7 +2951,7 @@ fn apply_dvc_picker_action(
 /// the user chooses in the file panel.
 fn save_pdf(model: &mut Model, engine: &native::Engine, choosers: &mut FileChoosers, tab: i32) -> anyhow::Result<()> {
     let title = tab_title(model, tab);
-    if engine.downloads_available() || !choosers.saves.enabled.get() {
+    if engine.downloads_available() || choosers.dvc_downloads.available() || !choosers.saves.enabled.get() {
         return match engine.print_to_pdf(tab, &title) {
             Ok(()) => model.set_error(tab, None),
             Err(error) => model.set_error(tab, Some(&error.to_string())),

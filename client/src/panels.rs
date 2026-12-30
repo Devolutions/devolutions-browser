@@ -801,7 +801,28 @@ impl DownloadsPanel {
     }
 }
 
+static DOWNLOADED_PATHS: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+/// Records the exact finalized local path for a DVC-pushed download (preserving collision suffixes like `(1)`).
+pub fn register_downloaded_path(original_name: &str, final_path: PathBuf) {
+    if let Ok(mut map) = DOWNLOADED_PATHS.lock() {
+        if map.len() >= 128
+            && let Some(first) = map.keys().next().cloned()
+        {
+            map.remove(&first);
+        }
+        map.insert(original_name.to_owned(), final_path);
+    }
+}
+
 fn downloaded_file_path(file_name: &str) -> Option<PathBuf> {
+    if let Ok(map) = DOWNLOADED_PATHS.lock()
+        && let Some(path) = map.get(file_name)
+        && path.exists()
+    {
+        return Some(path.clone());
+    }
     let base = crate::session::download_dir().or_else(dirs::home_dir)?;
     // Use only the file name component so a server-supplied path cannot escape Downloads.
     let safe_name = std::path::Path::new(file_name).file_name()?;
@@ -1705,6 +1726,15 @@ impl CredSaveCard {
     pub fn clear(&self) -> rustolonia::Result<()> {
         *self.pending.borrow_mut() = None;
         self.root.set_visible(false)
+    }
+
+    /// Dismisses an active save-password card without invoking `on_decision`; returns the dismissed `request_id`.
+    pub fn dismiss(&self) -> rustolonia::Result<Option<u32>> {
+        let Some(req) = self.pending.borrow_mut().take() else {
+            return Ok(None);
+        };
+        self.root.set_visible(false)?;
+        Ok(Some(req.request_id))
     }
 }
 

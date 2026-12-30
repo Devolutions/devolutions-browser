@@ -1957,6 +1957,8 @@ impl Processor {
                     env = ?open.env_caps,
                     text = ?open.text_caps,
                     notifications = ?open.notification_caps,
+                    media = ?open.media_caps,
+                    cred = ?open.cred_caps,
                     "Client joined the browser channel"
                 );
                 if open.tab_caps.contains(NowBrowserTabCaps::CLIENT_CHROME) {

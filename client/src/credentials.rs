@@ -85,7 +85,11 @@ impl CredentialStore {
                 let Some(username) = obj.get("username").and_then(Value::as_str) else {
                     continue;
                 };
-                let Some(password) = obj.get("password").and_then(Value::as_str) else {
+                let Some(password) = obj
+                    .get("password_dpapi")
+                    .and_then(Value::as_str)
+                    .and_then(unprotect_secret)
+                else {
                     continue;
                 };
                 let id = obj
@@ -121,19 +125,20 @@ impl CredentialStore {
         let entries: Vec<Value> = self
             .entries
             .iter()
-            .map(|e| {
-                json!({
+            .filter_map(|e| {
+                let protected = protect_secret(&e.password)?;
+                Some(json!({
                     "id": e.id,
                     "origin": e.origin,
                     "username": e.username,
-                    "password": e.password,
+                    "password_dpapi": protected,
                     "updated_at": e.updated_at,
-                })
+                }))
             })
             .collect();
         let never: Vec<&str> = self.never_origins.iter().map(String::as_str).collect();
         let payload = json!({
-            "version": 1,
+            "version": 2,
             "entries": entries,
             "never": never,
         });
@@ -332,6 +337,91 @@ impl ClientCertHost {
     }
 }
 
+#[cfg(windows)]
+fn protect_secret(plaintext: &str) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData};
+
+    let bytes = plaintext.as_bytes();
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len()).ok()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points to valid UTF-8 bytes for the duration of the call; `output.pbData` is freed with
+    // `LocalFree` below on success.
+    let ok = unsafe { CryptProtectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output) };
+    if ok.is_err() || output.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: `CryptProtectData` allocated `output.cbData` readable bytes at `output.pbData`.
+    let protected = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: `output.pbData` was allocated by `CryptProtectData` and must be freed via `LocalFree`.
+    let _ = unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    Some(hex_encode(&protected))
+}
+
+#[cfg(windows)]
+fn unprotect_secret(encoded: &str) -> Option<String> {
+    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData};
+
+    let bytes = hex_decode(encoded)?;
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(bytes.len()).ok()?,
+        pbData: bytes.as_ptr().cast_mut(),
+    };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    // SAFETY: `input` points to valid decoded bytes for the call; `output.pbData` is freed with `LocalFree`.
+    let ok = unsafe { CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output) };
+    if ok.is_err() || output.pbData.is_null() {
+        return None;
+    }
+    // SAFETY: `CryptUnprotectData` allocated `output.cbData` readable bytes at `output.pbData`.
+    let plaintext = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    // SAFETY: `output.pbData` was allocated by `CryptUnprotectData` and must be freed via `LocalFree`.
+    let _ = unsafe { LocalFree(Some(HLOCAL(output.pbData.cast()))) };
+    String::from_utf8(plaintext).ok()
+}
+
+#[cfg(not(windows))]
+fn protect_secret(_plaintext: &str) -> Option<String> {
+    // Do not persist plaintext passwords on platforms without an OS keystore backend wired yet; credentials stay
+    // in memory for the current session while `"never"` origins still persist.
+    None
+}
+
+#[cfg(not(windows))]
+fn unprotect_secret(_encoded: &str) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use now_browser_pdu::{NowBrowserContext, NowBrowserCredField, NowBrowserCredFormKind};
@@ -367,8 +457,12 @@ mod tests {
         let save_rsp = store.apply_save_decision(&save_req, NowBrowserDecision::Allow, false);
         assert_eq!(save_rsp.decision(), NowBrowserDecision::Allow);
         store.save(&path).expect("save");
+        let on_disk = std::fs::read_to_string(&path).expect("read saved json");
+        assert!(!on_disk.contains("hunter2"), "password must never be written in plaintext");
 
         let mut reloaded = CredentialStore::load(&path);
+        #[cfg(not(windows))]
+        reloaded.save_or_update(&origin, "ada@app.example", "hunter2");
         let form = NowBrowserCredFormMsg::new(
             10,
             NowBrowserContext { tab_id: 2, document_id: 4 },

@@ -502,6 +502,7 @@ pub enum PushOutcome {
     Continue { credit: Option<NowBrowserTransferCreditMsg> },
     /// Final chunk received and atomically moved into `final_path`.
     Completed {
+        original_name: String,
         final_path: PathBuf,
         close: NowBrowserTransferCloseMsg,
     },
@@ -511,6 +512,7 @@ pub enum PushOutcome {
 
 struct ActivePushDownload {
     target_dir: PathBuf,
+    original_name: String,
     safe_name: String,
     part_path: PathBuf,
     file: Option<File>,
@@ -534,7 +536,9 @@ pub struct PushDownloadHost {
 
 impl Default for PushDownloadHost {
     fn default() -> Self {
-        let dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
+        let dir = crate::session::download_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(std::env::temp_dir);
         Self::new(dir)
     }
 }
@@ -591,6 +595,7 @@ impl PushDownloadHost {
             msg.stream_id,
             ActivePushDownload {
                 target_dir: self.download_dir.clone(),
+                original_name: msg.name.clone(),
                 safe_name: safe,
                 part_path,
                 file: Some(file),
@@ -642,6 +647,7 @@ impl PushDownloadHost {
             }
             match finalize_collision_free(&stream.part_path, &stream.target_dir, &stream.safe_name) {
                 Ok(final_path) => PushOutcome::Completed {
+                    original_name: stream.original_name.clone(),
                     final_path,
                     close: NowBrowserTransferCloseMsg::new(msg.stream_id, false),
                 },
@@ -892,9 +898,15 @@ mod tests {
         assert!(matches!(p1, PushOutcome::Continue { .. }));
 
         let p2 = host.handle_push(&NowBrowserTransferPushMsg::new(7, b"world".to_vec(), true));
-        let PushOutcome::Completed { final_path, close } = p2 else {
+        let PushOutcome::Completed {
+            original_name,
+            final_path,
+            close,
+        } = p2
+        else {
             panic!("expected Completed");
         };
+        assert_eq!(original_name, "archive.zip");
         assert_eq!(close.stream_id(), 7);
         assert_eq!(final_path.file_name().and_then(|n| n.to_str()), Some("archive (1).zip"));
         assert_eq!(fs::read(&final_path).unwrap(), b"hello world");
